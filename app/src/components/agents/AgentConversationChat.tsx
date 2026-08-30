@@ -12,6 +12,7 @@ import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
 import StopCircleIcon from "lucide-react/dist/esm/icons/circle-stop.mjs";
 import XIcon from "lucide-react/dist/esm/icons/x.mjs";
 import SparklesIcon from "lucide-react/dist/esm/icons/sparkles.mjs";
+import UsersIcon from "lucide-react/dist/esm/icons/users.mjs";
 import { useAppSelector } from "../../hooks/useAppDispatch";
 import type {
   AgentConversationApproval,
@@ -23,9 +24,11 @@ import type {
 } from "../../features/agents/types";
 import {
   insertAgentMentionToken,
-  resolveAgentMentions,
+  insertAllMentionToken,
+  resolveChannelMentions,
   type SelectedAgentMention,
 } from "../chat/agentMentions";
+import { channelDisplayTitle } from "./channelDisplayTitle";
 import {
   applyConversationAgentEvent,
   createLiveTurn,
@@ -34,7 +37,10 @@ import {
   groupConversationItems,
   liveTurnEntry,
   messageMetadata,
+  overlayHidesTimelineTurn,
   placeOutboundReplyReceipts,
+  shouldClearLiveTurn,
+  trailingUserContent,
   type LiveConversationTurn,
 } from "./conversationTurns";
 import { AgentTurnFrame, ChannelEntryCard, PeerMessageCard, ReplyReceipt } from "./AgentConversationCards";
@@ -48,6 +54,10 @@ interface AgentConversationChatProps {
   channelId?: string;
   onOpenAgentSettings?: () => void;
 }
+
+type MentionOption =
+  | { kind: "all"; id: "all"; name: string; description: string }
+  | { kind: "agent"; id: string; agent: AgentDef; name: string; description: string };
 
 type AgentTaskEvent = Extract<AgentMessageEvent, { event_type: `task_${string}` }>;
 type AgentMessageReceivedEvent = Extract<AgentMessageEvent, { event_type: "message_received" }>;
@@ -88,7 +98,8 @@ export function AgentConversationChat({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
-  const [askEveryone, setAskEveryone] = useState(false);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
   const [pendingUserMessage, setPendingUserMessage] = useState<string | null>(null);
   const [pendingApprovals, setPendingApprovals] = useState<AgentConversationApprovalRequired[]>([]);
   const [resolvingApprovals, setResolvingApprovals] = useState<Record<string, string>>({});
@@ -107,16 +118,47 @@ export function AgentConversationChat({
     const match = input.match(/(?:^|\s)@([^\s]*)$/u);
     return match?.[1]?.toLowerCase() ?? null;
   }, [input]);
-  const mentionCandidates = useMemo(() => {
+  const memberIds = useMemo(
+    () => view?.channel?.members.map((member) => member.agent_id) ?? [agent.id],
+    [agent.id, view?.channel?.members],
+  );
+  const memberCount = memberIds.length;
+  const mentionOptions = useMemo((): MentionOption[] => {
     if (mentionQuery === null) return [];
     const selected = new Set(selectedMentions.map((mention) => mention.agent_id));
-    return agents
-      .filter((candidate) => !selected.has(candidate.id))
-      .filter((candidate) =>
-        candidate.name.toLowerCase().replace(/\s+/g, "_").startsWith(mentionQuery),
-      )
-      .slice(0, 6);
-  }, [agents, mentionQuery, selectedMentions]);
+    const options: MentionOption[] = [];
+    if (memberCount > 1 && "all".startsWith(mentionQuery)) {
+      options.push({
+        kind: "all",
+        id: "all",
+        name: "all",
+        description: "Everyone in this channel",
+      });
+    }
+    for (const candidate of agents) {
+      if (selected.has(candidate.id)) continue;
+      if (!candidate.name.toLowerCase().replace(/\s+/g, "_").startsWith(mentionQuery)) continue;
+      options.push({
+        kind: "agent",
+        id: candidate.id,
+        agent: candidate,
+        name: candidate.name,
+        description: candidate.description || "Custom agent",
+      });
+      if (options.length >= 7) break;
+    }
+    return options;
+  }, [agents, memberCount, mentionQuery, selectedMentions]);
+  const mentionPickerOpen = mentionOptions.length > 0 && !mentionDismissed;
+  useEffect(() => {
+    setMentionIndex(0);
+    setMentionDismissed(false);
+  }, [mentionQuery]);
+  useEffect(() => {
+    setMentionIndex((current) =>
+      mentionOptions.length === 0 ? 0 : Math.min(current, mentionOptions.length - 1),
+    );
+  }, [mentionOptions.length]);
   const agentsById = useMemo(
     () => new Map(agents.map((candidate) => [candidate.id, candidate])),
     [agents],
@@ -308,9 +350,6 @@ export function AgentConversationChat({
         if (cancelled) return;
         conversationIdRef.current = result.conversation.id;
         setPendingApprovals(result.approvals ?? []);
-        if (result.session.messages.length > liveStartedMessageCountRef.current) {
-          setLiveTurn(null);
-        }
         setView((current) => {
           if (
             current &&
@@ -348,20 +387,25 @@ export function AgentConversationChat({
     historyRef.current?.scrollTo({ top: historyRef.current.scrollHeight, behavior: "smooth" });
   }, [liveTurn, sending, view?.pending_messages?.length, view?.session.messages.length]);
 
-  const insertMention = useCallback((mentioned: AgentDef) => {
-    const token = `@${mentioned.name.trim().replace(/\s+/g, "_")}`;
-    setInput((current) => insertAgentMentionToken(current, mentioned));
-    setSelectedMentions((current) => {
-      if (current.some((mention) => mention.agent_id === mentioned.id)) return current;
-      return [
-        ...current,
-        {
-          agent_id: mentioned.id,
-          revision_id: mentioned.updated_at,
-          token,
-        },
-      ];
-    });
+  const insertMention = useCallback((option: MentionOption) => {
+    if (option.kind === "all") {
+      setInput((current) => insertAllMentionToken(current));
+    } else {
+      const token = `@${option.agent.name.trim().replace(/\s+/g, "_")}`;
+      setInput((current) => insertAgentMentionToken(current, option.agent));
+      setSelectedMentions((current) => {
+        if (current.some((mention) => mention.agent_id === option.agent.id)) return current;
+        return [
+          ...current,
+          {
+            agent_id: option.agent.id,
+            revision_id: option.agent.updated_at,
+            token,
+          },
+        ];
+      });
+    }
+    setMentionDismissed(true);
     setError(null);
   }, []);
 
@@ -377,6 +421,12 @@ export function AgentConversationChat({
   ) || (view?.queued_runs?.length ?? 0) > 0;
   const showStop = runIsActive || waitReasonIsWorking(view?.wait_reason) || agentIsWorking;
 
+  useEffect(() => {
+    if (sending || !shouldClearLiveTurn({ liveTurn, runActive: runIsActive })) return;
+    setLiveTurn(null);
+    setFinishedLiveTurns([]);
+  }, [liveTurn, runIsActive, sending]);
+
   const conversationItems = useMemo(
     () =>
       view?.entries && view.entries.length > 0
@@ -384,18 +434,45 @@ export function AgentConversationChat({
         : groupConversationItems(view?.session.messages ?? []),
     [view?.entries, view?.session.messages],
   );
+  const trailingUser = useMemo(
+    () => trailingUserContent(conversationItems),
+    [conversationItems],
+  );
+  const trailingUserKey = useMemo(() => {
+    for (let index = conversationItems.length - 1; index >= 0; index -= 1) {
+      const item = conversationItems[index];
+      if (item.type === "user") return item.key;
+      if (item.type === "system" || item.type === "card" || item.type === "pass_fold") continue;
+      return null;
+    }
+    return null;
+  }, [conversationItems]);
+  const showPendingUser =
+    Boolean(pendingUserMessage) && pendingUserMessage !== trailingUser;
+  const extraPendingMessages = (view?.pending_messages ?? []).filter((message) => {
+    if (showPendingUser && message.content === pendingUserMessage) return false;
+    return message.content !== trailingUser;
+  });
   const placedReplies = useMemo(
     () => placeOutboundReplyReceipts(conversationItems, outboundReplyEvents),
     [conversationItems, outboundReplyEvents],
   );
   const showLiveTurn = liveTurn != null;
+  const overlayAgentIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const turn of finishedLiveTurns) {
+      if (turn.agentId) ids.add(turn.agentId);
+    }
+    if (liveTurn?.agentId) ids.add(liveTurn.agentId);
+    return ids;
+  }, [finishedLiveTurns, liveTurn?.agentId]);
   const liveReplyReceipts = showLiveTurn ? placedReplies.leftover : [];
   const historyLeftoverReceipts = showLiveTurn ? [] : placedReplies.leftover;
 
   const send = useCallback(async () => {
     const text = input.trim();
     if (!text || !view || sending) return;
-    const mentions = resolveAgentMentions(text, selectedMentions, agents);
+    const mentions = resolveChannelMentions(text, selectedMentions, agents, memberIds);
     const members = view.channel?.members;
     for (const mentioned of mentions) {
       if (members && !members.some((member) => member.agent_id === mentioned.agent_id)) {
@@ -428,15 +505,12 @@ export function AgentConversationChat({
           conversationId: view.conversation.id,
           input: text,
           agentMentions: mentions.length ? mentions : undefined,
-          askEveryone: askEveryone || undefined,
           idempotencyKey,
         },
       );
       pendingPostRef.current = null;
       setView(result.view);
       setPendingUserMessage(null);
-      setLiveTurn(null);
-      setFinishedLiveTurns([]);
       window.dispatchEvent(new Event("agent-conversations-changed"));
     } catch (reason) {
       setPendingUserMessage(null);
@@ -448,7 +522,7 @@ export function AgentConversationChat({
     } finally {
       setSending(false);
     }
-  }, [agents, askEveryone, confirm, input, loadConversation, selectedMentions, sending, view]);
+  }, [agents, confirm, input, loadConversation, memberIds, selectedMentions, sending, view]);
 
   const respondToApproval = useCallback(async (
     approval: AgentConversationApprovalRequired,
@@ -507,20 +581,47 @@ export function AgentConversationChat({
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (event.nativeEvent.isComposing) return;
+      if (mentionPickerOpen) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          setMentionIndex((current) => (current + 1) % mentionOptions.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          setMentionIndex(
+            (current) => (current - 1 + mentionOptions.length) % mentionOptions.length,
+          );
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          const option = mentionOptions[mentionIndex];
+          if (option) insertMention(option);
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setMentionDismissed(true);
+          return;
+        }
+      }
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
         void send();
       }
     },
-    [send],
+    [insertMention, mentionIndex, mentionOptions, mentionPickerOpen, send],
   );
 
   const waitLabel = channelWaitLabel(
     pendingUserMessage || sending ? view?.wait_reason ?? "waiting_for_agent" : view?.wait_reason,
     pendingApprovals.length,
   );
-  const headerTitle = view?.channel?.title?.trim() || agent.name;
-  const memberCount = view?.channel?.members.length ?? 1;
+  const headerTitle =
+    (view?.channel
+      ? channelDisplayTitle(view.channel, agentsById)
+      : "") || agent.name;
   const askingCount = view?.active_run?.turns.filter((turn) =>
     ["queued", "running"].includes(turn.status),
   ).length ?? 0;
@@ -577,24 +678,23 @@ export function AgentConversationChat({
           </span>
         </div>
         <div className="agent-conversation-header-actions">
-          {view?.channel && (
+          {memberCount > 1 && view?.channel ? (
             <button
               className="agent-conversation-settings"
               onClick={() => setSettingsOpen(true)}
               title="Channel settings"
             >
               <SettingsIcon size={16} />
-              <span>Channel</span>
+              <span>Settings</span>
             </button>
-          )}
-          {onOpenAgentSettings ? (
+          ) : onOpenAgentSettings ? (
             <button
               className="agent-conversation-settings"
               onClick={onOpenAgentSettings}
               title={`Configure ${agent.name}`}
             >
               <SettingsIcon size={16} />
-              <span>Agent</span>
+              <span>Settings</span>
             </button>
           ) : null}
         </div>
@@ -629,6 +729,9 @@ export function AgentConversationChat({
           </div>
         )}
         {conversationItems.map((item) => {
+          if (overlayHidesTimelineTurn(item, overlayAgentIds, view?.active_run?.run.id)) {
+            return null;
+          }
           if (item.type === "peer") {
             const metadata = messageMetadata(item.message);
             const status = deliveryStatus(metadata?.message_id, "Processed");
@@ -650,6 +753,12 @@ export function AgentConversationChat({
             const status = metadata?.direction === "outbound_request"
               ? deliveryStatus(metadata.message_id, "Replied")
               : null;
+            const waitingHere =
+              item.key === trailingUserKey &&
+              !showPendingUser &&
+              extraPendingMessages.length === 0 &&
+              !showLiveTurn &&
+              Boolean(waitLabel);
             return (
               <div className="agent-conversation-user-group" key={item.key}>
                 <div className="message-row user-row">
@@ -660,6 +769,11 @@ export function AgentConversationChat({
                     {metadata.priority ? <ZapIcon size={12} /> : <CheckCircleIcon size={12} />}
                     <span>{metadata.priority ? "Priority messaged" : "Messaged"} {metadata.to_display_name}</span>
                     {status && <span>· {status}</span>}
+                  </div>
+                )}
+                {waitingHere && (
+                  <div className="agent-pending-message-status">
+                    <LoaderIcon className="animate-spin" size={12} /> {waitLabel}
                   </div>
                 )}
               </div>
@@ -718,7 +832,7 @@ export function AgentConversationChat({
             status={deliveryStatus(event.message_id, "Delivered")}
           />
         ))}
-        {pendingUserMessage && (
+        {showPendingUser && pendingUserMessage && (
           <div className="agent-conversation-user-group pending" data-testid="pending-user-message">
             <div className="message-row user-row">
               <div className="user-msg">{pendingUserMessage}</div>
@@ -728,9 +842,7 @@ export function AgentConversationChat({
             </div>
           </div>
         )}
-        {view?.pending_messages
-          ?.filter((message) => message.content !== pendingUserMessage)
-          .map((message) => (
+        {extraPendingMessages.map((message) => (
             <div
               className="agent-conversation-user-group pending"
               data-testid="pending-user-message"
@@ -844,17 +956,29 @@ export function AgentConversationChat({
       <div className="agent-conversation-composer">
         {error && <div className="agent-conversation-error"><AlertTriangleIcon size={13} /> {error}</div>}
         <div className="agent-conversation-input-wrap">
-          {mentionCandidates.length > 0 && (
-            <div className="agent-conversation-mentions">
-              <div className="agent-mentions-heading">Mention an agent</div>
-              {mentionCandidates.map((candidate) => (
-                <button key={candidate.id} onClick={() => insertMention(candidate)}>
-                  <span
-                    className="agent-mention-avatar"
-                    style={{ "--mention-color": candidate.color || "var(--accent)" } as React.CSSProperties}
-                  ><BotIcon size={13} /></span>
-                  <span>{candidate.name}</span>
-                  <small>{candidate.description || "Custom agent"}</small>
+          {mentionPickerOpen && (
+            <div className="agent-conversation-mentions" role="listbox" aria-label="Mention">
+              <div className="agent-mentions-heading">Mention</div>
+              {mentionOptions.map((option, index) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="option"
+                  aria-selected={index === mentionIndex}
+                  className={index === mentionIndex ? "selected" : undefined}
+                  onMouseEnter={() => setMentionIndex(index)}
+                  onClick={() => insertMention(option)}
+                >
+                  {option.kind === "all" ? (
+                    <span className="agent-mention-avatar"><UsersIcon size={13} /></span>
+                  ) : (
+                    <span
+                      className="agent-mention-avatar"
+                      style={{ "--mention-color": option.agent.color || "var(--accent)" } as React.CSSProperties}
+                    ><BotIcon size={13} /></span>
+                  )}
+                  <span>{option.name}</span>
+                  <small>{option.description}</small>
                 </button>
               ))}
             </div>
@@ -880,7 +1004,7 @@ export function AgentConversationChat({
             onKeyDown={onKeyDown}
             placeholder={
               memberCount > 1
-                ? "Message the channel… Use @ to call someone specifically"
+                ? "Message the channel… @all or @name"
                 : `Message ${agent.name}… Use @ to bring someone in`
             }
             rows={2}
@@ -888,18 +1012,7 @@ export function AgentConversationChat({
           />
           <div className="agent-composer-footer">
             <span>
-              {memberCount > 1 ? (
-                <label className="agent-ask-everyone">
-                  <input
-                    type="checkbox"
-                    checked={askEveryone}
-                    onChange={(event) => setAskEveryone(event.target.checked)}
-                  />
-                  Ask everyone
-                </label>
-              ) : (
-                "Enter to send · Shift + Enter for new line"
-              )}
+              Enter to send · Shift + Enter for new line
               {queueDepth > 0 ? ` · ${queueDepth} queued` : ""}
             </span>
             <div className="agent-composer-actions">

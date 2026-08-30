@@ -48,6 +48,7 @@ import { NewAgentModal } from "../ui/NewAgentModal";
 import { NewChannelModal } from "../ui/NewChannelModal";
 import { fetchAgents, setSelectedAgent, setSelectedChannel } from "../../features/agents/agentSlice";
 import type { AgentConversationView, AgentDef, ChannelListItem, ChannelListPage } from "../../features/agents/types";
+import { channelDisplayTitle } from "../agents/channelDisplayTitle";
 
 // ── Context menu hook ────────────────────────────────────────────────
 
@@ -698,7 +699,7 @@ export const Sidebar = memo(function Sidebar({
               {channels.map((channel) => {
                 const isTeam = !channel.is_direct;
                 const lead = agentsById.get(channel.lead_agent_id);
-                const title = channel.title.trim() || lead?.name || channel.lead_agent_id;
+                const title = channelDisplayTitle(channel, agentsById);
                 const memberAgents = channel.member_previews
                   .map((agentId) => agentsById.get(agentId))
                   .filter((agent): agent is AgentDef => Boolean(agent));

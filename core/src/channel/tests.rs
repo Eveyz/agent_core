@@ -4,8 +4,8 @@ use crate::types::Role;
 
 use super::{
     ChannelEntryType, ChannelStore, CreateChannel, MembershipRole, USER_AUTHOR,
-    group_room_orchestration, is_silent_reply, project, speaker_plan,
-    store::resolve_workspace_child,
+    group_room_orchestration, is_silent_reply, project, resolved_title, speaker_plan,
+    store::list_artifacts_under, store::resolve_workspace_child, text_addresses_all,
 };
 
 fn store_with_agents() -> (tempfile::TempDir, ChannelStore) {
@@ -288,6 +288,42 @@ fn a_direct_channel_always_requires_the_only_member() {
 }
 
 #[test]
+fn at_all_in_text_is_detected() {
+    assert!(text_addresses_all("@all let's go"));
+    assert!(text_addresses_all("please look @all."));
+    assert!(!text_addresses_all("call @allen"));
+    assert!(!text_addresses_all("hello team"));
+}
+
+#[test]
+fn untitled_direct_lists_the_agent_name() {
+    let (_directory, store) = store_with_agents();
+    let mut channel = store
+        .create_direct("coder", "__adhoc_chat__")
+        .expect("direct");
+    channel.title.clear();
+    assert_eq!(resolved_title(&channel, store.storage()), "Coder");
+    channel.title = channel.id.clone();
+    assert_eq!(resolved_title(&channel, store.storage()), "Coder");
+    channel.title = channel.lead_agent_id.clone();
+    assert_eq!(resolved_title(&channel, store.storage()), "Coder");
+}
+
+#[test]
+fn team_keeps_its_real_title() {
+    let (_directory, store) = store_with_agents();
+    let channel = store
+        .create(CreateChannel {
+            title: "coding team".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "reviewer".into()],
+            lead_agent_id: String::new(),
+        })
+        .expect("team");
+    assert_eq!(resolved_title(&channel, store.storage()), "coding team");
+}
+
+#[test]
 fn silent_replies_are_detected_even_when_fenced() {
     assert!(is_silent_reply("NO_REPLY"));
     assert!(is_silent_reply("  no_reply  "));
@@ -345,5 +381,18 @@ fn artifact_paths_cannot_escape_the_workspace() {
     assert_eq!(
         resolve_workspace_child(root, "notes.md").expect("ok"),
         root.join("notes.md")
+    );
+}
+
+#[test]
+fn list_artifacts_under_returns_relative_file_paths() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    std::fs::write(directory.path().join("pandas_demo.py"), "print(1)\n").unwrap();
+    let artifacts = list_artifacts_under(directory.path()).unwrap();
+    assert!(
+        artifacts
+            .iter()
+            .any(|artifact| artifact.relative_path == "pandas_demo.py"),
+        "{artifacts:?}"
     );
 }

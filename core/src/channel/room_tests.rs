@@ -228,17 +228,26 @@ fn later_queued_user_post_is_not_in_prior_run_projection() {
     .unwrap();
     room.finish_speaker(&run_a, "reviewer", SpeakerOutput::Pass)
         .unwrap();
-    let messages = room.project_run(&run_b, "coder").unwrap();
-    let blob = messages
+    let projected = room.project_run(&run_b, "coder").unwrap();
+    let blob = projected
+        .history
         .iter()
         .map(|message| format!("{:?} {:?}", message.role, message.content))
         .collect::<Vec<_>>()
         .join("\n");
     assert!(blob.contains("done A"), "{blob}");
-    assert!(blob.contains("User:\nB") || blob.contains("B"), "{blob}");
     assert!(
-        !blob.contains("User:\nC") && !blob.contains("\nC\n"),
-        "later queued C leaked into B projection:\n{blob}"
+        projected.trusted_system_context.contains("B") || blob.contains("User:\nB"),
+        "run B goal missing:\n{}\n{blob}",
+        projected.trusted_system_context
+    );
+    assert!(
+        !blob.contains("User:\nC")
+            && !projected
+                .trusted_system_context
+                .contains("Current run goal: C"),
+        "later queued C leaked into B projection:\n{}\n{blob}",
+        projected.trusted_system_context
     );
 }
 
@@ -694,4 +703,111 @@ fn unread_counts_entries_outside_the_snapshot_window() {
     let snap = room.snapshot(&channel_id).unwrap();
     assert_eq!(snap.entries.len(), 80);
     assert_eq!(snap.read_state.unread_count, 81);
+}
+
+#[test]
+fn at_all_requires_every_member_instead_of_optional_room_talk() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    room.command(ChannelCommand::PostMessage {
+        channel_id: channel_id.clone(),
+        text: "@all ship it".into(),
+        mentions: Vec::new(),
+        idempotency_key: "all".into(),
+        ask_everyone: None,
+    })
+    .unwrap();
+    let snap = room.snapshot(&channel_id).unwrap();
+    let plan: super::SpeakerPlan =
+        serde_json::from_str(&snap.active_run.unwrap().run.speaker_plan_json).unwrap();
+    assert_eq!(plan.agent_ids.len(), 2);
+    assert!(!plan.optional_reply);
+}
+
+#[test]
+fn list_shows_agent_name_for_a_direct_channel() {
+    let (_dir, room, _) = room_with_agents();
+    room.command(ChannelCommand::EnsureDirect {
+        agent_id: "coder".into(),
+        project_id: "__adhoc_chat__".into(),
+        idempotency_key: "direct-name".into(),
+    })
+    .unwrap();
+    let listed = room
+        .list(ListScope {
+            project_id: "__adhoc_chat__".into(),
+            after_updated_at: None,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(listed.items[0].title, "Coder");
+    assert!(listed.items[0].is_direct);
+}
+
+#[test]
+fn all_channel_turns_share_the_channel_workspace_path() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "hello".into(),
+            mentions: Vec::new(),
+            idempotency_key: "share-ws".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    let coder = room.project_run(&run_id, "coder").unwrap();
+    let reviewer = room.project_run(&run_id, "reviewer").unwrap();
+    assert_eq!(coder.workspace_path, reviewer.workspace_path);
+    assert!(coder.workspace_path.contains(&channel_id));
+    assert!(coder.trusted_system_context.contains(&coder.workspace_path));
+    assert!(
+        reviewer
+            .trusted_system_context
+            .contains(&reviewer.workspace_path)
+    );
+}
+
+#[test]
+fn finish_speaker_attaches_workspace_artifacts_for_the_next_turn() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "make a script".into(),
+            mentions: Vec::new(),
+            idempotency_key: "artifacts".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    room.finish_speaker(
+        &run_id,
+        "coder",
+        SpeakerOutput::Reply {
+            text: "created pandas_demo.py".into(),
+        },
+    )
+    .unwrap();
+    let entries = room.store().entries(&channel_id).unwrap();
+    let post = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.entry_type == ChannelEntryType::AgentPost && entry.author == "coder")
+        .expect("coder post");
+    assert!(
+        post.payload
+            .get("artifacts")
+            .and_then(|value| value.as_array())
+            .is_some(),
+        "AgentPost must carry an artifacts list: {}",
+        post.payload
+    );
 }

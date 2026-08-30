@@ -51,13 +51,15 @@ pub use agent_swarm::{
     register_swarm_tools,
 };
 pub use channel::{
-    AgentTurnContext, AgentTurnLedger, AgentTurnStatus, Channel, ChannelArtifact, ChannelCommand,
-    ChannelEntry, ChannelEntryType, ChannelListItem, ChannelListPage, ChannelMembership,
-    ChannelRoom, ChannelRun, ChannelRunStatus, ChannelStore, CommandOutcome, CreateChannel,
-    FakeExecutor, ListScope, LiveTurn, MembershipRole, ObserveCursor, PendingAction, PriorSpeaker,
-    QueuedRunView, ReadState, RoomExecutor, RoomSnapshot, RunView, SpeakerOutput, SpeakerPlan,
-    causal_entries, group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply,
-    project, speaker_plan,
+    AgentTurnAssignment, AgentTurnContext, AgentTurnLedger, AgentTurnStatus, Channel,
+    ChannelArtifact, ChannelCommand, ChannelEntry, ChannelEntryType, ChannelListItem,
+    ChannelListPage, ChannelMembership, ChannelRoom, ChannelRun, ChannelRunMode, ChannelRunStatus,
+    ChannelStore, CommandOutcome, CreateChannel, FakeExecutor, ListScope, LiveTurn, MembershipRole,
+    ObserveCursor, PendingAction, PriorSpeaker, ProjectedTurnInput, QueuedRunView, ReadState,
+    RoomExecutor, RoomSnapshot, RunView, SpeakerOutput, SpeakerPlan, causal_entries,
+    group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply, project,
+    resolve_run_mode, resolved_title, sequential_review_orchestration, speaker_assignment,
+    speaker_plan, text_addresses_all,
 };
 pub use config::{
     ApiMode, Config, MemoryConfig, MemoryMode, ModelConfig, ReflectionConfig, RuntimeOverrides,

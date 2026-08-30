@@ -431,6 +431,7 @@ async fn execute_agent_node(
             orchestration_context: None,
             swarm_context: None,
             projected_messages: None,
+            projected_system_context: None,
         })
         .await?;
     let output = serde_json::json!({

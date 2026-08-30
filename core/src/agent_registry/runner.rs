@@ -66,6 +66,54 @@ pub struct CustomAgentInvocation {
     pub swarm_context: Option<crate::SwarmToolContext>,
     /// When `context_mode` is `Projected`, these messages are the turn input.
     pub projected_messages: Option<Vec<crate::types::Message>>,
+    /// Runtime-owned Channel identity. Merged into the agent system prompt;
+    /// never passed through `Subagent::with_history()`.
+    pub projected_system_context: Option<String>,
+}
+
+/// Merge runtime-owned Channel identity into the agent system prompt.
+/// Do not use this for untrusted history system messages.
+pub fn merge_trusted_runtime_context(system_prompt: &mut String, trusted: Option<&str>) {
+    let Some(trusted) = trusted.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    if system_prompt.contains(trusted) {
+        return;
+    }
+    system_prompt.push_str("\n\n");
+    system_prompt.push_str(trusted);
+}
+
+/// Prompt the runner would send after merging trusted Channel context and
+/// dropping history system messages the same way `Subagent::with_history` does.
+#[derive(Debug, Clone)]
+pub struct AssembledProjectedRequest {
+    pub system_prompt: String,
+    pub history: Vec<crate::types::Message>,
+}
+
+pub fn assemble_projected_request(
+    persona: &str,
+    trusted_system_context: Option<&str>,
+    orchestration: Option<&str>,
+    history: Vec<crate::types::Message>,
+) -> AssembledProjectedRequest {
+    let mut system_prompt = persona.to_string();
+    merge_trusted_runtime_context(&mut system_prompt, trusted_system_context);
+    if let Some(context) = orchestration
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(context);
+    }
+    AssembledProjectedRequest {
+        system_prompt,
+        history: history
+            .into_iter()
+            .filter(|message| message.role != crate::types::Role::System)
+            .collect(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +205,7 @@ impl CustomAgentRunner {
             orchestration_context,
             swarm_context,
             projected_messages,
+            projected_system_context,
         } = invocation;
 
         let restored_messages = match context_mode {
@@ -191,6 +240,10 @@ impl CustomAgentRunner {
         if let Some(ref wd) = subagent_config.working_dir {
             subagent_config.transcript_root = Some(crate::paths::transcripts_dir_for_workspace(wd));
         }
+        merge_trusted_runtime_context(
+            &mut subagent_config.system_prompt,
+            projected_system_context.as_deref(),
+        );
         if let Some(context) = orchestration_context {
             subagent_config.system_prompt.push_str("\n\n");
             subagent_config.system_prompt.push_str(&context);

@@ -12,9 +12,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::memory::storage::Storage;
-use crate::types::Message;
 
-use super::projection::{causal_entries, project};
+use super::projection::{ProjectedTurnInput, causal_entries, project};
 use super::speakers::speaker_plan;
 use super::store::{
     ChannelStore, EXECUTING_STATUSES, append_entry_tx, load_channel, touch_channel,
@@ -544,6 +543,7 @@ impl ChannelRoom {
             .unwrap_or_default();
         let pending_actions = pending_from(&active, &channel);
         let mut channel = channel;
+        channel.title = super::resolved_title(&channel, &self.storage);
         channel.unread_count = unread_count;
         Ok(RoomSnapshot {
             channel,
@@ -604,7 +604,7 @@ impl ChannelRoom {
         Ok(ChannelListPage { items })
     }
 
-    pub fn project_run(&self, run_id: &str, agent_id: &str) -> Result<Vec<Message>> {
+    pub fn project_run(&self, run_id: &str, agent_id: &str) -> Result<ProjectedTurnInput> {
         let run = self.store.run(run_id)?;
         let channel = self.store.get(&run.channel_id)?;
         let request = self
@@ -619,6 +619,8 @@ impl ChannelRoom {
         let workspace = crate::paths::channel_workspace_dir(&channel.id)
             .to_string_lossy()
             .into_owned();
+        let mut channel = channel;
+        channel.title = super::resolved_title(&channel, &self.storage);
         Ok(project(
             &channel,
             &run,
@@ -630,7 +632,7 @@ impl ChannelRoom {
             &workspace,
             "rw",
         )
-        .to_messages())
+        .to_projected_input())
     }
 
     pub fn turns(&self, run_id: &str) -> Result<Vec<AgentTurnLedger>> {
@@ -651,12 +653,23 @@ impl ChannelRoom {
         let now = self.clock.now_rfc3339();
         match output {
             SpeakerOutput::Reply { text } => {
+                let artifacts: Vec<String> = self
+                    .store
+                    .list_artifacts(&run.channel_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|artifact| artifact.relative_path)
+                    .collect();
                 let entry = self.store.append_entry(
                     &run.channel_id,
                     Some(run_id),
                     ChannelEntryType::AgentPost,
                     agent_id,
-                    serde_json::json!({ "text": text, "success": true }),
+                    serde_json::json!({
+                        "text": text,
+                        "success": true,
+                        "artifacts": artifacts
+                    }),
                 )?;
                 update_turn(
                     &self.storage,
@@ -852,6 +865,7 @@ impl ChannelRoom {
             bail!("message must not be empty");
         }
         let channel = self.store.get(&channel_id)?;
+        let address_all = ask_everyone.unwrap_or(false) || super::text_addresses_all(&text);
         let mut extras = Vec::new();
         for agent_id in &mentions {
             if channel.member(agent_id).is_none() {
@@ -860,11 +874,6 @@ impl ChannelRoom {
                 extras.push((agent_id.clone(), agent.name));
             }
         }
-        let mention_ids = if ask_everyone.unwrap_or(false) {
-            Vec::new()
-        } else {
-            mentions
-        };
         let now = self.clock.now_rfc3339();
         let mut db = self.storage.conn();
         let tx = db.transaction()?;
@@ -891,6 +900,21 @@ impl ChannelRoom {
         }
         let channel = load_channel(&tx, &channel_id)?
             .with_context(|| format!("channel '{channel_id}' not found"))?;
+        let mention_ids = if address_all {
+            let mut ids: Vec<String> = channel
+                .members
+                .iter()
+                .map(|member| member.agent_id.clone())
+                .collect();
+            for extra in &mentions {
+                if !ids.iter().any(|id| id == extra) {
+                    ids.push(extra.clone());
+                }
+            }
+            ids
+        } else {
+            mentions
+        };
         let plan = speaker_plan(&channel, &mention_ids)?;
         let user_post = append_entry_tx(
             &tx,
@@ -1168,7 +1192,7 @@ impl ChannelRoom {
         });
         Ok(ChannelListItem {
             channel_id: channel.id.clone(),
-            title: channel.display_title(),
+            title: super::resolved_title(channel, &self.storage),
             is_direct: channel.is_direct(),
             lead_agent_id: channel.lead_agent_id.clone(),
             member_previews: channel

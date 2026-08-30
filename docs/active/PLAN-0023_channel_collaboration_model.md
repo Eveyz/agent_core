@@ -110,6 +110,8 @@ AgentTurn
 6. A2A 只能在当前 Channel 成员之间发生，并归入当前 Channel。禁止 get-or-create「该 agent 在该 project 的唯一 conversation」。
 7. 同一 Channel 在 V1 同时最多一个 root Run。
 8. 同一 Agent 在 V1 仍串行（现有 `ActiveAgentRuns`）。并行边界是 workspace lease，不是「同一 Coder 的实例数 N」。
+9. 投影生成的 Channel identity（名称、成员、instructions、真实 workspace 路径）是 runtime 可信上下文，必须合并进该 agent 的 system prompt。禁止把它放进会被 `Subagent::with_history()` 丢掉的 history system message。
+10. Team Channel 有两种运行模式：`SequentialReview`（未 @ 的默认：lead 实现，后续成员验证）和 `Discussion`（`@` / `@all`，或 instructions 含 `discussion`/`群聊`）。
 
 ## Scope
 
@@ -122,7 +124,7 @@ AgentTurn
 - 一个 Channel 同时最多一个 root Run。
 - 所有 Channel Run（含 solo Direct）都经过 workspace binding/lease。
 - **每个 Channel 都有专属 workspace**（`~/.agverse/channels/<channel_id>/workspace`），包括挂在 Project 下的 Channel。不要写 project root，也不要按 agent 建文件夹。失败时的 transcript dump 写在同级 `transcripts/`。
-- 默认 lead；未 @ 的 Team 消息给每个成员一次可选发言（觉得没必要就 `NO_REPLY`）。`@Agent`（可多个）点名那些人，他们必须回。
+- 默认 lead；未 @ 的 Team 消息默认 SequentialReview（lead 实现，后续成员验证，正确则可 `NO_REPLY`）。`@Agent`（可多个）与 `@all` 走 Discussion 且必须回。instructions 写 `discussion`/`群聊` 可强制群聊。
 - Channel Settings 管名称、说明、成员加减、artifacts；不是选 leader 的主入口。
 - `@` 非成员：先确认加入，再触发 Run。不自动拉人，也不静默失败。
 - V1 UI：按最近活动混排 Channel 与 Direct；`+` 分叉 New Agent / New Channel；等待原因拆开。
@@ -431,6 +433,7 @@ AgentPost       seq=9  author=Coder   “Rotation is fixed; Reviewer confirmed.�
 | T5 | Workspace：每个 Channel 独占 `~/.agverse/channels/<id>/workspace`；solo Direct 也走 lease；失败 transcript 写在同级 `transcripts/`。不再占用 project root，不按 agent 分目录 | agent_core | Done | 2026-08-28 |
 | T6 | Runner：`ResumeSession` 改为 `project(...)`；角色映射硬约束 | agent_core | Done | 2026-08-28 |
 | T7 | UI：混排 recents、`+` 菜单、New Channel 弹窗、等待原因、Agent 页不再拥有历史 | agent_core | Done | 2026-08-28 |
+| T8 | Trusted Channel context 进入 system prompt；SequentialReview 角色化 assignment 与 artifact handoff | agent_core | Done | 2026-08-30 |
 
 ## Milestones
 

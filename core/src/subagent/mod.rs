@@ -937,6 +937,29 @@ mod identity_tests {
             .insert("child-prompt".into(), tx);
         assert_eq!(parent.len(), 1);
     }
+
+    #[test]
+    fn with_history_drops_system_messages() {
+        use crate::types::Message;
+        let subagent = Subagent::new(
+            "reviewer",
+            SubagentConfig::default(),
+            &ModelConfig::default(),
+            ToolRegistry::new(),
+            PermissionConfig::default(),
+        )
+        .with_history(vec![
+            Message::system("untrusted channel dump"),
+            Message::user("hello"),
+        ]);
+        assert!(
+            !subagent
+                .messages()
+                .iter()
+                .any(|message| message.role == Role::System)
+        );
+        assert_eq!(subagent.messages()[0].content.as_deref(), Some("hello"));
+    }
 }
 
 impl Default for SubagentManager {

@@ -33,7 +33,7 @@ export function isPeerInboundMessage(message: AgentConversationMessage): boolean
 export type ConversationRenderItem =
   | { type: 'user'; key: string; message: AgentConversationMessage }
   | { type: 'peer'; key: string; message: AgentConversationMessage }
-  | { type: 'turn'; key: string; entry: ChatEntry; agentId?: string; error?: string }
+  | { type: 'turn'; key: string; entry: ChatEntry; agentId?: string; runId?: string; error?: string }
   | { type: 'system'; key: string; text: string }
   | {
       type: 'card';
@@ -44,6 +44,17 @@ export type ConversationRenderItem =
       author?: string;
     }
   | { type: 'pass_fold'; key: string; count: number; names: string[] };
+
+/** Latest user bubble, skipping system/card lines that follow it. */
+export function trailingUserContent(items: ConversationRenderItem[]): string | null {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.type === 'user') return item.message.content ?? null;
+    if (item.type === 'system' || item.type === 'card' || item.type === 'pass_fold') continue;
+    return null;
+  }
+  return null;
+}
 
 export interface OutboundReplyReceipt {
   message_id?: string;
@@ -150,6 +161,7 @@ export function groupChannelEntries(entries: ChannelEntry[]): ConversationRender
             type: 'turn',
             key: entry.id,
             agentId: entry.author,
+            runId: entry.run_id ?? undefined,
             error: error || undefined,
             entry: turnEntry(entry.id, [{ role: 'assistant', content }], false),
           });
@@ -479,4 +491,26 @@ export function conversationEventIsTerminal(event: unknown): boolean {
   return unwrapped?.type === 'SubagentEnd'
     || unwrapped?.type === 'AgentEnd'
     || unwrapped?.type === 'Aborted';
+}
+
+/** Keep the streaming overlay for the whole run. Drop it after the run ends. */
+export function shouldClearLiveTurn(args: {
+  liveTurn: Pick<LiveConversationTurn, 'endTime'> | null;
+  runActive: boolean;
+}): boolean {
+  if (!args.liveTurn) return false;
+  if (!args.liveTurn.endTime) return false;
+  return !args.runActive;
+}
+
+export function overlayHidesTimelineTurn(
+  item: ConversationRenderItem,
+  overlayAgentIds: Set<string>,
+  activeRunId?: string,
+): boolean {
+  if (item.type !== 'turn' || !item.agentId || !overlayAgentIds.has(item.agentId)) {
+    return false;
+  }
+  if (!activeRunId || !item.runId) return false;
+  return item.runId === activeRunId;
 }

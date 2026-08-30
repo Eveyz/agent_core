@@ -352,6 +352,7 @@ impl agent_core::AgentMessageExecutor for DesktopAgentMessageExecutor {
                         coordinator: self.swarm_coordinator.clone(),
                     }),
                 projected_messages: None,
+                projected_system_context: None,
             })
             .await;
         drop(approval_turn);
@@ -2856,7 +2857,7 @@ async fn run_agent_conversation_turn(
                 }
             })
     });
-    let projected_history = state
+    let projected = state
         .channel_room
         .store()
         .active_run(&conversation.id)
@@ -2868,7 +2869,7 @@ async fn run_agent_conversation_turn(
                 .project_run(&run.id, &conversation.agent_id)
                 .ok()
         });
-    let context_mode = if projected_history.is_some() {
+    let context_mode = if projected.is_some() {
         agent_core::agent_registry::CustomAgentContextMode::Projected
     } else {
         agent_core::agent_registry::CustomAgentContextMode::ResumeSession
@@ -2891,7 +2892,8 @@ async fn run_agent_conversation_turn(
             record_history: true,
             orchestration_context,
             swarm_context,
-            projected_messages: projected_history,
+            projected_messages: projected.as_ref().map(|input| input.history.clone()),
+            projected_system_context: projected.map(|input| input.trusted_system_context),
         })
         .await;
     drop(approval_turn);
@@ -3413,7 +3415,7 @@ async fn drive_channel_run(
                 .map(|agent| agent.name)
         })
         .collect();
-    let input = run.goal.clone();
+    let mode = agent_core::resolve_run_mode(&channel, &plan);
     let turn_group = run_id.clone();
     let mut bound_swarm_id: Option<String> = None;
     let turns = room.turns(&run_id).map_err(|error| error.to_string())?;
@@ -3458,13 +3460,38 @@ async fn drive_channel_run(
                     })
             })
             .collect::<Vec<_>>();
-        let orchestration = agent_core::group_room_orchestration_with_prior(
-            &channel.display_title(),
-            &speaker.name,
-            &member_names,
-            plan.optional_reply,
+        let projected = room
+            .project_run(&run_id, &speaker.id)
+            .map_err(|error| error.to_string())?;
+        let assignment = agent_core::speaker_assignment(
+            mode,
+            &speaker.id,
+            index,
+            &run.goal,
             &prior,
+            &projected.artifacts,
         );
+        let orchestration = match mode {
+            agent_core::ChannelRunMode::SequentialReview => {
+                agent_core::sequential_review_orchestration(
+                    &speaker.name,
+                    index,
+                    plan.optional_reply,
+                    &prior,
+                    &projected.artifacts,
+                )
+            }
+            agent_core::ChannelRunMode::Discussion => {
+                agent_core::group_room_orchestration_with_prior(
+                    &agent_core::resolved_title(&channel, &state.storage),
+                    &speaker.name,
+                    &member_names,
+                    plan.optional_reply,
+                    &prior,
+                )
+            }
+        };
+        let input = assignment.objective;
         let mut attempts = 0;
         loop {
             let executed = run_agent_conversation_turn(
@@ -3479,7 +3506,7 @@ async fn drive_channel_run(
                 Some(orchestration.clone()),
                 false,
                 if index == 0 {
-                    Some(input.clone())
+                    Some(run.goal.clone())
                 } else {
                     None
                 },
@@ -3704,6 +3731,7 @@ async fn run_agent_standalone(
             orchestration_context: None,
             swarm_context: None,
             projected_messages: None,
+            projected_system_context: None,
         })
         .await;
     lease.finish();

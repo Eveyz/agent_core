@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { insertAgentMentionToken, resolveAgentMentions } from './agentMentions';
+import { insertAgentMentionToken, insertAllMentionToken, resolveAgentMentions, resolveChannelMentions } from './agentMentions';
 import type { AgentDef } from '../../features/agents/types';
 
 const coder: AgentDef = {
@@ -45,5 +45,22 @@ describe('insertAgentMentionToken', () => {
 
   it('completes an active mention query without replacing earlier text', () => {
     expect(insertAgentMentionToken('Please ask @co', coder)).toBe('Please ask @coder ');
+  });
+
+  it('completes @all from a partial mention', () => {
+    expect(insertAllMentionToken('hey @a')).toBe('hey @all ');
+  });
+});
+
+describe('resolveChannelMentions', () => {
+  it('expands @all to every channel member', () => {
+    expect(resolveChannelMentions('@all ship it', [], [coder], ['agent-coder', 'reviewer'])).toEqual([
+      { agent_id: 'agent-coder', revision_id: 'rev-coder' },
+      { agent_id: 'reviewer', revision_id: '' },
+    ]);
+  });
+
+  it('does not expand ordinary room talk into member mentions', () => {
+    expect(resolveChannelMentions('ship it', [], [coder], ['agent-coder'])).toEqual([]);
   });
 });

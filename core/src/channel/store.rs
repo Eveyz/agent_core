@@ -910,7 +910,7 @@ fn load_run(db: &rusqlite::Connection, run_id: &str) -> Result<Option<ChannelRun
 
 const MAX_ARTIFACTS: usize = 200;
 
-fn list_artifacts_under(root: &Path) -> Result<Vec<ChannelArtifact>> {
+pub(crate) fn list_artifacts_under(root: &Path) -> Result<Vec<ChannelArtifact>> {
     if !root.exists() {
         return Ok(Vec::new());
     }

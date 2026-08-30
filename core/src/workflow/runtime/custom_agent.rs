@@ -103,6 +103,7 @@ impl ActivityAdapter for CustomAgentActivityAdapter {
                 orchestration_context: None,
                 swarm_context: None,
                 projected_messages: None,
+                projected_system_context: None,
             })
             .await?;
 

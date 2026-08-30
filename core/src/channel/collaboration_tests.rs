@@ -1,0 +1,383 @@
+use crate::agent_registry::{AgentDef, assemble_projected_request};
+use crate::memory::storage::Storage;
+use crate::types::{Message, Role};
+
+use super::{
+    ChannelEntryType, ChannelRunMode, ChannelStore, CreateChannel, PriorSpeaker, USER_AUTHOR,
+    project, resolve_run_mode, sequential_review_orchestration, speaker_assignment, speaker_plan,
+};
+
+fn store_with_coder_and_debugger() -> (tempfile::TempDir, ChannelStore) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Storage::new(directory.path().join("test.db").to_str().expect("path")).expect("storage");
+    for (id, name, prompt) in [
+        ("coder", "Coder", "You implement in the shared workspace."),
+        ("debugger", "Debugger", "You are very good debugger."),
+    ] {
+        crate::agent_registry::create(
+            &storage,
+            &AgentDef {
+                id: id.into(),
+                name: name.into(),
+                system_prompt: prompt.into(),
+                ..AgentDef::default()
+            },
+        )
+        .expect("agent");
+    }
+    (directory, ChannelStore::new(storage))
+}
+
+fn team_with_coder_post(store: &ChannelStore) -> (String, String) {
+    let channel = store
+        .create(CreateChannel {
+            title: "pandas lab".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .expect("team");
+    store
+        .update(
+            &channel.id,
+            None,
+            Some("Share the workspace. Verify before claiming success."),
+        )
+        .expect("instructions");
+    let request = "同志们，给我搞一个 pandas 生成简单 df";
+    store
+        .append_entry(
+            &channel.id,
+            None,
+            ChannelEntryType::UserPost,
+            USER_AUTHOR,
+            serde_json::json!({ "text": request }),
+        )
+        .unwrap();
+    let run = store.start_run(&channel.id, "coder", request).unwrap();
+    store
+        .append_entry(
+            &channel.id,
+            Some(&run.id),
+            ChannelEntryType::AgentPost,
+            "coder",
+            serde_json::json!({
+                "text": "Created pandas_demo.py and ran it.",
+                "success": true,
+                "artifacts": ["pandas_demo.py"]
+            }),
+        )
+        .unwrap();
+    (channel.id, run.id)
+}
+
+#[test]
+fn projected_system_context_reaches_provider() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let (channel_id, run_id) = team_with_coder_post(&store);
+    let channel = store.get(&channel_id).unwrap();
+    let run = store.run(&run_id).unwrap();
+    let entries = store.entries(&channel_id).unwrap();
+    let debugger = project(
+        &channel,
+        &run,
+        "debugger",
+        &entries,
+        &run.goal,
+        None,
+        Vec::new(),
+        "/tmp/channels/pandas-lab/workspace",
+        "rw",
+    );
+    let projected = debugger.to_projected_input();
+    assert!(
+        !projected
+            .history
+            .iter()
+            .any(|message| message.role == Role::System),
+        "trusted Channel context must not sit in history"
+    );
+
+    let dropped = assemble_projected_request("You are very good debugger.", None, None, {
+        let mut messages = vec![Message::system(&projected.trusted_system_context)];
+        messages.extend(projected.history.clone());
+        messages
+    });
+    assert!(
+        !dropped
+            .system_prompt
+            .contains("/tmp/channels/pandas-lab/workspace"),
+        "history system messages must stay dropped"
+    );
+
+    let assembled = assemble_projected_request(
+        "You are very good debugger.",
+        Some(&projected.trusted_system_context),
+        None,
+        projected.history.clone(),
+    );
+    let prompt = assembled.system_prompt;
+    assert!(prompt.contains("You are very good debugger."));
+    assert!(prompt.contains("pandas lab"));
+    assert!(prompt.contains("coder"));
+    assert!(prompt.contains("debugger"));
+    assert!(prompt.contains("Share the workspace. Verify before claiming success."));
+    assert!(prompt.contains("/tmp/channels/pandas-lab/workspace"));
+    assert!(prompt.contains(&run.goal));
+    assert!(
+        !assembled
+            .history
+            .iter()
+            .any(|message| message.role == Role::System)
+    );
+}
+
+#[test]
+fn second_speaker_sees_first_speaker_post() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let (channel_id, run_id) = team_with_coder_post(&store);
+    let projected = project(
+        &store.get(&channel_id).unwrap(),
+        &store.run(&run_id).unwrap(),
+        "debugger",
+        &store.entries(&channel_id).unwrap(),
+        "同志们，给我搞一个 pandas 生成简单 df",
+        None,
+        Vec::new(),
+        "/tmp/ws",
+        "rw",
+    )
+    .to_projected_input();
+    assert!(projected.history.iter().any(|message| {
+        message.role == Role::User
+            && message.content.as_deref().is_some_and(|text| {
+                text.contains("Agent coder:") && text.contains("pandas_demo.py")
+            })
+    }));
+}
+
+#[test]
+fn all_channel_turns_share_workspace() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let (channel_id, run_id) = team_with_coder_post(&store);
+    let channel = store.get(&channel_id).unwrap();
+    let run = store.run(&run_id).unwrap();
+    let entries = store.entries(&channel_id).unwrap();
+    let workspace = "/tmp/shared-channel/workspace";
+    let coder = project(
+        &channel,
+        &run,
+        "coder",
+        &entries,
+        &run.goal,
+        None,
+        Vec::new(),
+        workspace,
+        "rw",
+    )
+    .to_projected_input();
+    let debugger = project(
+        &channel,
+        &run,
+        "debugger",
+        &entries,
+        &run.goal,
+        None,
+        Vec::new(),
+        workspace,
+        "rw",
+    )
+    .to_projected_input();
+    assert_eq!(coder.workspace_path, debugger.workspace_path);
+    assert_eq!(coder.workspace_path, workspace);
+}
+
+#[test]
+fn other_agent_post_is_not_assistant_history() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let (channel_id, run_id) = team_with_coder_post(&store);
+    let projected = project(
+        &store.get(&channel_id).unwrap(),
+        &store.run(&run_id).unwrap(),
+        "debugger",
+        &store.entries(&channel_id).unwrap(),
+        "同志们，给我搞一个 pandas 生成简单 df",
+        None,
+        Vec::new(),
+        "/tmp/ws",
+        "rw",
+    )
+    .to_projected_input();
+    let assistant: Vec<_> = projected
+        .history
+        .iter()
+        .filter(|message| message.role == Role::Assistant)
+        .collect();
+    assert!(assistant.is_empty());
+}
+
+#[test]
+fn debugger_receives_review_assignment_not_original_assignment() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let channel = store
+        .create(CreateChannel {
+            title: "pandas lab".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .unwrap();
+    let plan = speaker_plan(&channel, &[]).unwrap();
+    let mode = resolve_run_mode(&channel, &plan);
+    assert_eq!(mode, ChannelRunMode::SequentialReview);
+    let request = "同志们，给我搞一个 pandas 生成简单 df";
+    let coder = speaker_assignment(mode, "coder", 0, request, &[], &[]);
+    assert!(coder.objective.contains("Implement the user's request"));
+    assert!(coder.objective.contains(request));
+    let debugger = speaker_assignment(
+        mode,
+        "debugger",
+        1,
+        request,
+        &[PriorSpeaker {
+            agent_id: "coder".into(),
+            name: "Coder".into(),
+            status: "completed".into(),
+        }],
+        &["pandas_demo.py".into()],
+    );
+    assert!(
+        debugger
+            .objective
+            .contains("Do not redo the user's original task")
+    );
+    assert!(debugger.objective.contains("pandas_demo.py"));
+    assert!(!debugger.objective.starts_with(request));
+    assert_eq!(debugger.depends_on, ["coder"]);
+}
+
+#[test]
+fn valid_coder_result_allows_debugger_to_pass() {
+    let assignment = speaker_assignment(
+        ChannelRunMode::SequentialReview,
+        "debugger",
+        1,
+        "build a dataframe",
+        &[PriorSpeaker {
+            agent_id: "coder".into(),
+            name: "Coder".into(),
+            status: "completed".into(),
+        }],
+        &["pandas_demo.py".into()],
+    );
+    assert!(assignment.objective.contains("NO_REPLY"));
+    let orchestration = sequential_review_orchestration(
+        "Debugger",
+        1,
+        true,
+        &[PriorSpeaker {
+            agent_id: "coder".into(),
+            name: "Coder".into(),
+            status: "completed".into(),
+        }],
+        &["pandas_demo.py".into()],
+    );
+    assert!(orchestration.contains("NO_REPLY"));
+    assert!(orchestration.contains("Do not redo the original task"));
+}
+
+#[test]
+fn broken_coder_result_produces_debugger_finding() {
+    let assignment = speaker_assignment(
+        ChannelRunMode::SequentialReview,
+        "debugger",
+        1,
+        "build a dataframe",
+        &[PriorSpeaker {
+            agent_id: "coder".into(),
+            name: "Coder".into(),
+            status: "completed".into(),
+        }],
+        &["pandas_demo.py".into()],
+    );
+    assert!(assignment.objective.contains("Report correctness problems"));
+    assert!(assignment.objective.contains("Never invent command output"));
+    assert!(assignment.objective.contains("how to reproduce"));
+}
+
+#[test]
+fn artifact_paths_are_attached_to_next_turn() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let (channel_id, run_id) = team_with_coder_post(&store);
+    let projected = project(
+        &store.get(&channel_id).unwrap(),
+        &store.run(&run_id).unwrap(),
+        "debugger",
+        &store.entries(&channel_id).unwrap(),
+        "同志们，给我搞一个 pandas 生成简单 df",
+        None,
+        Vec::new(),
+        "/tmp/ws",
+        "rw",
+    )
+    .to_projected_input();
+    assert_eq!(projected.artifacts, ["pandas_demo.py"]);
+    assert!(projected.trusted_system_context.contains("pandas_demo.py"));
+}
+
+#[test]
+fn direct_channel_keeps_the_original_user_request() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let channel = store
+        .create_direct("coder", "__adhoc_chat__")
+        .expect("direct");
+    let plan = speaker_plan(&channel, &[]).unwrap();
+    assert_eq!(
+        resolve_run_mode(&channel, &plan),
+        ChannelRunMode::Discussion
+    );
+    let assignment = speaker_assignment(
+        ChannelRunMode::Discussion,
+        "coder",
+        0,
+        "who are you",
+        &[],
+        &[],
+    );
+    assert_eq!(assignment.objective, "who are you");
+}
+
+#[test]
+fn discussion_mode_keeps_group_chat_assignments() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let mut channel = store
+        .create(CreateChannel {
+            title: "standup".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .unwrap();
+    channel.instructions = "This is a discussion room.".into();
+    let plan = speaker_plan(&channel, &[]).unwrap();
+    assert!(plan.optional_reply);
+    assert_eq!(
+        resolve_run_mode(&channel, &plan),
+        ChannelRunMode::Discussion
+    );
+    let request = "what can we do";
+    let debugger = speaker_assignment(
+        ChannelRunMode::Discussion,
+        "debugger",
+        1,
+        request,
+        &[PriorSpeaker {
+            agent_id: "coder".into(),
+            name: "Coder".into(),
+            status: "completed".into(),
+        }],
+        &[],
+    );
+    assert_eq!(debugger.objective, request);
+}

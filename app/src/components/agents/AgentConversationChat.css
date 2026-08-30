@@ -384,8 +384,11 @@
   cursor: pointer;
 }
 
-.agent-conversation-mentions button:hover {
-  background: var(--bg-hover);
+.agent-conversation-mentions button:hover,
+.agent-conversation-mentions button.selected,
+.agent-conversation-mentions button[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-secondary));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
 }
 
 .agent-conversation-mentions small {
@@ -910,13 +913,6 @@
   color: var(--text-tertiary);
   font-size: 12px;
   text-align: center;
-}
-
-.agent-ask-everyone {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  cursor: pointer;
 }
 
 .agent-channel-card {

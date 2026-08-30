@@ -8,7 +8,9 @@ mod room;
 mod speakers;
 mod store;
 
-pub use projection::{AgentTurnContext, ChannelContext, RunContext, causal_entries, project};
+pub use projection::{
+    AgentTurnContext, ChannelContext, ProjectedTurnInput, RunContext, causal_entries, project,
+};
 pub use room::{
     AgentTurnKind, AgentTurnLedger, AgentTurnStatus, ChannelCommand, ChannelListItem,
     ChannelListPage, ChannelRoom, CommandOutcome, FakeExecutor, ListScope, LiveTurn, ObserveCursor,
@@ -16,14 +18,17 @@ pub use room::{
     RunView, SpeakerOutput, SystemClock,
 };
 pub use speakers::{
-    PriorSpeaker, SpeakerPlan, group_room_orchestration, group_room_orchestration_with_prior,
-    is_silent_reply, speaker_plan,
+    AgentTurnAssignment, ChannelRunMode, PriorSpeaker, SpeakerPlan, group_room_orchestration,
+    group_room_orchestration_with_prior, is_silent_reply, resolve_run_mode,
+    sequential_review_orchestration, speaker_assignment, speaker_plan, text_addresses_all,
 };
 pub use store::ChannelStore;
 pub(crate) use store::append_entry_tx;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::memory::storage::Storage;
 
 pub const USER_AUTHOR: &str = "user";
 pub const SYSTEM_AUTHOR: &str = "system";
@@ -258,11 +263,32 @@ impl Channel {
     }
 
     pub fn display_title(&self) -> String {
-        if !self.title.trim().is_empty() {
+        let stored = self.title.trim();
+        if !stored.is_empty() && stored != self.id && stored != self.lead_agent_id {
             return self.title.clone();
         }
         self.lead_agent_id.clone()
     }
+}
+
+fn title_is_placeholder(channel: &Channel) -> bool {
+    let stored = channel.title.trim();
+    stored.is_empty() || stored == channel.id || stored == channel.lead_agent_id
+}
+
+/// Recents and the chat header should show the persona name, not a UUID.
+/// Direct chats always follow the live lead name. Team chats keep a real title.
+pub fn resolved_title(channel: &Channel, storage: &Storage) -> String {
+    if let Ok(agent) = crate::agent_registry::get(storage, &channel.lead_agent_id) {
+        if channel.is_direct() || title_is_placeholder(channel) {
+            return agent.name;
+        }
+    }
+    let stored = channel.title.trim();
+    if !stored.is_empty() {
+        return stored.to_string();
+    }
+    channel.lead_agent_id.clone()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +307,8 @@ pub struct CreateChannel {
     pub lead_agent_id: String,
 }
 
+#[cfg(test)]
+mod collaboration_tests;
 #[cfg(test)]
 mod room_tests;
 #[cfg(test)]

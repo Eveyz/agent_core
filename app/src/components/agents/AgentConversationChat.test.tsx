@@ -413,13 +413,16 @@ describe("AgentConversationChat contact experience", () => {
     expect(container.querySelector('[title="Channel settings"]')).not.toBeNull();
   });
 
-  it("opens channel settings for a team channel", async () => {
+  it("opens channel settings for a team channel, not agent settings", async () => {
     mocks.invoke.mockImplementation((command: string) => {
       if (command === "list_channel_artifacts") return Promise.resolve([]);
       return Promise.resolve(conversationView());
     });
+    const onOpenAgentSettings = vi.fn();
     await act(async () => {
-      root.render(<AgentConversationChat agent={coder} />);
+      root.render(
+        <AgentConversationChat agent={coder} onOpenAgentSettings={onOpenAgentSettings} />,
+      );
     });
     await act(async () => {
       (container.querySelector('[title="Channel settings"]') as HTMLButtonElement).click();
@@ -427,6 +430,8 @@ describe("AgentConversationChat contact experience", () => {
     expect(container.textContent).toContain("Channel settings");
     expect(container.textContent).toContain("Members");
     expect(container.textContent).toContain("Artifacts");
+    expect(container.querySelector('[title="Configure Coder"]')).toBeNull();
+    expect(onOpenAgentSettings).not.toHaveBeenCalled();
   });
 
   it("opens agent settings from a direct conversation, not channel settings", async () => {
@@ -446,7 +451,7 @@ describe("AgentConversationChat contact experience", () => {
       );
     });
 
-    expect(container.querySelector('[title="Channel settings"]')).not.toBeNull();
+    expect(container.querySelector('[title="Channel settings"]')).toBeNull();
     const settings = container.querySelector(
       '[title="Configure Coder"]',
     ) as HTMLButtonElement;
@@ -476,6 +481,81 @@ describe("AgentConversationChat contact experience", () => {
     await act(async () => option.click());
     expect(textarea.value).toBe("@Debugger ");
     expect(container.querySelector('[aria-label="Remove Debugger"]')).not.toBeNull();
+  });
+
+  it("does not show an Ask everyone checkbox", async () => {
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+    expect(container.textContent).not.toContain("Ask everyone");
+  });
+
+  it("offers @all and moves the highlight with arrow keys", async () => {
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )?.set;
+      valueSetter?.call(textarea, "@");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const options = [...container.querySelectorAll(".agent-conversation-mentions button")];
+    expect(options[0]?.textContent).toContain("all");
+    expect(options[0]?.getAttribute("aria-selected")).toBe("true");
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }),
+      );
+    });
+    const moved = [...container.querySelectorAll(".agent-conversation-mentions button")];
+    expect(moved[1]?.getAttribute("aria-selected")).toBe("true");
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }),
+      );
+    });
+    expect(textarea.value).toBe("@Coder ");
+  });
+
+  it("sends @all as every channel member", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "open_agent_conversation") return Promise.resolve(conversationView());
+      if (command === "send_agent_conversation_message") return new Promise(() => {});
+      return Promise.resolve(undefined);
+    });
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )?.set;
+      valueSetter?.call(textarea, "@all ship it");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const send = container.querySelector('[aria-label="Send message"]') as HTMLButtonElement;
+    await act(async () => send.click());
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "send_agent_conversation_message",
+      expect.objectContaining({
+        input: "@all ship it",
+        agentMentions: expect.arrayContaining([
+          expect.objectContaining({ agent_id: "coder" }),
+          expect.objectContaining({ agent_id: "debugger" }),
+          expect.objectContaining({ agent_id: "reviewer" }),
+        ]),
+      }),
+    );
+    const payload = mocks.invoke.mock.calls.find(
+      ([command]) => command === "send_agent_conversation_message",
+    )?.[1] as { askEveryone?: boolean };
+    expect(payload.askEveryone).toBeUndefined();
   });
 
   it("sends a message that mentions more than one agent", async () => {
@@ -583,6 +663,40 @@ describe("AgentConversationChat contact experience", () => {
     );
   });
 
+  it("does not draw a second bubble when the timeline already has the sent message", async () => {
+    const view = conversationView();
+    view.entries = [
+      {
+        id: "entry-user-1",
+        channel_id: "conversation-coder",
+        entry_type: "user_post",
+        author: "user",
+        payload: { text: "怎么说 同志们 给我搞一个 pandas 生成一个简单的 df" },
+        sequence: 1,
+        created_at: "2026-08-25T00:00:00Z",
+        updated_at: "2026-08-25T00:00:00Z",
+      },
+    ];
+    view.pending_messages = [
+      {
+        turn_id: "coder-turn",
+        content: "怎么说 同志们 给我搞一个 pandas 生成一个简单的 df",
+      },
+    ];
+    view.wait_reason = "waiting_for_agent";
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "list_channel_artifacts") return Promise.resolve([]);
+      return Promise.resolve(view);
+    });
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+
+    expect(container.querySelectorAll(".user-msg")).toHaveLength(1);
+    expect(container.querySelector('[data-testid="pending-user-message"]')).toBeNull();
+    expect(container.textContent).toContain("Waiting for agent");
+  });
+
   it("streams live thinking into the chat turn UI", async () => {
     await act(async () => {
       root.render(<AgentConversationChat agent={coder} />);
@@ -607,6 +721,56 @@ describe("AgentConversationChat contact experience", () => {
     expect(container.textContent).toContain("planning the script");
     expect(container.querySelector(".agent-turn-avatar.working")).not.toBeNull();
     expect(container.querySelector('[data-testid="agent-turn-status"]')?.textContent).toMatch(/Working/);
+  });
+
+  it("keeps streamed thinking after send returns the channel view", async () => {
+    let finishSend: ((value: { view: AgentConversationView; deliveries: unknown[] }) => void) | undefined;
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "list_channel_artifacts") return Promise.resolve([]);
+      if (command === "send_agent_conversation_message") {
+        return new Promise((resolve) => {
+          finishSend = resolve;
+        });
+      }
+      return Promise.resolve(conversationView());
+    });
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )?.set;
+      valueSetter?.call(textarea, "build the calculator");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      (container.querySelector('[aria-label="Send message"]') as HTMLButtonElement).click();
+    });
+    await act(async () => {
+      mocks.listeners.get("agent-conversation-event")?.({
+        payload: {
+          conversation_id: "conversation-coder",
+          agent_id: "coder",
+          turn_id: "turn-1",
+          event: {
+            SubagentMessageUpdate: {
+              subagent_id: "coder",
+              message_id: "m1",
+              delta: { Thinking: "planning the script" },
+            },
+          },
+        },
+      });
+    });
+    expect(container.textContent).toContain("planning the script");
+    await act(async () => {
+      finishSend?.({ view: conversationView(), deliveries: [] });
+    });
+    expect(container.textContent).toContain("planning the script");
+    expect(container.querySelector(".agent-turn-avatar.working")).not.toBeNull();
   });
 
   it("does not carry a pending contact's working state into another agent", async () => {

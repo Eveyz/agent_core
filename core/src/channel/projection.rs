@@ -64,15 +64,36 @@ pub struct AgentTurnContext {
     pub workspace_access: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProjectedTurnInput {
+    /// Runtime-owned Channel identity. Must be merged into the agent system
+    /// prompt — never passed through `Subagent::with_history()`.
+    pub trusted_system_context: String,
+    pub history: Vec<Message>,
+    pub artifacts: Vec<String>,
+    pub workspace_path: String,
+}
+
 impl AgentTurnContext {
-    /// Convert the projection into LLM messages. Only this agent's own
-    /// `AgentPost` history is `assistant`. Everything else is authored context.
+    pub fn to_projected_input(&self) -> ProjectedTurnInput {
+        ProjectedTurnInput {
+            trusted_system_context: self.system_block(),
+            history: self.history_messages(),
+            artifacts: self.artifacts.clone(),
+            workspace_path: self.workspace_path.clone(),
+        }
+    }
+
+    /// History only. Trusted Channel identity lives in `system_block()`.
     pub fn to_messages(&self) -> Vec<Message> {
+        self.history_messages()
+    }
+
+    fn history_messages(&self) -> Vec<Message> {
         let skip_request = self.timeline.iter().rposition(|entry| {
             entry.entry_type == ChannelEntryType::UserPost && entry.text() == self.request
         });
         let mut messages = Vec::new();
-        messages.push(Message::system(&self.system_block()));
         for (index, entry) in self.timeline.iter().enumerate() {
             if skip_request == Some(index) {
                 // The runner still appends `request` as the current user turn.
@@ -93,7 +114,7 @@ impl AgentTurnContext {
         messages
     }
 
-    fn system_block(&self) -> String {
+    pub fn system_block(&self) -> String {
         let mut lines = vec![
             format!(
                 "You are agent {} in channel {}.",

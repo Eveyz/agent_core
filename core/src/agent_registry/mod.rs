@@ -26,7 +26,8 @@ pub use history::{
 };
 pub use memory::{AgentMemoryRecord, AgentMemoryStore};
 pub use runner::{
-    CustomAgentContextMode, CustomAgentInvocation, CustomAgentRunResult, CustomAgentRunner,
+    AssembledProjectedRequest, CustomAgentContextMode, CustomAgentInvocation, CustomAgentRunResult,
+    CustomAgentRunner, assemble_projected_request, merge_trusted_runtime_context,
 };
 pub use skill_drafts::{
     DraftGenerationResult, SkillDraft, approve_draft, generate_drafts, get_draft, list_drafts,

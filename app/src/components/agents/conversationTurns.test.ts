@@ -4,7 +4,10 @@ import {
   createLiveTurn,
   groupChannelEntries,
   groupConversationItems,
+  overlayHidesTimelineTurn,
   placeOutboundReplyReceipts,
+  shouldClearLiveTurn,
+  trailingUserContent,
 } from './conversationTurns';
 import type { AgentConversationMessage } from '../../features/agents/types';
 
@@ -235,5 +238,69 @@ describe('applyConversationAgentEvent', () => {
       active: false,
     });
     expect(turn.endTime).toBeDefined();
+  });
+});
+
+describe('shouldClearLiveTurn', () => {
+  it('keeps an in-flight overlay even after the run later goes idle', () => {
+    expect(
+      shouldClearLiveTurn({
+        liveTurn: { endTime: undefined },
+        runActive: false,
+      }),
+    ).toBe(false);
+  });
+
+  it('drops a finished overlay only after the run is no longer active', () => {
+    expect(
+      shouldClearLiveTurn({
+        liveTurn: { endTime: 1 },
+        runActive: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldClearLiveTurn({
+        liveTurn: { endTime: 1 },
+        runActive: false,
+      }),
+    ).toBe(true);
+  });
+});
+
+describe('overlayHidesTimelineTurn', () => {
+  it('hides the persisted agent post while the live overlay covers that speaker', () => {
+    expect(
+      overlayHidesTimelineTurn(
+        {
+          type: 'turn',
+          key: 'e2',
+          agentId: 'coder',
+          runId: 'run-1',
+          entry: { id: 'e2', type: 'turn', blocks: [] },
+        },
+        new Set(['coder']),
+        'run-1',
+      ),
+    ).toBe(true);
+  });
+});
+
+describe('trailingUserContent', () => {
+  it('returns the last user bubble even if a system line follows', () => {
+    expect(
+      trailingUserContent([
+        { type: 'user', key: 'u1', message: { role: 'user', content: 'ship it' } },
+        { type: 'system', key: 's1', text: 'Queued #1' },
+      ]),
+    ).toBe('ship it');
+  });
+
+  it('does not treat an older user bubble as trailing after an agent reply', () => {
+    expect(
+      trailingUserContent([
+        { type: 'user', key: 'u1', message: { role: 'user', content: 'ship it' } },
+        { type: 'turn', key: 't1', entry: { id: 't1', type: 'turn', blocks: [] } },
+      ]),
+    ).toBeNull();
   });
 });

@@ -3,17 +3,27 @@ import type { AgentMentionPayload } from './imageAttachments';
 
 export type SelectedAgentMention = AgentMentionPayload & { token: string };
 
+export const ALL_MENTION_TOKEN = '@all';
+
 function tokenForAgent(agent: AgentDef): string {
   return `@${agent.name.trim().replace(/\s+/g, '_')}`;
 }
 
-export function insertAgentMentionToken(input: string, agent: AgentDef): string {
-  const token = tokenForAgent(agent);
+export function insertMentionToken(input: string, token: string): string {
+  const mention = token.startsWith('@') ? token : `@${token}`;
   if (/(?:^|\s)@[^\s]*$/u.test(input)) {
-    return input.replace(/@[^\s]*$/u, `${token} `);
+    return input.replace(/@[^\s]*$/u, `${mention} `);
   }
   const separator = input.length > 0 && !/\s$/u.test(input) ? " " : "";
-  return `${input}${separator}${token} `;
+  return `${input}${separator}${mention} `;
+}
+
+export function insertAgentMentionToken(input: string, agent: AgentDef): string {
+  return insertMentionToken(input, tokenForAgent(agent));
+}
+
+export function insertAllMentionToken(input: string): string {
+  return insertMentionToken(input, ALL_MENTION_TOKEN);
 }
 
 function containsMentionToken(input: string, token: string): boolean {
@@ -22,6 +32,10 @@ function containsMentionToken(input: string, token: string): boolean {
     `(^|\\s)${escaped}(?=\\s|$|[.,!?，。！？:：;；])`,
     'u',
   ).test(input);
+}
+
+export function containsAllMention(input: string): boolean {
+  return containsMentionToken(input, ALL_MENTION_TOKEN);
 }
 
 /**
@@ -64,5 +78,25 @@ export function resolveAgentMentions(
     });
   }
 
+  return [...resolved.values()];
+}
+
+export function resolveChannelMentions(
+  input: string,
+  selected: SelectedAgentMention[],
+  agents: AgentDef[],
+  memberIds: string[],
+): AgentMentionPayload[] {
+  const mentioned = resolveAgentMentions(input, selected, agents);
+  if (!containsAllMention(input)) return mentioned;
+  const resolved = new Map(mentioned.map((item) => [item.agent_id, item]));
+  const agentsById = new Map(agents.map((agent) => [agent.id, agent]));
+  for (const agentId of memberIds) {
+    if (resolved.has(agentId)) continue;
+    resolved.set(agentId, {
+      agent_id: agentId,
+      revision_id: agentsById.get(agentId)?.updated_at ?? '',
+    });
+  }
   return [...resolved.values()];
 }
