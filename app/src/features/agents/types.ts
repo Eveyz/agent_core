@@ -50,6 +50,129 @@ export interface AgentMemoryRecord {
   created_at: string;
 }
 
+export interface ChannelMembership {
+  channel_id: string;
+  agent_id: string;
+  role: 'lead' | 'member';
+  joined_at: string;
+}
+
+export interface Channel {
+  id: string;
+  title: string;
+  project_id: string;
+  lead_agent_id: string;
+  session_id: string;
+  instructions: string;
+  unread_count: number;
+  created_at: string;
+  updated_at: string;
+  members: ChannelMembership[];
+}
+
+export type ChannelEntryType =
+  | 'user_post'
+  | 'agent_post'
+  | 'delegation_card'
+  | 'approval_request'
+  | 'input_request'
+  | 'run_status'
+  | 'membership_event';
+
+export interface ChannelEntry {
+  id: string;
+  channel_id: string;
+  run_id?: string | null;
+  entry_type: ChannelEntryType;
+  author: string;
+  payload: Record<string, unknown>;
+  sequence: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChannelListItem {
+  channel_id: string;
+  title: string;
+  is_direct: boolean;
+  lead_agent_id: string;
+  member_previews: string[];
+  last_entry_preview: string;
+  last_author: string;
+  last_activity_at: string;
+  unread_count: number;
+  run_state: string;
+  queue_depth: number;
+  needs_user_action: boolean;
+}
+
+export interface ChannelListPage {
+  items: ChannelListItem[];
+}
+
+export interface QueuedRunView {
+  run_id: string;
+  request_entry_id: string;
+  queue_position: number;
+  enqueued_at: string;
+  speaker_plan_snapshot?: { agent_ids?: string[]; optional_reply?: boolean };
+}
+
+export interface AgentTurnLedger {
+  id: string;
+  run_id: string;
+  agent_id: string;
+  ordinal: number;
+  kind?: string;
+  status: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  agent_post_id?: string | null;
+  error?: string;
+}
+
+export interface RunOutcome {
+  successful_post_ids: string[];
+  failed_agents: string[];
+  passed_agents: string[];
+  cancelled_agents: string[];
+  final_post_id?: string | null;
+}
+
+export interface ChannelRunView {
+  run: {
+    id: string;
+    channel_id: string;
+    status: string;
+    current_speaker?: string;
+    request_entry_id?: string;
+    summary?: string;
+    error?: string;
+  };
+  turns: AgentTurnLedger[];
+  outcome?: RunOutcome | null;
+}
+
+export interface ChannelLiveTurn {
+  turn_id: string;
+  agent_id: string;
+  overlay_revision: number;
+  blocks: unknown[];
+}
+
+export interface PendingAction {
+  kind: string;
+  run_id: string;
+  turn_id?: string | null;
+  prompt: string;
+}
+
+export interface ChannelArtifact {
+  relative_path: string;
+  size: number;
+  is_dir: boolean;
+}
+
 export interface AgentConversation {
   id: string;
   agent_id: string;
@@ -86,8 +209,15 @@ export interface AgentConversationView {
     events: AgentMessageEvent[];
   };
   swarm?: AgentSwarmSnapshot | null;
+  channel?: Channel | null;
+  entries?: ChannelEntry[];
+  wait_reason?: string | null;
   approvals?: AgentConversationApprovalRequired[];
   pending_messages?: AgentConversationPendingMessage[];
+  active_run?: ChannelRunView | null;
+  queued_runs?: QueuedRunView[];
+  live_turns?: ChannelLiveTurn[];
+  pending_actions?: PendingAction[];
 }
 
 export interface AgentConversationPendingMessage {

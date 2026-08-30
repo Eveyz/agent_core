@@ -102,6 +102,7 @@ impl ActivityAdapter for CustomAgentActivityAdapter {
                 record_history: config.record_history,
                 orchestration_context: None,
                 swarm_context: None,
+                projected_messages: None,
             })
             .await?;
 

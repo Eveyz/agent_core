@@ -73,6 +73,10 @@ pub struct SubagentConfig {
     /// condition when multiple subagents run concurrently on the same thread pool.
     #[serde(default)]
     pub working_dir: Option<std::path::PathBuf>,
+    /// Recovery transcript directory. When set, abort dumps land here instead
+    /// of the global `~/.agverse/subagents` folder.
+    #[serde(default)]
+    pub transcript_root: Option<std::path::PathBuf>,
     /// Recursion depth from the top-level agent (0 = top-level Run's agent
     /// itself, 1 = its direct subagent, 2 = grand-subagent, …).
     /// Used by `spawn_single` to refuse spawning past the configured limit
@@ -124,6 +128,7 @@ impl Default for SubagentConfig {
             temperature: None,
             result_strategy: ResultStrategy::Auto,
             working_dir: None,
+            transcript_root: None,
             recursion_depth: 0,
         }
     }
@@ -245,7 +250,10 @@ impl Subagent {
         let registry = Self::wire_working_dir(registry, &config);
 
         let id = uuid::Uuid::new_v4().to_string();
-        let transcript = TranscriptRecorder::in_default_root(&id).map(Mutex::new);
+        let transcript = match config.transcript_root.as_ref() {
+            Some(root) => TranscriptRecorder::new_in(root, &id).ok().map(Mutex::new),
+            None => TranscriptRecorder::in_default_root(&id).map(Mutex::new),
+        };
         Self {
             id,
             role_name: role_name.to_string(),
@@ -842,6 +850,13 @@ impl Subagent {
         self.transcript
             .as_ref()
             .and_then(|recorder| recorder.lock().persisted_path().map(ToOwned::to_owned))
+    }
+
+    /// Recorder path even before a successful finalize. Abort dumps use this.
+    pub fn transcript_file(&self) -> Option<std::path::PathBuf> {
+        self.transcript
+            .as_ref()
+            .map(|recorder| recorder.lock().path().to_path_buf())
     }
 
     pub fn id(&self) -> &str {

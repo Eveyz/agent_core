@@ -26,7 +26,7 @@ export function NewAgentModal({
   onClose: () => void;
   /** When provided, the modal edits an existing agent instead of creating one. */
   editingAgent?: AgentDef | null;
-  onSaved?: () => void;
+  onSaved?: (agent?: AgentDef) => void;
 }) {
   const config = useSelector((state: RootState) => state.settings.config);
   const [skillsList, setSkillsList] = useState<{ id: string; name: string }[]>([]);
@@ -133,7 +133,7 @@ export function NewAgentModal({
           memoryEnabled,
         });
       } else {
-        await invoke("create_agent", {
+        const created = await invoke<AgentDef>("create_agent", {
           name: name.trim(),
           description: description.trim(),
           systemPrompt: prompt.trim(),
@@ -145,6 +145,9 @@ export function NewAgentModal({
           maxContextTokens,
           memoryEnabled,
         });
+        onSaved?.(created);
+        onClose();
+        return;
       }
       onSaved?.();
       onClose();

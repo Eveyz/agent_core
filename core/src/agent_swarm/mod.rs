@@ -66,6 +66,7 @@ impl SwarmStatus {
 pub struct SwarmRun {
     pub id: String,
     pub project_id: String,
+    pub channel_id: String,
     pub root_agent_id: String,
     pub goal: String,
     pub status: SwarmStatus,
@@ -88,6 +89,8 @@ pub struct SwarmRun {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartSwarm {
     pub project_id: String,
+    #[serde(default)]
+    pub channel_id: String,
     pub root_agent_id: String,
     pub goal: String,
     pub max_messages: u32,
@@ -304,7 +307,7 @@ impl SwarmCoordinator {
             storage,
             messaging,
             active_runs,
-            workspace: SwarmWorkspaceManager::new(crate::paths::swarms_dir()),
+            workspace: SwarmWorkspaceManager::new(crate::paths::channels_dir()),
             commands: Arc::new(Mutex::new(())),
             lock_waiters: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -324,11 +327,20 @@ impl SwarmCoordinator {
         }
         agent_registry::get(&self.storage, &command.root_agent_id)
             .with_context(|| format!("root agent '{}' does not exist", command.root_agent_id))?;
+        let channels = crate::ChannelStore::new(self.storage.clone());
+        let channel = if command.channel_id.trim().is_empty() {
+            channels.open_latest_direct(&command.root_agent_id, Some(&command.project_id))?
+        } else {
+            let channel = channels.get(&command.channel_id)?;
+            channels.require_member(&channel.id, &command.root_agent_id)?;
+            channel
+        };
         let _guard = self.commands.lock();
         let now = Utc::now().to_rfc3339();
         let run = SwarmRun {
             id: uuid::Uuid::new_v4().to_string(),
             project_id: command.project_id,
+            channel_id: channel.id,
             root_agent_id: command.root_agent_id,
             goal: command.goal,
             status: SwarmStatus::Running,
@@ -354,8 +366,8 @@ impl SwarmCoordinator {
              (id, project_id, root_agent_id, goal, status, max_messages, messages_used,
               max_turns, turns_used, max_hops, hops_used, summary, error,
               created_at, updated_at, completed_at, completion_task_id, completion_turn_id,
-              workspace_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0, ?8, 0, '', '', ?9, ?9, NULL, NULL, NULL, '')",
+              workspace_id, channel_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, 0, ?8, 0, '', '', ?9, ?9, NULL, NULL, NULL, '', ?10)",
             params![
                 run.id,
                 run.project_id,
@@ -365,10 +377,13 @@ impl SwarmCoordinator {
                 run.max_messages,
                 run.max_turns,
                 run.max_hops,
-                now
+                now,
+                run.channel_id
             ],
         )?;
-        let binding = self.workspace.provision(&tx, &run.id, &run.project_id)?;
+        let binding = self
+            .workspace
+            .provision(&tx, &run.id, &run.project_id, &run.channel_id)?;
         tx.execute(
             "INSERT INTO agent_swarm_participants (run_id, agent_id, joined_at) VALUES (?1, ?2, ?3)",
             params![run.id, run.root_agent_id, now],
@@ -393,6 +408,44 @@ impl SwarmCoordinator {
         let mut run = run;
         run.workspace_id = binding.id;
         Ok(run)
+    }
+
+    /// Bind a Channel message to a live swarm after the caller owns the agent slot.
+    ///
+    /// Only a `Running` swarm is reused (via intervene). `NeedsAttention`,
+    /// `Completing`, and terminal states start a new ChannelRun so a queued
+    /// user message cannot `begin_turn` on a swarm the previous turn just closed.
+    pub fn start_or_continue(
+        &self,
+        channel_id: &str,
+        project_id: &str,
+        root_agent_id: &str,
+        instruction: &str,
+    ) -> Result<SwarmRun> {
+        if let Some(snapshot) = self.latest_for_channel(channel_id)?
+            && snapshot.run.status == SwarmStatus::Running
+        {
+            return Ok(self
+                .command(
+                    &snapshot.run.id,
+                    SwarmCommand::Intervene {
+                        instruction: instruction.to_string(),
+                        max_messages: None,
+                        max_turns: None,
+                        max_hops: None,
+                    },
+                )?
+                .run);
+        }
+        self.start(StartSwarm {
+            project_id: project_id.to_string(),
+            channel_id: channel_id.to_string(),
+            root_agent_id: root_agent_id.to_string(),
+            goal: instruction.to_string(),
+            max_messages: 12,
+            max_turns: 8,
+            max_hops: 12,
+        })
     }
 
     pub fn command(&self, run_id: &str, command: SwarmCommand) -> Result<SwarmSnapshot> {
@@ -496,6 +549,21 @@ impl SwarmCoordinator {
             participant_agent_ids,
             messages,
         })
+    }
+
+    pub fn latest_for_channel(&self, channel_id: &str) -> Result<Option<SwarmSnapshot>> {
+        let run_id = {
+            let db = self.storage.conn();
+            db.query_row(
+                "SELECT id FROM agent_swarm_runs
+                 WHERE channel_id = ?1
+                 ORDER BY updated_at DESC, id DESC LIMIT 1",
+                params![channel_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        };
+        run_id.map(|id| self.snapshot(&id)).transpose()
     }
 
     pub fn latest_for_agent_project(
@@ -818,6 +886,7 @@ impl SwarmCoordinator {
         self.messaging.send_with_transaction(
             SendAgentMessage {
                 source_conversation_id: source_conversation_id.to_string(),
+                from_agent_id: Some(original.to_agent_id.clone()),
                 to_agent_id: original.from_agent_id.clone(),
                 kind: MessageKind::Reply,
                 parts: vec![MessagePart::text(output)],
@@ -871,14 +940,23 @@ impl SwarmCoordinator {
         if !is_participant {
             bail!("sender is not a participant in this swarm");
         }
-        let source = self
-            .messaging
-            .open_conversation(&from_agent_id, Some(&run.project_id))?;
+        let source_id = if run.channel_id.is_empty() {
+            self.messaging
+                .open_conversation(&from_agent_id, Some(&run.project_id))?
+                .id
+        } else {
+            crate::ChannelStore::new(self.storage.clone())
+                .add_member(&run.channel_id, &to_agent_id)?;
+            crate::ChannelStore::new(self.storage.clone())
+                .require_member(&run.channel_id, &from_agent_id)?;
+            run.channel_id.clone()
+        };
         let run_id = run.id.clone();
         let event_to_agent_id = to_agent_id.clone();
         self.messaging.send_with_transaction(
             SendAgentMessage {
-                source_conversation_id: source.id,
+                source_conversation_id: source_id,
+                from_agent_id: Some(from_agent_id),
                 to_agent_id,
                 kind: MessageKind::Request,
                 parts,
@@ -1151,7 +1229,7 @@ const RUN_SELECT: &str =
     "SELECT id, project_id, root_agent_id, goal, status, max_messages, messages_used,
                     max_turns, turns_used, max_hops, hops_used, summary, error,
                     created_at, updated_at, completed_at, completion_task_id, completion_turn_id,
-                    workspace_id
+                    workspace_id, channel_id
              FROM agent_swarm_runs WHERE id = ?1";
 
 fn finish_turn_record(
@@ -1302,6 +1380,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<SwarmRun> {
         completion_task_id: row.get(16)?,
         completion_turn_id: row.get(17)?,
         workspace_id: row.get(18)?,
+        channel_id: row.get::<_, String>(19).unwrap_or_default(),
     })
 }
 

@@ -31,6 +31,7 @@ import FolderPlusIcon from "lucide-react/dist/esm/icons/folder-plus.mjs";
 import FolderOpenIconLucide from "lucide-react/dist/esm/icons/folder-open.mjs";
 import SettingsIcon from "lucide-react/dist/esm/icons/settings.mjs";
 import SmartphoneIcon from "lucide-react/dist/esm/icons/smartphone.mjs";
+import UsersIcon from "lucide-react/dist/esm/icons/users.mjs";
 import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
 import WorkflowIcon from "lucide-react/dist/esm/icons/workflow.mjs";
 import TrashIcon from "lucide-react/dist/esm/icons/trash.mjs";
@@ -44,8 +45,9 @@ import PinIcon from "lucide-react/dist/esm/icons/pin.mjs";
 import PinOffIcon from "lucide-react/dist/esm/icons/pin-off.mjs";
 import { CronjobModal } from "../ui/CronjobModal";
 import { NewAgentModal } from "../ui/NewAgentModal";
-import { fetchAgents, setSelectedAgent } from "../../features/agents/agentSlice";
-import type { AgentConversation } from "../../features/agents/types";
+import { NewChannelModal } from "../ui/NewChannelModal";
+import { fetchAgents, setSelectedAgent, setSelectedChannel } from "../../features/agents/agentSlice";
+import type { AgentConversationView, AgentDef, ChannelListItem, ChannelListPage } from "../../features/agents/types";
 
 // ── Context menu hook ────────────────────────────────────────────────
 
@@ -156,6 +158,22 @@ type PinnedItem =
 
 export type AppView = "chat" | "agents" | "workflows";
 
+function formatRelativeTime(iso: string, now = Date.now()): string {
+  const then = Date.parse(iso);
+  if (!Number.isFinite(then)) return "";
+  const delta = Math.max(0, now - then);
+  if (delta < 60_000) return "just now";
+  if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m`;
+  if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h`;
+  return `${Math.floor(delta / 86_400_000)}d`;
+}
+
+function previewText(value: string, max = 42): string {
+  const compact = value.replace(/\s+/g, " ").trim();
+  if (compact.length <= max) return compact;
+  return `${compact.slice(0, max - 1)}…`;
+}
+
 export const Sidebar = memo(function Sidebar({
   activeTab,
   onTabChange,
@@ -176,7 +194,7 @@ export const Sidebar = memo(function Sidebar({
   const projects = useSelector((state: RootState) => state.project.projects);
   const sessions = useSelector((state: RootState) => state.project.sessions);
   const agents = useSelector((state: RootState) => state.agents.agents);
-  const selectedAgentId = useSelector((state: RootState) => state.agents.selectedAgentId);
+  const selectedChannelId = useSelector((state: RootState) => state.agents.selectedChannelId);
   const activeProjectId = useSelector(
     (state: RootState) => state.project.activeProjectId,
   );
@@ -197,32 +215,60 @@ export const Sidebar = memo(function Sidebar({
   const [chatCollapsed, setChatCollapsed] = useState(false);
   const [agentsCollapsed, setAgentsCollapsed] = useState(false);
   const [newAgentOpen, setNewAgentOpen] = useState(false);
-  const [agentConversations, setAgentConversations] = useState<AgentConversation[]>([]);
+  const [newChannelOpen, setNewChannelOpen] = useState(false);
+  const [channels, setChannels] = useState<ChannelListItem[]>([]);
+  const [channelsDegraded, setChannelsDegraded] = useState(false);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [recentsMenuOpen, setRecentsMenuOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const addMenuRef = useRef<HTMLDivElement>(null);
-  const agentConversationRefreshInFlight = useRef(false);
+  const recentsMenuRef = useRef<HTMLDivElement>(null);
+  const channelRefreshInFlight = useRef(false);
   const { confirm, prompt, dialogElement } = useConfirmDialog();
 
-  const refreshAgentConversations = useCallback(async () => {
-    if (agentConversationRefreshInFlight.current) return;
-    agentConversationRefreshInFlight.current = true;
+  const refreshChannels = useCallback(async () => {
+    if (channelRefreshInFlight.current) return;
+    channelRefreshInFlight.current = true;
     try {
-      const conversations = await invoke<AgentConversation[]>("list_agent_conversations", {
+      const page = await invoke<ChannelListPage>("list_channels", {
         projectId: activeProjectId ?? "__adhoc_chat__",
       });
-      setAgentConversations(conversations);
+      setChannels(page.items);
+      setChannelsDegraded(false);
     } catch {
-      setAgentConversations([]);
+      setChannelsDegraded(true);
     } finally {
-      agentConversationRefreshInFlight.current = false;
+      channelRefreshInFlight.current = false;
     }
   }, [activeProjectId]);
 
+  const openChannel = useCallback(
+    (channel: { channel_id?: string; id?: string; lead_agent_id: string }) => {
+      dispatch(setSelectedChannel(channel.channel_id ?? channel.id ?? null));
+      dispatch(setSelectedAgent(channel.lead_agent_id));
+      onNavigate?.("agents");
+    },
+    [dispatch, onNavigate],
+  );
+
+  const openLatestDirect = useCallback(
+    async (agentId: string) => {
+      const view = await invoke<AgentConversationView>("open_agent_conversation", {
+        agentId,
+        projectId: activeProjectId ?? "__adhoc_chat__",
+      });
+      dispatch(setSelectedAgent(agentId));
+      dispatch(setSelectedChannel(view.conversation.id));
+      onNavigate?.("agents");
+      window.dispatchEvent(new Event("agent-conversations-changed"));
+    },
+    [activeProjectId, dispatch, onNavigate],
+  );
+
   useEffect(() => {
-    void refreshAgentConversations();
-    const refresh = () => void refreshAgentConversations();
+    void refreshChannels();
+    const refresh = () => void refreshChannels();
     window.addEventListener("agent-conversations-changed", refresh);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
@@ -231,18 +277,21 @@ export const Sidebar = memo(function Sidebar({
       window.removeEventListener("agent-conversations-changed", refresh);
       window.clearInterval(timer);
     };
-  }, [refreshAgentConversations]);
+  }, [refreshChannels]);
 
   useEffect(() => {
-    if (!addMenuOpen) return;
+    if (!addMenuOpen && !recentsMenuOpen) return;
     function handleClick(e: MouseEvent) {
       if (addMenuRef.current && !addMenuRef.current.contains(e.target as Node)) {
         setAddMenuOpen(false);
       }
+      if (recentsMenuRef.current && !recentsMenuRef.current.contains(e.target as Node)) {
+        setRecentsMenuOpen(false);
+      }
     }
     document.addEventListener("mousedown", handleClick);
     return () => document.removeEventListener("mousedown", handleClick);
-  }, [addMenuOpen]);
+  }, [addMenuOpen, recentsMenuOpen]);
 
   // Auto-expand active project when it changes
   const lastAutoExpanded = useRef<string | null>(null);
@@ -433,9 +482,9 @@ export const Sidebar = memo(function Sidebar({
     return items;
   }, [projects, sessions]);
 
-  const conversationsByAgent = useMemo(
-    () => new Map(agentConversations.map((conversation) => [conversation.agent_id, conversation])),
-    [agentConversations],
+  const agentsById = useMemo(
+    () => new Map(agents.map((agent) => [agent.id, agent])),
+    [agents],
   );
 
   const renderProjectGroup = (project: Project) => {
@@ -565,7 +614,7 @@ export const Sidebar = memo(function Sidebar({
       </div>
 
       <div className="sidebar-scrollable">
-        {/* Agent contacts */}
+        {/* Channel recents */}
         <div className={`projects-section agent-swarm-section ${agentsCollapsed ? "section-collapsed" : ""}`}>
           <div
             className="projects-header"
@@ -586,65 +635,146 @@ export const Sidebar = memo(function Sidebar({
               ) : (
                 <ChevronDownIcon size={12} style={{ opacity: 0.7 }} />
               )}
-              {t("sidebar.agentSwarm")}
-              <span className="sidebar-section-count">{agents.length}</span>
+              {t("sidebar.recents")}
+              <span className="sidebar-section-count">{channels.length}</span>
             </span>
-            <button
-              className="icon-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                setNewAgentOpen(true);
-              }}
-              title="New agent"
-            >
-              <PlusIcon size={13} />
-            </button>
+            <div className="projects-add-wrap" ref={recentsMenuRef}>
+              <button
+                className="icon-btn"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setRecentsMenuOpen((open) => !open);
+                }}
+                title={t("sidebar.actions.add")}
+                aria-haspopup="menu"
+                aria-expanded={recentsMenuOpen}
+              >
+                <PlusIcon size={13} />
+              </button>
+              {recentsMenuOpen && (
+                <div
+                  className="projects-add-menu"
+                  role="menu"
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  <button
+                    className="projects-add-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setRecentsMenuOpen(false);
+                      setNewAgentOpen(true);
+                    }}
+                  >
+                    <BotIcon size={14} />
+                    {t("sidebar.actions.newAgent")}
+                  </button>
+                  <button
+                    className="projects-add-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setRecentsMenuOpen(false);
+                      setNewChannelOpen(true);
+                    }}
+                  >
+                    <UsersIcon size={14} />
+                    {t("sidebar.actions.newChannel")}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
           {!agentsCollapsed && (
             <div className="projects-list">
-              {agents.length === 0 && (
-                <div style={{ padding: "12px 20px", color: "var(--text-tertiary)", fontSize: "12px" }}>
-                  No custom agents
+              {channelsDegraded && channels.length > 0 && (
+                <div style={{ padding: "4px 20px", color: "var(--warning)", fontSize: "11px" }}>
+                  {t("sidebar.channelsDegraded")}
                 </div>
               )}
-              {agents.map((agent) => {
-                const conversation = conversationsByAgent.get(agent.id);
-                const unreadCount = conversation?.unread_count ?? 0;
+              {channels.length === 0 && (
+                <div style={{ padding: "12px 20px", color: "var(--text-tertiary)", fontSize: "12px" }}>
+                  {t("sidebar.noChannels")}
+                </div>
+              )}
+              {channels.map((channel) => {
+                const isTeam = !channel.is_direct;
+                const lead = agentsById.get(channel.lead_agent_id);
+                const title = channel.title.trim() || lead?.name || channel.lead_agent_id;
+                const memberAgents = channel.member_previews
+                  .map((agentId) => agentsById.get(agentId))
+                  .filter((agent): agent is AgentDef => Boolean(agent));
+                const stateLabel = channel.needs_user_action
+                  ? t("sidebar.needsAction")
+                  : channel.unread_count > 0
+                    ? t("sidebar.agentNewMessage")
+                    : channel.last_entry_preview
+                      ? previewText(channel.last_entry_preview)
+                      : isTeam
+                        ? t("sidebar.teamChannel")
+                        : t("sidebar.agentConversationReady");
                 return (
                   <button
-                    key={agent.id}
+                    key={channel.channel_id}
                     className={`sidebar-agent-contact ${
-                      activeView === "agents" && selectedAgentId === agent.id ? "active" : ""
+                      activeView === "agents" && selectedChannelId === channel.channel_id ? "active" : ""
                     }`}
-                    onClick={() => {
-                      dispatch(setSelectedAgent(agent.id));
-                      onNavigate?.("agents");
-                    }}
-                    aria-label={`${t("sidebar.openAgentChat")} ${agent.name}`}
+                    onClick={() => openChannel(channel)}
+                    aria-label={isTeam ? `${t("sidebar.openChannel")} ${title}` : `${t("sidebar.openAgentChat")} ${title}`}
                   >
-                    <span
-                      className="sidebar-agent-contact-icon"
-                      style={{ "--agent-color": agent.color || "var(--accent)" } as React.CSSProperties}
-                    >
-                      <BotIcon size={14} />
-                      <span className="sidebar-agent-presence" />
-                    </span>
+                    {isTeam ? (
+                      <span className="sidebar-channel-avatars stacked">
+                        {memberAgents.slice(0, 2).map((agent) => (
+                          <span
+                            key={agent.id}
+                            className="sidebar-channel-avatar"
+                            style={{ "--agent-color": agent.color || "var(--accent)" } as React.CSSProperties}
+                          >
+                            <BotIcon size={10} />
+                          </span>
+                        ))}
+                      </span>
+                    ) : (
+                      <span
+                        className="sidebar-agent-contact-icon"
+                        style={{ "--agent-color": lead?.color || "var(--accent)" } as React.CSSProperties}
+                      >
+                        <BotIcon size={14} />
+                        <span className="sidebar-agent-presence" />
+                      </span>
+                    )}
                     <span className="sidebar-agent-contact-copy">
-                      <span className="sidebar-agent-contact-name">{agent.name}</span>
+                      <span className="sidebar-agent-contact-name">{title}</span>
                       <span className="sidebar-agent-contact-state">
-                        {unreadCount > 0
-                          ? t("sidebar.agentNewMessage")
-                          : conversation
-                            ? t("sidebar.agentConversationReady")
-                            : t("sidebar.agentReady")}
+                        {stateLabel}
+                        {channel.last_activity_at ? ` · ${formatRelativeTime(channel.last_activity_at)}` : ""}
                       </span>
                     </span>
-                    {unreadCount > 0 && (
-                      <span className="sidebar-agent-unread">{unreadCount}</span>
+                    {channel.unread_count > 0 && (
+                      <span className="sidebar-agent-unread">{channel.unread_count}</span>
+                    )}
+                    {channel.queue_depth > 0 && channel.unread_count === 0 && (
+                      <span className="sidebar-agent-unread">{channel.queue_depth}</span>
                     )}
                   </button>
                 );
               })}
+              <button
+                className={`sidebar-agent-contact ${
+                  activeView === "agents" && !selectedChannelId ? "active" : ""
+                }`}
+                onClick={() => {
+                  dispatch(setSelectedChannel(null));
+                  dispatch(setSelectedAgent(null));
+                  onNavigate?.("agents");
+                }}
+              >
+                <span className="sidebar-agent-contact-icon">
+                  <UsersIcon size={14} />
+                </span>
+                <span className="sidebar-agent-contact-copy">
+                  <span className="sidebar-agent-contact-name">{t("sidebar.agentDirectory")}</span>
+                  <span className="sidebar-agent-contact-state">{t("sidebar.agentDirectoryHint")}</span>
+                </span>
+              </button>
             </div>
           )}
         </div>
@@ -897,9 +1027,24 @@ export const Sidebar = memo(function Sidebar({
         isOpen={newAgentOpen}
         onClose={() => setNewAgentOpen(false)}
         editingAgent={null}
-        onSaved={() => {
+        onSaved={(agent) => {
           dispatch(fetchAgents());
-          onNavigate?.("agents");
+          if (agent) {
+            void openLatestDirect(agent.id);
+          } else {
+            dispatch(setSelectedChannel(null));
+            onNavigate?.("agents");
+          }
+        }}
+      />
+      <NewChannelModal
+        isOpen={newChannelOpen}
+        onClose={() => setNewChannelOpen(false)}
+        agents={agents}
+        projectId={activeProjectId ?? "__adhoc_chat__"}
+        onCreated={(channel) => {
+          window.dispatchEvent(new Event("agent-conversations-changed"));
+          openChannel({ channel_id: channel.id, lead_agent_id: channel.lead_agent_id });
         }}
       />
       <NewProjectDialog

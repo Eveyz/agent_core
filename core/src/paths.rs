@@ -22,6 +22,38 @@ pub fn swarms_dir() -> PathBuf {
     get_agverse_dir().join("swarms")
 }
 
+/// Durable Channel homes. Usually `~/.agverse/channels/`.
+pub fn channels_dir() -> PathBuf {
+    get_agverse_dir().join("channels")
+}
+
+/// One Channel's directory: `…/channels/<channel_id>/`.
+pub fn channel_dir(channel_id: &str) -> PathBuf {
+    channels_dir().join(channel_id)
+}
+
+/// Exclusive Channel workspace (tool cwd): `…/channels/<channel_id>/workspace`.
+pub fn channel_workspace_dir(channel_id: &str) -> PathBuf {
+    channel_dir(channel_id).join("workspace")
+}
+
+/// Recovery transcripts for a Channel: `…/channels/<channel_id>/transcripts`.
+pub fn channel_transcripts_dir(channel_id: &str) -> PathBuf {
+    channel_dir(channel_id).join("transcripts")
+}
+
+/// Transcript dump beside a Channel workspace, else `<cwd>/.transcripts`.
+pub fn transcripts_dir_for_workspace(working_dir: &std::path::Path) -> PathBuf {
+    if working_dir.file_name().and_then(|name| name.to_str()) == Some("workspace") {
+        working_dir
+            .parent()
+            .map(|parent| parent.join("transcripts"))
+            .unwrap_or_else(|| working_dir.join(".transcripts"))
+    } else {
+        working_dir.join(".transcripts")
+    }
+}
+
 /// Scratch workspace for one swarm run: `…/swarms/<run_id>/workspace`.
 pub fn swarm_workspace_dir(run_id: &str) -> PathBuf {
     swarms_dir().join(run_id).join("workspace")
@@ -180,8 +212,20 @@ mod tests {
             session.join("messages.json")
         );
         assert!(
+            channel_workspace_dir("ch-1").ends_with("channels/ch-1/workspace")
+                || channel_workspace_dir("ch-1").ends_with("channels\\ch-1\\workspace")
+        );
+        assert!(
             swarm_workspace_dir("run-1").ends_with("swarms/run-1/workspace")
                 || swarm_workspace_dir("run-1").ends_with("swarms\\run-1\\workspace")
+        );
+        assert_eq!(
+            transcripts_dir_for_workspace(&channel_workspace_dir("ch-1")),
+            channel_transcripts_dir("ch-1")
+        );
+        assert_eq!(
+            transcripts_dir_for_workspace(PathBuf::from("/tmp/other").as_path()),
+            PathBuf::from("/tmp/other/.transcripts")
         );
     }
 

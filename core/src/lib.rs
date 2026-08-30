@@ -3,6 +3,7 @@ pub mod agent_registry;
 pub mod agent_swarm;
 pub mod attachments;
 pub mod background;
+pub mod channel;
 pub mod client;
 pub mod compressor;
 pub mod config;
@@ -48,6 +49,15 @@ pub use agent_swarm::{
     StartSwarm, SwarmCommand, SwarmCoordinator, SwarmEvent, SwarmObservation, SwarmRun,
     SwarmSnapshot, SwarmStatus, SwarmToolContext, TurnAccess, TurnWorkspaceLease,
     register_swarm_tools,
+};
+pub use channel::{
+    AgentTurnContext, AgentTurnLedger, AgentTurnStatus, Channel, ChannelArtifact, ChannelCommand,
+    ChannelEntry, ChannelEntryType, ChannelListItem, ChannelListPage, ChannelMembership,
+    ChannelRoom, ChannelRun, ChannelRunStatus, ChannelStore, CommandOutcome, CreateChannel,
+    FakeExecutor, ListScope, LiveTurn, MembershipRole, ObserveCursor, PendingAction, PriorSpeaker,
+    QueuedRunView, ReadState, RoomExecutor, RoomSnapshot, RunView, SpeakerOutput, SpeakerPlan,
+    causal_entries, group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply,
+    project, speaker_plan,
 };
 pub use config::{
     ApiMode, Config, MemoryConfig, MemoryMode, ModelConfig, ReflectionConfig, RuntimeOverrides,

@@ -15,7 +15,11 @@ use chrono::Utc;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{agent_registry, memory::storage::Storage};
+use crate::{
+    agent_registry,
+    channel::{ChannelEntryType, ChannelStore, append_entry_tx},
+    memory::storage::Storage,
+};
 
 pub const AGENT_MESSAGE_SCHEMA_V1: &str = "agverse.agent-message@1";
 pub const MAX_AGENT_MESSAGE_HOPS: u8 = 32;
@@ -182,6 +186,8 @@ pub struct MessageObservation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendAgentMessage {
     pub source_conversation_id: String,
+    #[serde(default)]
+    pub from_agent_id: Option<String>,
     pub to_agent_id: String,
     pub kind: MessageKind,
     pub parts: Vec<MessagePart>,
@@ -232,19 +238,30 @@ impl AgentMessaging {
         Self { storage }
     }
 
+    pub fn channels(&self) -> ChannelStore {
+        ChannelStore::new(self.storage.clone())
+    }
+
     pub fn open_conversation(
         &self,
         agent_id: &str,
         project_id: Option<&str>,
     ) -> Result<AgentConversation> {
-        let agent = agent_registry::get(&self.storage, agent_id)
-            .with_context(|| format!("open conversation for agent '{agent_id}'"))?;
-        let project_id = project_id.unwrap_or("");
-        let mut db = self.storage.conn();
-        let tx = db.transaction()?;
-        let conversation = open_conversation_tx(&tx, &agent, project_id)?;
-        tx.commit()?;
-        Ok(conversation)
+        Ok(channel_as_conversation(
+            &self.channels().open_latest_direct(agent_id, project_id)?,
+        ))
+    }
+
+    pub fn create_conversation(
+        &self,
+        agent_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<AgentConversation> {
+        Ok(channel_as_conversation(
+            &self
+                .channels()
+                .create_direct(agent_id, project_id.unwrap_or(""))?,
+        ))
     }
 
     pub fn conversation(&self, conversation_id: &str) -> Result<AgentConversation> {
@@ -310,14 +327,34 @@ impl AgentMessaging {
                     command.source_conversation_id
                 )
             })?;
-        if source.agent_id == command.to_agent_id {
+        if source.agent_id == command.to_agent_id && command.from_agent_id.is_none() {
             bail!("an agent cannot message itself");
         }
-        let from = agent_registry::get_with_conn(&tx, &source.agent_id)
-            .with_context(|| format!("sender agent '{}' no longer exists", source.agent_id))?;
+        let from_agent_id = command
+            .from_agent_id
+            .clone()
+            .unwrap_or_else(|| source.agent_id.clone());
+        if from_agent_id == command.to_agent_id {
+            bail!("an agent cannot message itself");
+        }
+        let from = agent_registry::get_with_conn(&tx, &from_agent_id)
+            .with_context(|| format!("sender agent '{from_agent_id}' no longer exists"))?;
         let to = agent_registry::get_with_conn(&tx, &command.to_agent_id)
             .with_context(|| format!("recipient agent '{}' does not exist", command.to_agent_id))?;
-        let target = open_conversation_tx(&tx, &to, &source.project_id)?;
+        for agent_id in [&from.id, &to.id] {
+            let is_member: bool = tx
+                .query_row(
+                    "SELECT 1 FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
+                    params![source.id, agent_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !is_member {
+                bail!("agent '{agent_id}' is not a member of this channel");
+            }
+        }
+        let target = source.clone();
 
         let (context_id, correlation_id, reply_to) = match command.kind {
             MessageKind::Reply => {
@@ -397,6 +434,21 @@ impl AgentMessaging {
             updated_at: now.clone(),
         };
         insert_task(&tx, &task)?;
+        let card_text = message_display_content(&message.parts);
+        append_entry_tx(
+            &tx,
+            &source.id,
+            Some(&message.context_id),
+            ChannelEntryType::DelegationCard,
+            &message.from_agent_id,
+            serde_json::json!({
+                "text": card_text,
+                "from_agent_id": message.from_agent_id,
+                "to_agent_id": message.to_agent_id,
+                "message_id": message.id,
+                "kind": message.kind,
+            }),
+        )?;
 
         append_event(
             &tx,
@@ -993,6 +1045,18 @@ fn conversation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConve
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
     })
+}
+
+fn channel_as_conversation(channel: &crate::channel::Channel) -> AgentConversation {
+    AgentConversation {
+        id: channel.id.clone(),
+        agent_id: channel.lead_agent_id.clone(),
+        project_id: channel.project_id.clone(),
+        session_id: channel.session_id.clone(),
+        unread_count: channel.unread_count,
+        created_at: channel.created_at.clone(),
+        updated_at: channel.updated_at.clone(),
+    }
 }
 
 fn insert_message(tx: &Transaction<'_>, message: &AgentMessage) -> Result<()> {

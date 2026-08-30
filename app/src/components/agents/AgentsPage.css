@@ -116,8 +116,7 @@
 .agent-swarm-contact-card {
   --agent-color: var(--accent);
   min-width: 0;
-  display: grid;
-  grid-template-columns: 42px minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
   gap: 12px;
   padding: 14px;
@@ -126,7 +125,7 @@
   background: color-mix(in srgb, var(--agent-color) 3%, var(--bg-secondary));
   color: var(--text-main);
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   transition: transform 150ms ease, border-color 150ms ease, background 150ms ease;
 }
 
@@ -222,4 +221,42 @@
 .agents-empty-state .empty-state-content p {
   margin: 0;
   font-size: 13px;
+}
+
+.agent-directory-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.agent-directory-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.agent-directory-card-actions button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--overlay-0_06);
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.agent-directory-card-actions button:hover {
+  background: var(--overlay-0_10);
+  color: var(--text-main);
 }

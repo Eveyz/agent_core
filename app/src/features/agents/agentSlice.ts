@@ -90,6 +90,7 @@ interface AgentState {
   loading: boolean;
   error: string | null;
   selectedAgentId: string | null;
+  selectedChannelId: string | null;
   history: AgentHistoryEntry[];
   memories: AgentMemoryRecord[];
   skillsLoading: boolean;
@@ -102,6 +103,7 @@ const initialState: AgentState = {
   loading: false,
   error: null,
   selectedAgentId: null,
+  selectedChannelId: null,
   history: [],
   memories: [],
   skillsLoading: false,
@@ -115,6 +117,9 @@ const agentSlice = createSlice({
   reducers: {
     setSelectedAgent(state, action: PayloadAction<string | null>) {
       state.selectedAgentId = action.payload;
+    },
+    setSelectedChannel(state, action: PayloadAction<string | null>) {
+      state.selectedChannelId = action.payload;
     },
     clearAgentRun(state) {
       state.running = false;
@@ -147,7 +152,10 @@ const agentSlice = createSlice({
       })
       .addCase(deleteAgent.fulfilled, (state, action) => {
         state.agents = state.agents.filter((a) => a.id !== action.payload);
-        if (state.selectedAgentId === action.payload) state.selectedAgentId = null;
+        if (state.selectedAgentId === action.payload) {
+          state.selectedAgentId = null;
+          state.selectedChannelId = null;
+        }
       })
       .addCase(runAgentStandalone.pending, (state) => {
         state.running = true;
@@ -170,5 +178,5 @@ const agentSlice = createSlice({
   },
 });
 
-export const { setSelectedAgent, clearAgentRun, clearAgentError } = agentSlice.actions;
+export const { setSelectedAgent, setSelectedChannel, clearAgentRun, clearAgentError } = agentSlice.actions;
 export default agentSlice.reducer;

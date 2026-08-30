@@ -12,7 +12,7 @@ use std::time::Instant;
 use tauri::{AppHandle, Emitter, Listener, Manager, State};
 use tokio::sync::Mutex as AsyncMutex;
 
-struct AppState {
+pub(crate) struct AppState {
     /// The RunManager owns the Brain and tracks all active Runs.
     run_manager: Arc<AsyncMutex<RunManager>>,
     config_path: String,
@@ -29,6 +29,8 @@ struct AppState {
     agent_dispatcher: Arc<agent_core::AgentInboxDispatcher>,
     /// Serializes saved-agent turns and protects user turns from peer preemption.
     active_agent_runs: agent_core::ActiveAgentRuns,
+    /// Channel seam: command/observe/snapshot/list. Swarm stays behind this.
+    channel_room: agent_core::ChannelRoom,
     /// Routes tool approvals to the saved-agent contact turn that requested them.
     agent_conversation_runtime: agent_conversation_runtime::AgentConversationRuntime,
     /// Durable orchestration kernel shared by mentions and saved workflows.
@@ -107,8 +109,19 @@ struct AgentConversationView {
     session: FrontendSession,
     messaging: agent_core::MessageObservation,
     swarm: Option<agent_core::SwarmSnapshot>,
+    channel: Option<agent_core::Channel>,
+    entries: Vec<agent_core::ChannelEntry>,
+    wait_reason: Option<String>,
     approvals: Vec<agent_conversation_runtime::AgentConversationApprovalUpdate>,
     pending_messages: Vec<agent_conversation_runtime::AgentConversationPendingMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_run: Option<agent_core::RunView>,
+    #[serde(default)]
+    queued_runs: Vec<agent_core::QueuedRunView>,
+    #[serde(default)]
+    live_turns: Vec<agent_core::LiveTurn>,
+    #[serde(default)]
+    pending_actions: Vec<agent_core::PendingAction>,
 }
 
 #[derive(serde::Serialize)]
@@ -117,47 +130,66 @@ struct AgentConversationSendResult {
     deliveries: Vec<agent_core::DeliveryReceipt>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AgentConversationRoute {
-    SoloTurn,
-    CoordinatedTurn,
-}
-
-fn agent_conversation_route(mention_count: usize) -> Result<AgentConversationRoute, &'static str> {
-    match mention_count {
-        0 => Ok(AgentConversationRoute::SoloTurn),
-        1 => Ok(AgentConversationRoute::CoordinatedTurn),
-        _ => Err("agent conversations support one collaborator at a time"),
-    }
-}
-
-fn collaboration_orchestration_context(recipient_agent_id: &str) -> String {
-    format!(
-        "Agent-swarm coordination policy:\n\
-         - You are the primary agent for this user turn.\n\
-         - The user selected saved-agent collaborator id `{recipient_agent_id}`.\n\
-         - Do not forward the raw user request as the entire handoff.\n\
-         - Complete your own assigned work and include the concrete artifact and findings in your \
-           final response. The coordinator will deliver that completed response to the selected \
-           collaborator for review after this turn succeeds.\n\
-         - Continue coordinating from durable replies until the task is complete."
-    )
-}
-
-fn coordinated_review_request(output: &str) -> Vec<agent_core::MessagePart> {
-    vec![agent_core::MessagePart::text(format!(
-        "Review the primary agent's completed work and reply with findings:\n\n{output}"
-    ))]
-}
-
-fn completed_coordination_output(success: bool, output: &str) -> Result<&str, &'static str> {
-    if !success {
-        Err("the primary agent did not complete its coordinated turn")
-    } else if output.trim().is_empty() {
-        Err("the primary agent completed without a reviewable result")
+fn user_facing_channel_error(error: impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    if text.contains("already has an open run") {
+        "Queued behind channel run".into()
+    } else if text.contains("workspace is occupied") {
+        "Waiting for workspace".into()
     } else {
-        Ok(output)
+        text
     }
+}
+
+fn nonempty_idempotency_key(key: Option<String>) -> String {
+    match key {
+        Some(key) if !key.trim().is_empty() => key,
+        _ => uuid::Uuid::new_v4().to_string(),
+    }
+}
+
+fn conversation_wait_reason(
+    approvals: &[agent_conversation_runtime::AgentConversationApprovalUpdate],
+    pending_messages: &[agent_conversation_runtime::AgentConversationPendingMessage],
+    active_run: Option<&agent_core::ChannelRun>,
+    queued_depth: usize,
+) -> Option<String> {
+    if !approvals.is_empty() {
+        return Some("waiting_approval".into());
+    }
+    if let Some(run) = active_run {
+        match run.status {
+            agent_core::ChannelRunStatus::WaitingWorkspace => {
+                return Some("waiting_workspace".into());
+            }
+            agent_core::ChannelRunStatus::WaitingApproval => {
+                return Some("waiting_approval".into());
+            }
+            agent_core::ChannelRunStatus::Queued => {
+                return Some("queued_behind_run".into());
+            }
+            agent_core::ChannelRunStatus::WaitingInput => {
+                return Some("waiting_input".into());
+            }
+            agent_core::ChannelRunStatus::WaitingAgent
+            | agent_core::ChannelRunStatus::Running
+            | agent_core::ChannelRunStatus::Completing
+            | agent_core::ChannelRunStatus::Cancelling => {
+                return Some("waiting_agent".into());
+            }
+            agent_core::ChannelRunStatus::Failed | agent_core::ChannelRunStatus::Interrupted => {
+                return Some("run_failed".into());
+            }
+            _ => {}
+        }
+    }
+    if queued_depth > 0 {
+        return Some("queued_behind_run".into());
+    }
+    if !pending_messages.is_empty() {
+        return Some("waiting_agent".into());
+    }
+    None
 }
 
 #[derive(serde::Serialize)]
@@ -319,6 +351,7 @@ impl agent_core::AgentMessageExecutor for DesktopAgentMessageExecutor {
                         active_turn_id: Some(delivery.task.id.clone()),
                         coordinator: self.swarm_coordinator.clone(),
                     }),
+                projected_messages: None,
             })
             .await;
         drop(approval_turn);
@@ -481,53 +514,6 @@ mod workflow_command_tests {
         assert_eq!(workflow_authoring_goal("/workflows"), None);
         assert_eq!(workflow_authoring_goal("please run /workflow"), None);
         assert_eq!(workflow_authoring_goal("normal message"), None);
-    }
-}
-
-#[cfg(test)]
-mod agent_conversation_routing_tests {
-    use super::{
-        agent_conversation_route, completed_coordination_output, coordinated_review_request,
-        AgentConversationRoute,
-    };
-
-    #[test]
-    fn agent_mentions_select_a_two_stage_coordinated_turn() {
-        assert_eq!(
-            agent_conversation_route(1),
-            Ok(AgentConversationRoute::CoordinatedTurn),
-        );
-    }
-
-    #[test]
-    fn collaboration_policy_requires_a_concrete_handoff() {
-        let policy = super::collaboration_orchestration_context("debugger-id");
-        assert!(policy.contains("Complete your own assigned work"));
-        assert!(policy.contains("Do not forward the raw user request"));
-        assert!(policy.contains("after this turn succeeds"));
-        assert!(policy.contains("`debugger-id`"));
-    }
-
-    #[test]
-    fn canonical_handoff_contains_completed_output() {
-        let parts = coordinated_review_request("result = 1 + 1");
-        assert_eq!(parts.len(), 1);
-        assert_eq!(
-            parts[0],
-            agent_core::MessagePart::text(
-                "Review the primary agent's completed work and reply with findings:\n\nresult = 1 + 1"
-            )
-        );
-    }
-
-    #[test]
-    fn unsuccessful_source_turn_cannot_create_a_handoff() {
-        assert!(completed_coordination_output(false, "iteration limit reached").is_err());
-        assert!(completed_coordination_output(true, "   ").is_err());
-        assert_eq!(
-            completed_coordination_output(true, "result = 1 + 1"),
-            Ok("result = 1 + 1")
-        );
     }
 }
 
@@ -1212,15 +1198,38 @@ async fn approve_agent_conversation_tool(
     prompt_id: String,
     choice: String,
 ) -> Result<(), String> {
-    if state.agent_conversation_runtime.resolve_approval(
+    if !state.agent_conversation_runtime.resolve_approval(
         &turn_id,
         &prompt_id,
         approval_choice(&choice),
     ) {
-        Ok(())
-    } else {
-        Err("this agent tool approval is no longer pending".to_string())
+        return Err("this agent tool approval is no longer pending".to_string());
     }
+    let approved = !matches!(approval_choice(&choice), ApprovalChoice::Deny);
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(run_id) = turn_id
+            .strip_prefix("user:")
+            .and_then(|rest| rest.rsplit_once(':'))
+            .map(|(run_id, _)| run_id.to_string())
+        else {
+            return Ok(());
+        };
+        let Ok(run) = room.store().run(&run_id) else {
+            return Ok(());
+        };
+        if run.status != agent_core::ChannelRunStatus::WaitingApproval {
+            return Ok(());
+        }
+        let _ = room.command(agent_core::ChannelCommand::ResolveApproval {
+            channel_id: run.channel_id,
+            run_id: run.id,
+            approved,
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Answer a pending `ask_user` clarification request.
@@ -2596,6 +2605,7 @@ async fn get_agent_history(
 }
 
 async fn load_agent_conversation_view(
+    room: agent_core::ChannelRoom,
     messaging: agent_core::AgentMessaging,
     swarm_coordinator: agent_core::SwarmCoordinator,
     agent_conversation_runtime: agent_conversation_runtime::AgentConversationRuntime,
@@ -2605,18 +2615,24 @@ async fn load_agent_conversation_view(
     let conversation_id = conversation.id.clone();
     let session_id = conversation.session_id.clone();
     tokio::task::spawn_blocking(move || {
-        messaging
-            .mark_read(&conversation_id)
+        let snapshot = room
+            .snapshot(&conversation.id)
             .map_err(|error| error.to_string())?;
         let messaging = messaging
             .observe(&conversation_id, 0)
             .map_err(|error| error.to_string())?;
         let swarm = swarm_coordinator
-            .latest_for_agent_project(&conversation.agent_id, &conversation.project_id)
+            .latest_for_channel(&conversation.id)
             .map_err(|error| error.to_string())?;
         let approvals = agent_conversation_runtime.pending_for_conversation(&conversation_id);
         let pending_messages =
             agent_conversation_runtime.pending_messages_for_conversation(&conversation_id);
+        let wait_reason = conversation_wait_reason(
+            &approvals,
+            &pending_messages,
+            snapshot.active_run.as_ref().map(|view| &view.run),
+            snapshot.queued_runs.len(),
+        );
         let session = session_manager
             .resume(&session_id)
             .map_err(|error| error.to_string())?
@@ -2626,12 +2642,65 @@ async fn load_agent_conversation_view(
             session: to_frontend_session(session),
             messaging,
             swarm,
+            channel: Some(snapshot.channel),
+            entries: snapshot.entries,
+            wait_reason,
             approvals,
             pending_messages,
+            active_run: snapshot.active_run,
+            queued_runs: snapshot.queued_runs,
+            live_turns: snapshot.live_turns,
+            pending_actions: snapshot.pending_actions,
         })
     })
     .await
     .map_err(|error| format!("load agent conversation task failed: {error}"))?
+}
+
+struct AgentConversationTurn {
+    result: Result<agent_core::agent_registry::CustomAgentRunResult, String>,
+    workspace_lease: Option<agent_core::TurnWorkspaceLease>,
+    agent_lease: Option<agent_core::ActiveAgentRunLease>,
+    swarm_id: Option<String>,
+}
+
+fn bind_channel_swarm(
+    coordinator: &agent_core::SwarmCoordinator,
+    source: &agent_core::AgentConversation,
+    instruction: &str,
+    preferred_run_id: Option<&str>,
+) -> Result<agent_core::SwarmRun, String> {
+    if let Some(run_id) = preferred_run_id {
+        let snapshot = coordinator
+            .snapshot(run_id)
+            .map_err(|error| error.to_string())?;
+        match snapshot.run.status {
+            agent_core::SwarmStatus::Running => return Ok(snapshot.run),
+            agent_core::SwarmStatus::NeedsAttention => {
+                return Ok(coordinator
+                    .command(
+                        run_id,
+                        agent_core::SwarmCommand::Intervene {
+                            instruction: instruction.to_string(),
+                            max_messages: None,
+                            max_turns: None,
+                            max_hops: None,
+                        },
+                    )
+                    .map_err(user_facing_channel_error)?
+                    .run);
+            }
+            _ => {}
+        }
+    }
+    coordinator
+        .start_or_continue(
+            &source.id,
+            &source.project_id,
+            &source.agent_id,
+            instruction,
+        )
+        .map_err(user_facing_channel_error)
 }
 
 async fn run_agent_conversation_turn(
@@ -2646,10 +2715,14 @@ async fn run_agent_conversation_turn(
     orchestration_context: Option<String>,
     expose_swarm_tools: bool,
     pending_user_input: Option<String>,
-) -> (
-    Result<agent_core::agent_registry::CustomAgentRunResult, String>,
-    Option<agent_core::TurnWorkspaceLease>,
-) {
+    cancel_token: agent_core::CancellationToken,
+) -> AgentConversationTurn {
+    let empty = |error: String| AgentConversationTurn {
+        result: Err(error),
+        workspace_lease: None,
+        agent_lease: None,
+        swarm_id: None,
+    };
     let brain = {
         let run_manager = state.run_manager.lock().await;
         run_manager.brain().clone()
@@ -2665,7 +2738,7 @@ async fn run_agent_conversation_turn(
     .and_then(|result| result.map_err(|error| error.to_string()));
     let agent = match agent {
         Ok(agent) => agent,
-        Err(error) => return (Err(error), None),
+        Err(error) => return empty(error),
     };
     let permission_config =
         agent_core::agent_registry::build_permission_config(&agent, &brain.config().permissions);
@@ -2674,7 +2747,6 @@ async fn run_agent_conversation_turn(
         brain,
         state.session_manager.clone(),
     );
-    let cancel_token = agent_core::CancellationToken::new();
     let active_turn_id = swarm_turn_id.unwrap_or_else(|| format!("user:{}", uuid::Uuid::new_v4()));
     // Register the contact turn before waiting for the per-agent execution
     // lane so a queued user message remains observable after switching away.
@@ -2685,7 +2757,7 @@ async fn run_agent_conversation_turn(
         conversation.agent_id.clone(),
         pending_user_input,
     );
-    let lease = state
+    let agent_lease = state
         .active_agent_runs
         .enter(
             conversation.agent_id.clone(),
@@ -2694,34 +2766,71 @@ async fn run_agent_conversation_turn(
             cancel_token.clone(),
         )
         .await;
+    let swarm = match bind_channel_swarm(
+        &state.swarm_coordinator,
+        conversation,
+        &input,
+        swarm_run_id.as_deref(),
+    ) {
+        Ok(swarm) => swarm,
+        Err(error) => {
+            return AgentConversationTurn {
+                result: Err(error),
+                workspace_lease: None,
+                agent_lease: Some(agent_lease),
+                swarm_id: None,
+            };
+        }
+    };
     let mut workspace_lease = None;
     let mut working_dir = None;
-    if let Some(run_id) = &swarm_run_id {
-        match state
-            .swarm_coordinator
-            .begin_turn(
-                run_id,
-                &conversation.agent_id,
-                &active_turn_id,
-                agent_core::AgentRunLane::User,
-                &cancel_token,
-            )
-            .await
-        {
-            Ok(lease) => {
-                if let Some(lease) = lease {
-                    working_dir = Some(lease.execution_scope().cwd.clone());
-                    workspace_lease = Some(lease);
+    match state
+        .swarm_coordinator
+        .begin_turn(
+            &swarm.id,
+            &conversation.agent_id,
+            &active_turn_id,
+            agent_core::AgentRunLane::User,
+            &cancel_token,
+        )
+        .await
+    {
+        Ok(lease) => {
+            if let Ok(Some(run)) = state.channel_room.store().active_run(&conversation.id) {
+                if run.status == agent_core::ChannelRunStatus::WaitingWorkspace {
+                    let _ = state.channel_room.store().set_run_status(
+                        &run.id,
+                        agent_core::ChannelRunStatus::Running,
+                        "",
+                    );
                 }
             }
-            Err(error) => {
-                lease.finish();
-                return (Err(error.to_string()), None);
+            if let Some(lease) = lease {
+                working_dir = Some(lease.execution_scope().cwd.clone());
+                workspace_lease = Some(lease);
             }
+        }
+        Err(error) => {
+            let wait = user_facing_channel_error(&error);
+            if wait == "Waiting for workspace" {
+                if let Ok(Some(run)) = state.channel_room.store().active_run(&conversation.id) {
+                    let _ = state.channel_room.store().set_run_status(
+                        &run.id,
+                        agent_core::ChannelRunStatus::WaitingWorkspace,
+                        "",
+                    );
+                }
+            }
+            return AgentConversationTurn {
+                result: Err(wait),
+                workspace_lease: None,
+                agent_lease: Some(agent_lease),
+                swarm_id: Some(swarm.id),
+            };
         }
     }
     let swarm_context = (if expose_swarm_tools {
-        swarm_run_id.as_ref()
+        Some(swarm.id.clone())
     } else {
         None
     })
@@ -2747,6 +2856,23 @@ async fn run_agent_conversation_turn(
                 }
             })
     });
+    let projected_history = state
+        .channel_room
+        .store()
+        .active_run(&conversation.id)
+        .ok()
+        .flatten()
+        .and_then(|run| {
+            state
+                .channel_room
+                .project_run(&run.id, &conversation.agent_id)
+                .ok()
+        });
+    let context_mode = if projected_history.is_some() {
+        agent_core::agent_registry::CustomAgentContextMode::Projected
+    } else {
+        agent_core::agent_registry::CustomAgentContextMode::ResumeSession
+    };
     let result = runner
         .run(agent_core::agent_registry::CustomAgentInvocation {
             agent,
@@ -2760,16 +2886,21 @@ async fn run_agent_conversation_turn(
             cancel_token,
             event_tx: Some(approval_turn.event_sender()),
             subagent_depth: 0,
-            context_mode: agent_core::agent_registry::CustomAgentContextMode::ResumeSession,
+            context_mode,
             input_metadata,
             record_history: true,
             orchestration_context,
             swarm_context,
+            projected_messages: projected_history,
         })
         .await;
     drop(approval_turn);
-    lease.finish();
-    (result.map_err(|error| error.to_string()), workspace_lease)
+    AgentConversationTurn {
+        result: result.map_err(|error| error.to_string()),
+        workspace_lease,
+        agent_lease: Some(agent_lease),
+        swarm_id: Some(swarm.id),
+    }
 }
 
 async fn append_agent_conversation_user_message(
@@ -2808,15 +2939,35 @@ async fn open_agent_conversation(
     agent_id: String,
     project_id: Option<String>,
 ) -> Result<AgentConversationView, String> {
+    let room = state.channel_room.clone();
+    let project = project_id
+        .clone()
+        .unwrap_or_else(|| "__adhoc_chat__".into());
+    let channel_id = tokio::task::spawn_blocking({
+        let room = room.clone();
+        let agent_id = agent_id.clone();
+        move || match room.command(agent_core::ChannelCommand::EnsureDirect {
+            agent_id,
+            project_id: project,
+            idempotency_key: uuid::Uuid::new_v4().to_string(),
+        })? {
+            agent_core::CommandOutcome::DirectOpened { channel_id, .. } => Ok(channel_id),
+            other => anyhow::bail!("unexpected ensure-direct outcome: {other:?}"),
+        }
+    })
+    .await
+    .map_err(|error| format!("open agent conversation task failed: {error}"))?
+    .map_err(|error: anyhow::Error| error.to_string())?;
     let messaging = state.agent_messaging.clone();
     let conversation = tokio::task::spawn_blocking({
         let messaging = messaging.clone();
-        move || messaging.open_conversation(&agent_id, project_id.as_deref())
+        move || messaging.conversation(&channel_id)
     })
     .await
     .map_err(|error| format!("open agent conversation task failed: {error}"))?
     .map_err(|error| error.to_string())?;
     load_agent_conversation_view(
+        room,
         messaging,
         state.swarm_coordinator.clone(),
         state.agent_conversation_runtime.clone(),
@@ -2838,6 +2989,273 @@ async fn list_agent_conversations(
     .await
     .map_err(|error| format!("list agent conversations task failed: {error}"))?
     .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn create_agent_channel(
+    state: State<'_, AppState>,
+    title: String,
+    agent_ids: Vec<String>,
+    lead_agent_id: Option<String>,
+    project_id: Option<String>,
+    idempotency_key: Option<String>,
+) -> Result<agent_core::Channel, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = room.command(agent_core::ChannelCommand::CreateChannel {
+            title,
+            agent_ids,
+            lead_agent_id: lead_agent_id.unwrap_or_default(),
+            project_id: Some(project_id.unwrap_or_else(|| "__adhoc_chat__".into())),
+            idempotency_key: nonempty_idempotency_key(idempotency_key),
+        })?;
+        match outcome {
+            agent_core::CommandOutcome::ChannelCreated { channel_id } => room.channel(&channel_id),
+            other => anyhow::bail!("unexpected create outcome: {other:?}"),
+        }
+    })
+    .await
+    .map_err(|error| format!("create channel task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn create_direct_channel(
+    state: State<'_, AppState>,
+    agent_id: String,
+    project_id: Option<String>,
+) -> Result<agent_core::Channel, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = room.command(agent_core::ChannelCommand::EnsureDirect {
+            agent_id,
+            project_id: project_id.unwrap_or_else(|| "__adhoc_chat__".into()),
+            idempotency_key: uuid::Uuid::new_v4().to_string(),
+        })?;
+        match outcome {
+            agent_core::CommandOutcome::DirectOpened { channel_id, .. } => {
+                room.channel(&channel_id)
+            }
+            other => anyhow::bail!("unexpected direct outcome: {other:?}"),
+        }
+    })
+    .await
+    .map_err(|error| format!("create direct channel task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn list_channels(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<agent_core::ChannelListPage, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.list(agent_core::ListScope {
+            project_id: project_id.unwrap_or_else(|| "__adhoc_chat__".into()),
+            after_updated_at: None,
+            limit: None,
+        })
+    })
+    .await
+    .map_err(|error| format!("list channels task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn add_channel_member(
+    state: State<'_, AppState>,
+    channel_id: String,
+    agent_id: String,
+) -> Result<agent_core::Channel, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::AddMember {
+            channel_id: channel_id.clone(),
+            agent_id,
+        })?;
+        room.channel(&channel_id)
+    })
+    .await
+    .map_err(|error| format!("add channel member task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn remove_channel_member(
+    state: State<'_, AppState>,
+    channel_id: String,
+    agent_id: String,
+) -> Result<agent_core::Channel, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::RemoveMember {
+            channel_id: channel_id.clone(),
+            agent_id,
+        })?;
+        room.channel(&channel_id)
+    })
+    .await
+    .map_err(|error| format!("remove channel member task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn set_channel_lead(
+    state: State<'_, AppState>,
+    channel_id: String,
+    agent_id: String,
+) -> Result<agent_core::Channel, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::ChangeLead {
+            channel_id: channel_id.clone(),
+            agent_id,
+        })?;
+        room.channel(&channel_id)
+    })
+    .await
+    .map_err(|error| format!("set channel lead task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn update_agent_channel(
+    state: State<'_, AppState>,
+    channel_id: String,
+    title: Option<String>,
+    instructions: Option<String>,
+) -> Result<agent_core::Channel, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::UpdateSettings {
+            channel_id: channel_id.clone(),
+            title,
+            instructions,
+        })?;
+        room.channel(&channel_id)
+    })
+    .await
+    .map_err(|error| format!("update channel task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn list_channel_artifacts(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<Vec<agent_core::ChannelArtifact>, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || room.list_artifacts(&channel_id))
+        .await
+        .map_err(|error| format!("list channel artifacts task failed: {error}"))?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn delete_channel_artifact(
+    state: State<'_, AppState>,
+    channel_id: String,
+    relative_path: String,
+) -> Result<(), String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || room.delete_artifact(&channel_id, &relative_path))
+        .await
+        .map_err(|error| format!("delete channel artifact task failed: {error}"))?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn import_channel_paths(
+    state: State<'_, AppState>,
+    channel_id: String,
+    paths: Vec<String>,
+) -> Result<Vec<agent_core::ChannelArtifact>, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        let sources = paths
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect::<Vec<_>>();
+        room.import_paths(&channel_id, &sources)
+    })
+    .await
+    .map_err(|error| format!("import channel paths task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn apply_channel_back(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<String, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || room.apply_back(&channel_id))
+        .await
+        .map_err(|error| format!("apply channel back task failed: {error}"))?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn mark_channel_read(
+    state: State<'_, AppState>,
+    channel_id: String,
+    sequence: i64,
+) -> Result<agent_core::CommandOutcome, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::MarkRead {
+            channel_id,
+            sequence,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn retry_channel_turn(
+    state: State<'_, AppState>,
+    channel_id: String,
+    run_id: String,
+    turn_id: String,
+) -> Result<agent_core::CommandOutcome, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::RetryTurn {
+            channel_id,
+            run_id,
+            turn_id,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn open_agent_channel(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<AgentConversationView, String> {
+    let messaging = state.agent_messaging.clone();
+    let conversation = tokio::task::spawn_blocking({
+        let messaging = messaging.clone();
+        move || messaging.conversation(&channel_id)
+    })
+    .await
+    .map_err(|error| format!("open channel task failed: {error}"))?
+    .map_err(|error| error.to_string())?;
+    load_agent_conversation_view(
+        state.channel_room.clone(),
+        messaging,
+        state.swarm_coordinator.clone(),
+        state.agent_conversation_runtime.clone(),
+        state.session_manager.clone(),
+        conversation,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2877,7 +3295,7 @@ async fn command_agent_swarm(
         .open_conversation(&snapshot.run.root_agent_id, Some(&snapshot.run.project_id))
         .map_err(|error| error.to_string())?;
     let turn_id = format!("user:{}", uuid::Uuid::new_v4());
-    let (result, workspace_lease) = run_agent_conversation_turn(
+    let turn = run_agent_conversation_turn(
         &state,
         &app_handle,
         &conversation,
@@ -2889,14 +3307,22 @@ async fn command_agent_swarm(
         None,
         true,
         None,
+        agent_core::CancellationToken::new(),
     )
     .await;
+    let AgentConversationTurn {
+        result,
+        workspace_lease,
+        agent_lease,
+        swarm_id,
+    } = turn;
+    let swarm_id = swarm_id.unwrap_or_else(|| snapshot.run.id.clone());
     let outcome = (|| -> Result<(), String> {
         match result {
             Ok(result) => {
                 let current = state
                     .swarm_coordinator
-                    .snapshot(&snapshot.run.id)
+                    .snapshot(&swarm_id)
                     .map_err(|error| error.to_string())?;
                 if current.run.status == agent_core::SwarmStatus::Running
                     && current.run.root_agent_id == conversation.agent_id
@@ -2917,7 +3343,7 @@ async fn command_agent_swarm(
             Err(error) => {
                 state
                     .swarm_coordinator
-                    .mark_needs_attention(&snapshot.run.id, &error)
+                    .mark_needs_attention(&swarm_id, &error)
                     .map_err(|mark_error| mark_error.to_string())?;
                 Err(error)
             }
@@ -2930,70 +3356,254 @@ async fn command_agent_swarm(
             .map_err(|error| error.to_string()),
         None => Ok(()),
     };
+    drop(agent_lease);
     outcome?;
     finish?;
     state
         .swarm_coordinator
-        .snapshot(&snapshot.run.id)
+        .snapshot(&swarm_id)
         .map_err(|error| error.to_string())
 }
 
-fn start_or_continue_agent_swarm(
-    coordinator: &agent_core::SwarmCoordinator,
-    source: &agent_core::AgentConversation,
-    instruction: &str,
-) -> anyhow::Result<agent_core::SwarmRun> {
-    if let Some(snapshot) =
-        coordinator.latest_for_agent_project(&source.agent_id, &source.project_id)?
-    {
-        if matches!(
-            snapshot.run.status,
-            agent_core::SwarmStatus::Running
-                | agent_core::SwarmStatus::NeedsAttention
-                | agent_core::SwarmStatus::Completing
-                | agent_core::SwarmStatus::Cancelling
-        ) {
-            if matches!(
-                snapshot.run.status,
-                agent_core::SwarmStatus::Running | agent_core::SwarmStatus::NeedsAttention
-            ) {
-                return Ok(coordinator
-                    .command(
-                        &snapshot.run.id,
-                        agent_core::SwarmCommand::Intervene {
-                            instruction: instruction.to_string(),
-                            max_messages: None,
-                            max_turns: None,
-                            max_hops: None,
-                        },
-                    )?
-                    .run);
+struct AppDriveExecutor {
+    app: AppHandle,
+}
+
+impl agent_core::RoomExecutor for AppDriveExecutor {
+    fn schedule(&self, room: agent_core::ChannelRoom, run_id: String) {
+        let app = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = drive_channel_run(app, room, run_id).await {
+                eprintln!("[channel] run failed: {error}");
             }
-            return Ok(snapshot.run);
+        });
+    }
+}
+
+async fn drive_channel_run(
+    app: AppHandle,
+    room: agent_core::ChannelRoom,
+    run_id: String,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let cancel_token = room.run_cancel_token(&run_id);
+    let run = room
+        .store()
+        .run(&run_id)
+        .map_err(|error| error.to_string())?;
+    let source = state
+        .agent_messaging
+        .conversation(&run.channel_id)
+        .map_err(|error| error.to_string())?;
+    let channel = room
+        .store()
+        .get(&run.channel_id)
+        .map_err(|error| error.to_string())?;
+    let plan: agent_core::SpeakerPlan = if run.speaker_plan_json.is_empty() {
+        agent_core::speaker_plan(&channel, &[]).map_err(|error| error.to_string())?
+    } else {
+        serde_json::from_str(&run.speaker_plan_json).map_err(|error| error.to_string())?
+    };
+    let member_names: Vec<String> = channel
+        .members
+        .iter()
+        .filter_map(|member| {
+            agent_core::agent_registry::get(&state.storage, &member.agent_id)
+                .ok()
+                .map(|agent| agent.name)
+        })
+        .collect();
+    let input = run.goal.clone();
+    let turn_group = run_id.clone();
+    let mut bound_swarm_id: Option<String> = None;
+    let turns = room.turns(&run_id).map_err(|error| error.to_string())?;
+    for (index, turn) in turns.into_iter().enumerate() {
+        let current = room
+            .store()
+            .run(&run_id)
+            .map_err(|error| error.to_string())?;
+        if cancel_token.is_cancelled()
+            || current.status == agent_core::ChannelRunStatus::Cancelled
+            || current.status == agent_core::ChannelRunStatus::Cancelling
+        {
+            break;
+        }
+        if !matches!(
+            turn.status,
+            agent_core::AgentTurnStatus::Queued | agent_core::AgentTurnStatus::Running
+        ) {
+            continue;
+        }
+        let speaker = agent_core::agent_registry::get(&state.storage, &turn.agent_id)
+            .map_err(|error| error.to_string())?;
+        let mut conversation = source.clone();
+        conversation.agent_id = speaker.id.clone();
+        let prior = room
+            .turns(&run_id)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    item.status,
+                    agent_core::AgentTurnStatus::Completed | agent_core::AgentTurnStatus::Passed
+                )
+            })
+            .filter_map(|item| {
+                agent_core::agent_registry::get(&state.storage, &item.agent_id)
+                    .ok()
+                    .map(|agent| agent_core::PriorSpeaker {
+                        agent_id: item.agent_id,
+                        name: agent.name,
+                        status: item.status.as_str().to_string(),
+                    })
+            })
+            .collect::<Vec<_>>();
+        let orchestration = agent_core::group_room_orchestration_with_prior(
+            &channel.display_title(),
+            &speaker.name,
+            &member_names,
+            plan.optional_reply,
+            &prior,
+        );
+        let mut attempts = 0;
+        loop {
+            let executed = run_agent_conversation_turn(
+                &state,
+                &app,
+                &conversation,
+                input.clone(),
+                None,
+                "agent_chat",
+                bound_swarm_id.clone(),
+                Some(format!("user:{turn_group}:{}", speaker.id)),
+                Some(orchestration.clone()),
+                false,
+                if index == 0 {
+                    Some(input.clone())
+                } else {
+                    None
+                },
+                cancel_token.clone(),
+            )
+            .await;
+            let AgentConversationTurn {
+                result,
+                workspace_lease,
+                agent_lease,
+                swarm_id,
+            } = executed;
+            if let Some(swarm_id) = swarm_id {
+                bound_swarm_id = Some(swarm_id);
+            }
+            let cancelled = cancel_token.is_cancelled();
+            if let Some(lease) = workspace_lease {
+                let _ = state.swarm_coordinator.finish_turn(lease);
+            }
+            drop(agent_lease);
+            if cancelled {
+                break;
+            }
+            if result
+                .as_ref()
+                .is_err_and(|error| error == "Waiting for workspace")
+                && attempts < 40
+            {
+                attempts += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                continue;
+            }
+            let speaker_out = match result {
+                Ok(result) if agent_core::is_silent_reply(&result.output) => {
+                    agent_core::SpeakerOutput::Pass
+                }
+                Ok(result) => agent_core::SpeakerOutput::Reply {
+                    text: result.output,
+                },
+                Err(error) => agent_core::SpeakerOutput::Fail { error },
+            };
+            let room_clone = room.clone();
+            let run_id_clone = run_id.clone();
+            let agent_id = speaker.id.clone();
+            tokio::task::spawn_blocking(move || {
+                room_clone.finish_speaker(&run_id_clone, &agent_id, speaker_out)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?;
+            break;
+        }
+        if cancel_token.is_cancelled() {
+            break;
         }
     }
-    coordinator.start(agent_core::StartSwarm {
-        project_id: source.project_id.clone(),
-        root_agent_id: source.agent_id.clone(),
-        goal: instruction.to_string(),
-        max_messages: 12,
-        max_turns: 8,
-        max_hops: 12,
-    })
+    if let Some(swarm_id) = bound_swarm_id {
+        let snapshot = room
+            .store()
+            .run(&run_id)
+            .map_err(|error| error.to_string())?;
+        if snapshot.status.is_terminal() {
+            let _ = state.swarm_coordinator.command(
+                &swarm_id,
+                agent_core::SwarmCommand::Complete {
+                    agent_id: source.agent_id.clone(),
+                    summary: snapshot.summary,
+                    current_task_id: None,
+                    current_turn_id: Some(format!("user:{turn_group}")),
+                },
+            );
+        }
+    }
+    let _ = app.emit(
+        "agent-conversation-event",
+        serde_json::json!({ "channel_id": run.channel_id }),
+    );
+    Ok(())
 }
 
 #[tauri::command]
 async fn send_agent_conversation_message(
     state: State<'_, AppState>,
-    app_handle: AppHandle,
     conversation_id: String,
     input: String,
     agent_mentions: Option<Vec<agent_core::workflow::runtime::AgentMention>>,
     priority: Option<bool>,
+    ask_everyone: Option<bool>,
+    idempotency_key: Option<String>,
 ) -> Result<AgentConversationSendResult, String> {
+    let _ = priority;
     if input.trim().is_empty() {
         return Err("agent conversation message must not be empty".to_string());
     }
+    let mentions = agent_mentions.unwrap_or_default();
+    for mention in &mentions {
+        let mentioned = agent_core::agent_registry::get(&state.storage, &mention.agent_id)
+            .map_err(|error| error.to_string())?;
+        if !mention.revision_id.is_empty() && mention.revision_id != mentioned.updated_at {
+            return Err(format!(
+                "mentioned agent '{}' changed after selection; select it again",
+                mentioned.name
+            ));
+        }
+    }
+    let mention_ids: Vec<String> = mentions
+        .iter()
+        .map(|mention| mention.agent_id.clone())
+        .collect();
+    let room = state.channel_room.clone();
+    let channel_id = conversation_id.clone();
+    let text = input.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::PostMessage {
+            channel_id,
+            text,
+            mentions: mention_ids,
+            idempotency_key: nonempty_idempotency_key(idempotency_key),
+            ask_everyone,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
     let messaging = state.agent_messaging.clone();
     let source = {
         let messaging = messaging.clone();
@@ -3003,141 +3613,8 @@ async fn send_agent_conversation_message(
             .map_err(|error| format!("load source conversation task failed: {error}"))?
             .map_err(|error| error.to_string())?
     };
-    let mentions = agent_mentions.unwrap_or_default();
-    let priority = priority.unwrap_or(false);
-    let route = agent_conversation_route(mentions.len()).map_err(str::to_string)?;
-    if route == AgentConversationRoute::SoloTurn && priority {
-        return Err("priority is only available for coordinated agent turns".to_string());
-    }
-    let recipient = if route == AgentConversationRoute::CoordinatedTurn {
-        let mention = &mentions[0];
-        let recipient = agent_core::agent_registry::get(&state.storage, &mention.agent_id)
-            .map_err(|error| error.to_string())?;
-        if recipient.id == source.agent_id {
-            return Err("an agent cannot collaborate with itself".to_string());
-        }
-        if !mention.revision_id.is_empty() && mention.revision_id != recipient.updated_at {
-            return Err(format!(
-                "mentioned agent '{}' changed after selection; select it again",
-                recipient.name
-            ));
-        }
-        Some(recipient)
-    } else {
-        None
-    };
-    let orchestration_context = recipient
-        .as_ref()
-        .map(|recipient| collaboration_orchestration_context(&recipient.id));
-    let swarm = start_or_continue_agent_swarm(&state.swarm_coordinator, &source, &input)
-        .map_err(|error| error.to_string())?;
-    let turn_id = format!("user:{}", uuid::Uuid::new_v4());
-    let pending_user_input = input.clone();
-    let (result, workspace_lease) = run_agent_conversation_turn(
-        &state,
-        &app_handle,
-        &source,
-        input,
-        None,
-        if recipient.is_some() {
-            "agent_chat_coordination"
-        } else {
-            "agent_chat"
-        },
-        Some(swarm.id.clone()),
-        Some(turn_id.clone()),
-        orchestration_context,
-        recipient.is_none(),
-        Some(pending_user_input),
-    )
-    .await;
-    let mut deliveries = Vec::new();
-    let outcome = (|| -> Result<(), String> {
-        match result {
-            Ok(result) => {
-                let mut snapshot = state
-                    .swarm_coordinator
-                    .snapshot(&swarm.id)
-                    .map_err(|error| error.to_string())?;
-                if let Some(recipient) = &recipient {
-                    let completed_output =
-                        match completed_coordination_output(result.success, &result.output) {
-                            Ok(output) => output,
-                            Err(error) => {
-                                state
-                                    .swarm_coordinator
-                                    .mark_needs_attention(&swarm.id, error)
-                                    .map_err(|mark_error| mark_error.to_string())?;
-                                return Err(error.to_string());
-                            }
-                        };
-                    let idempotency_key = format!(
-                        "agent-chat-handoff:{}:{}:{}",
-                        swarm.id, turn_id, recipient.id
-                    );
-                    snapshot = state
-                        .swarm_coordinator
-                        .command(
-                            &swarm.id,
-                            agent_core::SwarmCommand::Send {
-                                from_agent_id: source.agent_id.clone(),
-                                to_agent_id: recipient.id.clone(),
-                                parts: coordinated_review_request(completed_output),
-                                idempotency_key: idempotency_key.clone(),
-                                priority,
-                                hop_count: 1,
-                            },
-                        )
-                        .map_err(|error| error.to_string())?;
-                    let handoff_message_id = snapshot
-                        .messages
-                        .iter()
-                        .find(|message| message.idempotency_key == idempotency_key)
-                        .ok_or_else(|| "coordinated handoff was not persisted".to_string())?
-                        .id
-                        .clone();
-                    deliveries.push(
-                        messaging
-                            .delivery(&handoff_message_id)
-                            .map_err(|error| error.to_string())?,
-                    );
-                    state
-                        .agent_dispatcher
-                        .route_peer_message(&recipient.id, priority);
-                } else if snapshot.run.status == agent_core::SwarmStatus::Running
-                    && snapshot.run.messages_used == 0
-                {
-                    let _ = state.swarm_coordinator.command(
-                        &swarm.id,
-                        agent_core::SwarmCommand::Complete {
-                            agent_id: source.agent_id.clone(),
-                            summary: result.output,
-                            current_task_id: None,
-                            current_turn_id: Some(turn_id.clone()),
-                        },
-                    );
-                }
-                Ok(())
-            }
-            Err(error) => {
-                state
-                    .swarm_coordinator
-                    .mark_needs_attention(&swarm.id, &error)
-                    .map_err(|mark_error| mark_error.to_string())?;
-                Err(error)
-            }
-        }
-    })();
-    let finish = match workspace_lease {
-        Some(lease) => state
-            .swarm_coordinator
-            .finish_turn(lease)
-            .map_err(|error| error.to_string()),
-        None => Ok(()),
-    };
-    outcome?;
-    finish?;
     let view = load_agent_conversation_view(
+        state.channel_room.clone(),
         messaging,
         state.swarm_coordinator.clone(),
         state.agent_conversation_runtime.clone(),
@@ -3145,7 +3622,25 @@ async fn send_agent_conversation_message(
         source,
     )
     .await?;
-    Ok(AgentConversationSendResult { view, deliveries })
+    Ok(AgentConversationSendResult {
+        view,
+        deliveries: Vec::new(),
+    })
+}
+
+#[tauri::command]
+async fn stop_channel_run(
+    state: State<'_, AppState>,
+    channel_id: String,
+    run_id: Option<String>,
+) -> Result<agent_core::CommandOutcome, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.command(agent_core::ChannelCommand::StopRun { channel_id, run_id })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
 }
 
 /// Run a custom agent standalone (outside of a workflow).
@@ -3208,6 +3703,7 @@ async fn run_agent_standalone(
             record_history: true,
             orchestration_context: None,
             swarm_context: None,
+            projected_messages: None,
         })
         .await;
     lease.finish();
@@ -4039,6 +4535,19 @@ pub fn run() {
                 .map(|value| !matches!(value.as_str(), "0" | "false" | "off"))
                 .unwrap_or(true);
 
+            let channel_room = agent_core::ChannelRoom::new(
+                storage.clone(),
+                Arc::new(AppDriveExecutor {
+                    app: app.handle().clone(),
+                }),
+            );
+            let recovered_room = channel_room.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(error) = recovered_room.recover_interrupted() {
+                    eprintln!("[channel] recover interrupted failed: {error}");
+                }
+            });
+
             app.manage(AppState {
                 run_manager: Arc::new(AsyncMutex::new(run_manager)),
                 config_path: config_path_str,
@@ -4050,6 +4559,7 @@ pub fn run() {
                 swarm_coordinator,
                 agent_dispatcher: agent_dispatcher.clone(),
                 active_agent_runs,
+                channel_room,
                 agent_conversation_runtime,
                 workflow_runtime: workflow_runtime.clone(),
                 workflow_authoring,
@@ -4158,6 +4668,11 @@ pub fn run() {
             create_agent, list_agents, get_agent, update_agent, delete_agent,
             search_agent_memory, get_agent_history, run_agent_standalone,
             open_agent_conversation, list_agent_conversations, send_agent_conversation_message,
+            stop_channel_run, retry_channel_turn, mark_channel_read,
+            create_agent_channel, create_direct_channel, list_channels, add_channel_member,
+            remove_channel_member, set_channel_lead, update_agent_channel,
+            list_channel_artifacts, delete_channel_artifact, import_channel_paths, apply_channel_back,
+            open_agent_channel,
             observe_agent_swarm, command_agent_swarm,
             validate_workflow,
             list_workflow_library, get_workflow_library_entry,

@@ -1,9 +1,9 @@
-//! Swarm execution workspace binding and turn leases.
+//! Channel execution workspace binding and turn leases.
 //!
-//! Conversation history stays on the session. This module owns the durable
-//! execution directory for a swarm run. A live [`TurnWorkspaceLease`] is the
-//! only way to obtain an [`ExecutionScope`]. The lease waits on a process-local
-//! tokio RwLock keyed by the binding's `lock_key`.
+//! Every Channel owns `…/channels/<channel_id>/workspace`. Conversation
+//! history stays on the session. A live [`TurnWorkspaceLease`] is the only way
+//! to obtain an [`ExecutionScope`]. The lease waits on a process-local tokio
+//! RwLock keyed by the binding's `lock_key`.
 
 use std::{
     collections::HashMap,
@@ -17,9 +17,6 @@ use parking_lot::Mutex;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
-
-const ADHOC_PROJECT_ID: &str = "__adhoc_chat__";
-const OCCUPIED_STATUSES: &str = "('running', 'completing', 'needs_attention', 'cancelling')";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -235,21 +232,32 @@ impl SwarmWorkspaceManager {
         }
     }
 
-    /// Creates the on-disk workspace (if managed) and records an immutable
-    /// binding. Occupancy for project roots is checked in the same transaction.
+    /// Creates the on-disk workspace and records an immutable binding.
+    /// Every Channel owns `…/channels/<channel_id>/workspace`, including
+    /// Channels created inside a project. The project root is not the cwd.
     pub fn provision(
         &self,
         tx: &Transaction<'_>,
         run_id: &str,
         project_id: &str,
+        channel_id: &str,
     ) -> Result<WorkspaceBinding> {
+        let _ = project_id;
         let now = Utc::now().to_rfc3339();
-        let binding = if is_adhoc_project(project_id) {
-            prepare_scratch(&self.scratch_root, run_id, &now)?
+        let folder_key = if channel_id.trim().is_empty() {
+            run_id
         } else {
-            prepare_project_root(tx, run_id, project_id, &now)?
+            channel_id
         };
+        let binding = prepare_scratch(&self.scratch_root, run_id, folder_key, &now)?;
         persist_binding(tx, &binding)?;
+        if !channel_id.trim().is_empty() {
+            tx.execute(
+                "UPDATE sessions SET cwd = ?1
+                 WHERE id = (SELECT session_id FROM agent_conversations WHERE id = ?2)",
+                params![binding.canonical_root, channel_id],
+            )?;
+        }
         Ok(binding)
     }
 
@@ -343,15 +351,16 @@ impl SwarmWorkspaceManager {
     }
 }
 
-fn is_adhoc_project(project_id: &str) -> bool {
-    project_id.is_empty() || project_id == ADHOC_PROJECT_ID
-}
-
-fn prepare_scratch(scratch_root: &Path, run_id: &str, now: &str) -> Result<WorkspaceBinding> {
-    let workspace_path = scratch_root.join(run_id).join("workspace");
+fn prepare_scratch(
+    scratch_root: &Path,
+    run_id: &str,
+    folder_key: &str,
+    now: &str,
+) -> Result<WorkspaceBinding> {
+    let workspace_path = scratch_root.join(folder_key).join("workspace");
     std::fs::create_dir_all(&workspace_path).with_context(|| {
         format!(
-            "failed to create swarm scratch workspace {}",
+            "failed to create channel workspace {}",
             workspace_path.display()
         )
     })?;
@@ -366,53 +375,6 @@ fn prepare_scratch(scratch_root: &Path, run_id: &str, now: &str) -> Result<Works
         cleanup_policy: CleanupPolicy::Preserve,
         created_at: now.to_string(),
     })
-}
-
-fn prepare_project_root(
-    tx: &Transaction<'_>,
-    run_id: &str,
-    project_id: &str,
-    now: &str,
-) -> Result<WorkspaceBinding> {
-    let path: String = tx
-        .query_row(
-            "SELECT path FROM projects WHERE id = ?1",
-            params![project_id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .with_context(|| format!("project '{project_id}' not found"))?;
-    let canonical = canonicalize_existing(Path::new(&path))?;
-    occupy_or_fail(tx, &canonical)?;
-    Ok(WorkspaceBinding {
-        id: uuid::Uuid::new_v4().to_string(),
-        run_id: run_id.to_string(),
-        kind: WorkspaceKind::ProjectRoot,
-        lock_key: canonical.clone(),
-        canonical_root: canonical,
-        ownership: WorkspaceOwnership::Unmanaged,
-        cleanup_policy: CleanupPolicy::Preserve,
-        created_at: now.to_string(),
-    })
-}
-
-fn occupy_or_fail(tx: &Transaction<'_>, lock_key: &str) -> Result<()> {
-    let occupied: Option<String> = tx
-        .query_row(
-            &format!(
-                "SELECT run.id FROM agent_swarm_runs AS run
-                 JOIN agent_swarm_workspaces AS workspace ON workspace.id = run.workspace_id
-                 WHERE workspace.lock_key = ?1 AND run.status IN {OCCUPIED_STATUSES}
-                 LIMIT 1"
-            ),
-            params![lock_key],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if let Some(run_id) = occupied {
-        bail!("project workspace is occupied by swarm run '{run_id}'");
-    }
-    Ok(())
 }
 
 fn persist_binding(tx: &Transaction<'_>, binding: &WorkspaceBinding) -> Result<()> {
@@ -494,23 +456,6 @@ mod tests {
     use super::*;
     use crate::memory::storage::Storage;
 
-    fn storage_with_project(project_path: &Path) -> (tempfile::TempDir, Storage, String) {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
-            .expect("storage");
-        let project_id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now().to_rfc3339();
-        storage
-            .conn()
-            .execute(
-                "INSERT INTO projects (id, name, path, pinned, pinned_at, created_at, updated_at)
-                 VALUES (?1, 'demo', ?2, 0, '', ?3, ?3)",
-                params![project_id, project_path.to_str().expect("utf8"), now],
-            )
-            .expect("insert project");
-        (directory, storage, project_id)
-    }
-
     fn insert_run(storage: &Storage, run_id: &str) {
         let now = Utc::now().to_rfc3339();
         storage
@@ -528,18 +473,42 @@ mod tests {
             .expect("insert run");
     }
 
+    fn insert_channel(storage: &Storage, channel_id: &str, session_id: &str) {
+        let now = Utc::now().to_rfc3339();
+        storage
+            .conn()
+            .execute(
+                "INSERT INTO sessions
+                 (id, title, start_time, message_count, prompt_count, cwd, model_used,
+                  parent_session_id, session_type, project_id, mode, created_at, updated_at)
+                 VALUES (?1, 'ch', ?2, 0, 0, '', '', '', 'agent', 'p', 'build', ?2, ?2)",
+                params![session_id, now],
+            )
+            .expect("insert session");
+        storage
+            .conn()
+            .execute(
+                "INSERT INTO agent_conversations
+                 (id, agent_id, project_id, session_id, title, instructions, unread_count,
+                  last_read_sequence, created_at, updated_at)
+                 VALUES (?1, 'coder', 'p', ?2, 'ch', '', 0, 0, ?3, ?3)",
+                params![channel_id, session_id, now],
+            )
+            .expect("insert conversation");
+    }
+
     #[test]
     fn adhoc_provision_creates_canonical_scratch() {
         let directory = tempfile::tempdir().expect("tempdir");
         let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
             .expect("storage");
-        let manager = SwarmWorkspaceManager::new(directory.path().join("swarms"));
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
         let run_id = uuid::Uuid::new_v4().to_string();
         insert_run(&storage, &run_id);
         let mut db = storage.conn();
         let tx = db.transaction().expect("tx");
         let binding = manager
-            .provision(&tx, &run_id, "__adhoc_chat__")
+            .provision(&tx, &run_id, "__adhoc_chat__", "")
             .expect("provision");
         tx.commit().expect("commit");
         assert_eq!(binding.kind, WorkspaceKind::Scratch);
@@ -547,32 +516,65 @@ mod tests {
         assert!(Path::new(&binding.canonical_root).is_absolute());
         assert_eq!(binding.lock_key, binding.canonical_root);
         assert!(Path::new(&binding.canonical_root).is_dir());
+        assert!(Path::new(&binding.canonical_root).ends_with(Path::new(&run_id).join("workspace")));
     }
 
     #[test]
-    fn project_occupancy_is_atomic_in_the_provision_transaction() {
-        let project_dir = tempfile::tempdir().expect("project");
-        let (_db_dir, storage, project_id) = storage_with_project(project_dir.path());
-        let manager =
-            SwarmWorkspaceManager::new(tempfile::tempdir().unwrap().path().join("swarms"));
-        let first = uuid::Uuid::new_v4().to_string();
-        let second = uuid::Uuid::new_v4().to_string();
-        insert_run(&storage, &first);
-        insert_run(&storage, &second);
-        {
-            let mut db = storage.conn();
-            let tx = db.transaction().expect("tx");
-            manager
-                .provision(&tx, &first, &project_id)
-                .expect("first occupant");
-            tx.commit().expect("commit");
-        }
+    fn every_channel_gets_its_own_workspace_even_in_the_same_project() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
+            .expect("storage");
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
+        let first_run = uuid::Uuid::new_v4().to_string();
+        let second_run = uuid::Uuid::new_v4().to_string();
+        let first_channel = uuid::Uuid::new_v4().to_string();
+        let second_channel = uuid::Uuid::new_v4().to_string();
+        insert_run(&storage, &first_run);
+        insert_run(&storage, &second_run);
         let mut db = storage.conn();
         let tx = db.transaction().expect("tx");
-        let error = manager
-            .provision(&tx, &second, &project_id)
-            .expect_err("second occupant");
-        assert!(error.to_string().contains("occupied"));
+        let first = manager
+            .provision(&tx, &first_run, "same-project", &first_channel)
+            .expect("first channel");
+        let second = manager
+            .provision(&tx, &second_run, "same-project", &second_channel)
+            .expect("second channel");
+        tx.commit().expect("commit");
+        assert_ne!(first.canonical_root, second.canonical_root);
+        assert!(
+            Path::new(&first.canonical_root).ends_with(Path::new(&first_channel).join("workspace"))
+        );
+        assert!(
+            Path::new(&second.canonical_root)
+                .ends_with(Path::new(&second_channel).join("workspace"))
+        );
+    }
+
+    #[test]
+    fn provision_writes_the_channel_session_cwd() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
+            .expect("storage");
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let channel_id = uuid::Uuid::new_v4().to_string();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        insert_run(&storage, &run_id);
+        insert_channel(&storage, &channel_id, &session_id);
+        let mut db = storage.conn();
+        let tx = db.transaction().expect("tx");
+        let binding = manager
+            .provision(&tx, &run_id, "p", &channel_id)
+            .expect("provision");
+        let cwd: String = tx
+            .query_row(
+                "SELECT cwd FROM sessions WHERE id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .expect("cwd");
+        tx.commit().expect("commit");
+        assert_eq!(cwd, binding.canonical_root);
     }
 
     #[test]
@@ -580,7 +582,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
             .expect("storage");
-        let manager = SwarmWorkspaceManager::new(directory.path().join("swarms"));
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
         let first = uuid::Uuid::new_v4().to_string();
         let second = uuid::Uuid::new_v4().to_string();
         insert_run(&storage, &first);
@@ -588,10 +590,10 @@ mod tests {
         let mut db = storage.conn();
         let tx = db.transaction().expect("tx");
         manager
-            .provision(&tx, &first, "__adhoc_chat__")
+            .provision(&tx, &first, "__adhoc_chat__", "")
             .expect("first scratch");
         manager
-            .provision(&tx, &second, "__adhoc_chat__")
+            .provision(&tx, &second, "__adhoc_chat__", "")
             .expect("second scratch");
         tx.commit().expect("commit");
     }
@@ -605,7 +607,7 @@ mod tests {
         let mut db = storage.conn();
         let tx = db.transaction().expect("tx");
         let binding = manager
-            .provision(&tx, &run_id, "__adhoc_chat__")
+            .provision(&tx, &run_id, "__adhoc_chat__", "")
             .expect("provision");
         tx.commit().expect("commit");
         (run_id, binding)
@@ -633,7 +635,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
             .expect("storage");
-        let manager = SwarmWorkspaceManager::new(directory.path().join("swarms"));
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
         let (run_id, binding) = provision_scratch(&manager, &storage);
         let lease = manager
             .begin_turn(&binding, &run_id, "turn-1", TurnAccess::ReadWrite)
@@ -658,7 +660,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
             .expect("storage");
-        let manager = SwarmWorkspaceManager::new(directory.path().join("swarms"));
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
         let (run_id, binding) = provision_scratch(&manager, &storage);
         let first = manager
             .begin_turn(&binding, &run_id, "reader-1", TurnAccess::ReadOnly)
@@ -679,7 +681,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
             .expect("storage");
-        let manager = SwarmWorkspaceManager::new(directory.path().join("swarms"));
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
         let (run_id, binding) = provision_scratch(&manager, &storage);
         let first = manager
             .begin_turn(&binding, &run_id, "writer-1", TurnAccess::ReadWrite)
@@ -711,7 +713,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let storage = Storage::new(directory.path().join("test.db").to_str().expect("path"))
             .expect("storage");
-        let manager = SwarmWorkspaceManager::new(directory.path().join("swarms"));
+        let manager = SwarmWorkspaceManager::new(directory.path().join("channels"));
         let (run_id, binding) = provision_scratch(&manager, &storage);
         let writer = manager
             .begin_turn(&binding, &run_id, "writer", TurnAccess::ReadWrite)

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   applyConversationAgentEvent,
   createLiveTurn,
+  groupChannelEntries,
   groupConversationItems,
   placeOutboundReplyReceipts,
 } from './conversationTurns';
@@ -58,6 +59,101 @@ describe('groupConversationItems', () => {
   });
 });
 
+describe('groupChannelEntries', () => {
+  it('keeps each agent post under its own author', () => {
+    const items = groupChannelEntries([
+      {
+        id: 'e1',
+        channel_id: 'ch-1',
+        entry_type: 'user_post',
+        author: 'user',
+        payload: { text: 'what can we do' },
+        sequence: 1,
+        created_at: '',
+        updated_at: '',
+      },
+      {
+        id: 'e2',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'coder',
+        payload: { text: 'I can write the patch.' },
+        sequence: 2,
+        created_at: '',
+        updated_at: '',
+      },
+      {
+        id: 'e3',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'reviewer',
+        payload: { text: 'I can check it after.' },
+        sequence: 3,
+        created_at: '',
+        updated_at: '',
+      },
+      {
+        id: 'e4',
+        channel_id: 'ch-1',
+        entry_type: 'membership_event',
+        author: 'system',
+        payload: { text: 'Debugger joined' },
+        sequence: 4,
+        created_at: '',
+        updated_at: '',
+      },
+    ]);
+    expect(items.map((item) => item.type)).toEqual(['user', 'turn', 'turn', 'system']);
+    expect(items[1]).toMatchObject({ type: 'turn', agentId: 'coder' });
+    expect(items[2]).toMatchObject({ type: 'turn', agentId: 'reviewer' });
+    expect(items[3]).toMatchObject({ type: 'system', text: 'Debugger joined' });
+  });
+
+  it('renders all seven entry types including failed posts and cards', () => {
+    const items = groupChannelEntries([
+      {
+        id: 'e1', channel_id: 'ch-1', entry_type: 'user_post', author: 'user',
+        payload: { text: 'go' }, sequence: 1, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e2', channel_id: 'ch-1', entry_type: 'agent_post', author: 'coder',
+        payload: { text: 'patch ready' }, sequence: 2, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e3', channel_id: 'ch-1', entry_type: 'agent_post', author: 'reviewer',
+        payload: { text: '', error: 'lint failed' }, sequence: 3, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e4', channel_id: 'ch-1', entry_type: 'delegation_card', author: 'coder',
+        payload: { title: 'Review', text: 'Please review the patch' }, sequence: 4, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e5', channel_id: 'ch-1', entry_type: 'approval_request', author: 'coder',
+        payload: { tool_name: 'shell', explanation: 'run tests' }, sequence: 5, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e6', channel_id: 'ch-1', entry_type: 'input_request', author: 'coder',
+        payload: { prompt: 'Which file?' }, sequence: 6, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e7', channel_id: 'ch-1', entry_type: 'run_status', author: 'system',
+        payload: { text: '1 replies, 1 failed' }, sequence: 7, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e8', channel_id: 'ch-1', entry_type: 'membership_event', author: 'system',
+        payload: { text: 'Reviewer joined' }, sequence: 8, created_at: '', updated_at: '',
+      },
+    ]);
+    expect(items.map((item) => item.type)).toEqual([
+      'user', 'turn', 'turn', 'card', 'card', 'card', 'system', 'system',
+    ]);
+    expect(items[2]).toMatchObject({ type: 'turn', agentId: 'reviewer', error: 'lint failed' });
+    expect(items[3]).toMatchObject({ type: 'card', kind: 'delegation' });
+    expect(items[4]).toMatchObject({ type: 'card', kind: 'approval' });
+    expect(items[5]).toMatchObject({ type: 'card', kind: 'input' });
+  });
+});
+
 describe('placeOutboundReplyReceipts', () => {
   it('pins a reply receipt under the turn that called send_agent_message, not a later turn', () => {
     const items = groupConversationItems([
@@ -85,8 +181,9 @@ describe('placeOutboundReplyReceipts', () => {
       msg({ role: 'assistant', content: 'I will write more tests.' }),
     ]);
 
-    const replyTurn = items.find((item) => item.type === 'turn');
-    const laterTurn = items.filter((item) => item.type === 'turn').at(-1);
+    const turns = items.filter((item) => item.type === 'turn');
+    const replyTurn = turns[0];
+    const laterTurn = turns[turns.length - 1];
     expect(replyTurn?.type).toBe('turn');
     expect(laterTurn?.type).toBe('turn');
     if (replyTurn?.type !== 'turn' || laterTurn?.type !== 'turn') return;

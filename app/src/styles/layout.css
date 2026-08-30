@@ -323,14 +323,55 @@
 .sidebar-agent-unread {
   min-width: 18px;
   height: 18px;
-  display: grid;
-  place-items: center;
   padding: 0 5px;
   border-radius: 999px;
   background: var(--accent);
-  color: white;
+  color: var(--bg-main);
   font-size: 10px;
-  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+
+.sidebar-channel-avatars {
+  position: relative;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+}
+
+.sidebar-channel-avatar {
+  --agent-color: var(--accent);
+  position: absolute;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--bg-sidebar);
+  background: color-mix(in srgb, var(--agent-color) 14%, var(--bg-main));
+  color: var(--agent-color);
+}
+
+.sidebar-channel-avatars.stacked .sidebar-channel-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+}
+
+.sidebar-channel-avatars.stacked .sidebar-channel-avatar:nth-child(1) {
+  left: 0;
+  top: 0;
+  z-index: 2;
+}
+
+.sidebar-channel-avatars.stacked .sidebar-channel-avatar:nth-child(2) {
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+}
+
+.sidebar-channel-avatars.stacked .sidebar-channel-avatar:nth-child(3) {
+  right: 2px;
+  top: 2px;
+  z-index: 0;
+  opacity: 0.7;
 }
 
 .project-group {

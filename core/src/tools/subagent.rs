@@ -1290,6 +1290,8 @@ Do NOT attempt to bypass a missing capability through another tool.";
         );
     }
 
+    let working_dir = effective.working_dir;
+    let transcript_root = Some(crate::paths::transcripts_dir_for_workspace(&working_dir));
     let config = SubagentConfig {
         system_prompt: effective.system_prompt,
         tools: final_tool_names,
@@ -1298,7 +1300,8 @@ Do NOT attempt to bypass a missing capability through another tool.";
         // Previously hard-coded at 32000 tokens — far below modern 1M+ models.
         max_context_tokens: effective.max_context_tokens,
         result_strategy: effective.result_strategy,
-        working_dir: Some(effective.working_dir),
+        working_dir: Some(working_dir),
+        transcript_root,
         recursion_depth: effective.recursion_depth,
         skills: effective.skills,
         ..SubagentConfig::default()

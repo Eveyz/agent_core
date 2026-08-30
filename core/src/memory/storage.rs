@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -208,6 +208,27 @@ impl Storage {
             "updated_at",
             "TEXT NOT NULL DEFAULT ''",
         )?;
+        storage.add_column_if_not_exists(
+            "agent_conversations",
+            "title",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        storage.add_column_if_not_exists(
+            "agent_conversations",
+            "instructions",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        storage.add_column_if_not_exists(
+            "agent_conversations",
+            "last_read_sequence",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        storage.add_column_if_not_exists(
+            "agent_swarm_runs",
+            "channel_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        storage.migrate_channel_schema()?;
         storage.initialize_reflection_sequence()?;
         storage.recover_reflection_file_operations()?;
         Ok(storage)
@@ -537,14 +558,68 @@ impl Storage {
                 agent_id TEXT NOT NULL,
                 project_id TEXT NOT NULL DEFAULT '',
                 session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
+                title TEXT NOT NULL DEFAULT '',
+                instructions TEXT NOT NULL DEFAULT '',
                 unread_count INTEGER NOT NULL DEFAULT 0,
+                last_read_sequence INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                UNIQUE(agent_id, project_id)
+                updated_at TEXT NOT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_agent_conversations_agent
                 ON agent_conversations(agent_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_agent_conversations_project
+                ON agent_conversations(project_id, updated_at);
+
+            CREATE TABLE IF NOT EXISTS channel_memberships (
+                channel_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                joined_at TEXT NOT NULL,
+                PRIMARY KEY (channel_id, agent_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_channel_memberships_agent
+                ON channel_memberships(agent_id, joined_at);
+
+            CREATE TABLE IF NOT EXISTS channel_entries (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+                run_id TEXT,
+                entry_type TEXT NOT NULL,
+                author TEXT NOT NULL,
+                payload TEXT NOT NULL DEFAULT '{}',
+                sequence INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(channel_id, sequence)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_channel_entries_channel
+                ON channel_entries(channel_id, sequence);
+
+            CREATE TABLE IF NOT EXISTS channel_runs (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+                lead_agent_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                goal TEXT NOT NULL DEFAULT '',
+                max_messages INTEGER NOT NULL DEFAULT 32,
+                messages_used INTEGER NOT NULL DEFAULT 0,
+                max_turns INTEGER NOT NULL DEFAULT 16,
+                turns_used INTEGER NOT NULL DEFAULT 0,
+                max_hops INTEGER NOT NULL DEFAULT 12,
+                hops_used INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                workspace_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_channel_runs_channel
+                ON channel_runs(channel_id, updated_at);
 
             CREATE TABLE IF NOT EXISTS agent_messages (
                 id TEXT PRIMARY KEY,
@@ -876,6 +951,229 @@ impl Storage {
             self.db
                 .lock()
                 .execute("DELETE FROM reflection_file_operations WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    fn migrate_channel_schema(&self) -> Result<()> {
+        self.drop_agent_project_unique_if_present()?;
+        self.backfill_channel_memberships()?;
+        self.backfill_channel_entries_from_sessions()?;
+        self.migrate_channel_room_schema()?;
+        Ok(())
+    }
+
+    fn migrate_channel_room_schema(&self) -> Result<()> {
+        self.add_column_if_not_exists(
+            "agent_conversations",
+            "next_entry_sequence",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_not_exists(
+            "channel_runs",
+            "request_entry_id",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.add_column_if_not_exists(
+            "channel_runs",
+            "queue_position",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_not_exists(
+            "channel_runs",
+            "current_speaker",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.add_column_if_not_exists(
+            "channel_runs",
+            "speaker_plan_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.add_column_if_not_exists("channel_runs", "lead_at_start", "TEXT NOT NULL DEFAULT ''")?;
+        self.add_column_if_not_exists(
+            "channel_runs",
+            "participants_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.add_column_if_not_exists("channel_runs", "outcome_json", "TEXT NOT NULL DEFAULT ''")?;
+        {
+            let db = self.db.lock();
+            db.execute_batch(
+                "
+                UPDATE agent_conversations
+                SET next_entry_sequence = (
+                    SELECT COALESCE(MAX(sequence), 0) FROM channel_entries
+                    WHERE channel_id = agent_conversations.id
+                )
+                WHERE next_entry_sequence = 0;
+
+                CREATE TABLE IF NOT EXISTS channel_agent_turns (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL REFERENCES channel_runs(id) ON DELETE CASCADE,
+                    agent_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    required INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    agent_post_id TEXT,
+                    error TEXT NOT NULL DEFAULT '',
+                    UNIQUE(run_id, ordinal)
+                );
+                CREATE INDEX IF NOT EXISTS idx_channel_agent_turns_run
+                    ON channel_agent_turns(run_id, ordinal);
+
+                CREATE TABLE IF NOT EXISTS channel_command_idempotency (
+                    idempotency_key TEXT PRIMARY KEY,
+                    outcome_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_runs_one_executing
+                    ON channel_runs(channel_id)
+                    WHERE status IN (
+                        'running', 'waiting_agent', 'waiting_workspace',
+                        'waiting_approval', 'waiting_input', 'completing', 'cancelling'
+                    );
+                ",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn drop_agent_project_unique_if_present(&self) -> Result<()> {
+        let db = self.db.lock();
+        let sql: Option<String> = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_conversations'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(sql) = sql else {
+            return Ok(());
+        };
+        let has_unique = sql.contains("UNIQUE(agent_id, project_id)")
+            || sql.contains("UNIQUE (agent_id, project_id)");
+        if !has_unique {
+            return Ok(());
+        }
+        db.execute_batch(
+            "
+            PRAGMA foreign_keys=OFF;
+            CREATE TABLE agent_conversations_new (
+                id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                project_id TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL UNIQUE REFERENCES sessions(id) ON DELETE CASCADE,
+                title TEXT NOT NULL DEFAULT '',
+                instructions TEXT NOT NULL DEFAULT '',
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                last_read_sequence INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO agent_conversations_new
+                (id, agent_id, project_id, session_id, title, instructions,
+                 unread_count, last_read_sequence, created_at, updated_at)
+            SELECT id, agent_id, project_id, session_id,
+                   COALESCE(title, ''), COALESCE(instructions, ''),
+                   unread_count, COALESCE(last_read_sequence, 0), created_at, updated_at
+            FROM agent_conversations;
+            DROP TABLE agent_conversations;
+            ALTER TABLE agent_conversations_new RENAME TO agent_conversations;
+            CREATE INDEX IF NOT EXISTS idx_agent_conversations_agent
+                ON agent_conversations(agent_id, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_agent_conversations_project
+                ON agent_conversations(project_id, updated_at);
+            PRAGMA foreign_key_check;
+            PRAGMA foreign_keys=ON;
+            ",
+        )?;
+        Ok(())
+    }
+
+    fn backfill_channel_memberships(&self) -> Result<()> {
+        let db = self.db.lock();
+        db.execute(
+            "INSERT OR IGNORE INTO channel_memberships (channel_id, agent_id, role, joined_at)
+             SELECT id, agent_id, 'lead', created_at FROM agent_conversations",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn backfill_channel_entries_from_sessions(&self) -> Result<()> {
+        let db = self.db.lock();
+        let mut conversations =
+            db.prepare("SELECT id, session_id, agent_id, created_at FROM agent_conversations")?;
+        let rows = conversations
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(conversations);
+        for (channel_id, session_id, lead_agent_id, fallback_created) in rows {
+            let already: i64 = db.query_row(
+                "SELECT COUNT(*) FROM channel_entries WHERE channel_id = ?1",
+                [&channel_id],
+                |row| row.get(0),
+            )?;
+            if already > 0 {
+                continue;
+            }
+            let mut messages = db.prepare(
+                "SELECT role, content, created_at FROM session_messages
+                 WHERE session_id = ?1 AND role IN ('user', 'assistant')
+                 ORDER BY msg_index ASC",
+            )?;
+            let entries = messages
+                .query_map([&session_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(messages);
+            let mut sequence = 0i64;
+            for (role, content, created_at) in entries {
+                if content.trim().is_empty() {
+                    continue;
+                }
+                sequence += 1;
+                let (entry_type, author) = if role == "user" {
+                    ("user_post", "user")
+                } else {
+                    ("agent_post", lead_agent_id.as_str())
+                };
+                let created = if created_at.is_empty() {
+                    fallback_created.clone()
+                } else {
+                    created_at
+                };
+                let payload = serde_json::json!({ "text": content }).to_string();
+                db.execute(
+                    "INSERT OR IGNORE INTO channel_entries
+                     (id, channel_id, run_id, entry_type, author, payload, sequence, created_at, updated_at)
+                     VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    rusqlite::params![
+                        uuid::Uuid::new_v4().to_string(),
+                        channel_id,
+                        entry_type,
+                        author,
+                        payload,
+                        sequence,
+                        created
+                    ],
+                )?;
+            }
         }
         Ok(())
     }

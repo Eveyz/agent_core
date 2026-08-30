@@ -28,9 +28,25 @@ fn service_with_agents() -> (TempDir, AgentMessaging, AgentDef, AgentDef) {
     (directory, AgentMessaging::new(storage), coder, debugger)
 }
 
+fn source_with_member(
+    messaging: &AgentMessaging,
+    from_id: &str,
+    member_id: &str,
+) -> AgentConversation {
+    let source = messaging
+        .open_conversation(from_id, Some("__adhoc_chat__"))
+        .expect("source");
+    messaging
+        .channels()
+        .add_member(&source.id, member_id)
+        .expect("add member");
+    source
+}
+
 fn request(source: &AgentConversation) -> SendAgentMessage {
     SendAgentMessage {
         source_conversation_id: source.id.clone(),
+        from_agent_id: None,
         to_agent_id: "debugger".into(),
         kind: MessageKind::Request,
         parts: vec![MessagePart::text("Please inspect the panic")],
@@ -54,19 +70,25 @@ fn opening_the_same_agent_scope_resumes_the_same_conversation() {
         .open_conversation(&coder.id, Some("__adhoc_chat__"))
         .expect("open second");
 
-    assert_eq!(first, second);
-    let project_sessions = crate::ProjectManager::new(messaging.storage.clone())
-        .list_sessions("__adhoc_chat__")
-        .expect("project sessions");
-    assert!(project_sessions.is_empty());
+    assert_eq!(first.id, second.id);
+}
+
+#[test]
+fn create_conversation_opens_another_direct_channel() {
+    let (_directory, messaging, coder, _) = service_with_agents();
+    let first = messaging
+        .open_conversation(&coder.id, Some("__adhoc_chat__"))
+        .expect("open first");
+    let second = messaging
+        .create_conversation(&coder.id, Some("__adhoc_chat__"))
+        .expect("create second");
+    assert_ne!(first.id, second.id);
 }
 
 #[test]
 fn sending_is_durable_idempotent_and_visible_to_both_conversations() {
     let (_directory, messaging, coder, debugger) = service_with_agents();
-    let source = messaging
-        .open_conversation(&coder.id, Some("__adhoc_chat__"))
-        .expect("source");
+    let source = source_with_member(&messaging, &coder.id, &debugger.id);
 
     let first = messaging.send(request(&source)).expect("first delivery");
     let replay = messaging.send(request(&source)).expect("replayed delivery");
@@ -80,52 +102,35 @@ fn sending_is_durable_idempotent_and_visible_to_both_conversations() {
     assert_eq!(first.message.to_agent_id, debugger.id);
     assert_eq!(first.task.status, AgentTaskStatus::Queued);
 
-    let source_events = messaging.observe(&source.id, 0).expect("source events");
-    let target_events = messaging
-        .observe(&first.target_conversation.id, 0)
-        .expect("target events");
+    let events = messaging.observe(&source.id, 0).expect("channel events");
+    let event_types = events
+        .events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(
-        source_events
-            .events
-            .iter()
-            .map(|event| event.event_type.as_str())
-            .collect::<Vec<_>>(),
-        vec!["message_sent"]
+        event_types,
+        vec!["message_sent", "message_received", "task_queued"]
     );
-    assert_eq!(
-        target_events
-            .events
-            .iter()
-            .map(|event| event.event_type.as_str())
-            .collect::<Vec<_>>(),
-        vec!["message_received", "task_queued"]
-    );
-    assert_eq!(target_events.conversation.unread_count, 1);
+    assert_eq!(events.conversation.unread_count, 1);
+    assert_eq!(first.target_conversation.id, source.id);
     let conversations = messaging
         .list_conversations("__adhoc_chat__")
         .expect("conversation list");
-    assert_eq!(conversations.len(), 2);
-    assert_eq!(
-        conversations
-            .iter()
-            .find(|conversation| conversation.agent_id == debugger.id)
-            .expect("debugger conversation")
-            .unread_count,
-        1
-    );
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].id, source.id);
 }
 
 #[test]
 fn reply_reverses_the_route_and_preserves_context_and_correlation() {
-    let (_directory, messaging, coder, _) = service_with_agents();
-    let source = messaging
-        .open_conversation(&coder.id, Some("__adhoc_chat__"))
-        .expect("source");
+    let (_directory, messaging, coder, debugger) = service_with_agents();
+    let source = source_with_member(&messaging, &coder.id, &debugger.id);
     let original = messaging.send(request(&source)).expect("request");
 
     let reply = messaging
         .send(SendAgentMessage {
             source_conversation_id: original.target_conversation.id.clone(),
+            from_agent_id: Some(debugger.id.clone()),
             to_agent_id: coder.id.clone(),
             kind: MessageKind::Reply,
             parts: vec![MessagePart::text("The panic comes from an unchecked index")],
@@ -151,10 +156,8 @@ fn reply_reverses_the_route_and_preserves_context_and_correlation() {
 
 #[test]
 fn task_state_machine_and_hop_limit_stop_unbounded_agent_chains() {
-    let (_directory, messaging, coder, _) = service_with_agents();
-    let source = messaging
-        .open_conversation(&coder.id, Some("__adhoc_chat__"))
-        .expect("source");
+    let (_directory, messaging, coder, debugger) = service_with_agents();
+    let source = source_with_member(&messaging, &coder.id, &debugger.id);
     let delivery = messaging.send(request(&source)).expect("delivery");
 
     let working = messaging
@@ -199,6 +202,7 @@ fn task_state_machine_and_hop_limit_stop_unbounded_agent_chains() {
 
     let self_message = SendAgentMessage {
         source_conversation_id: source.id,
+        from_agent_id: None,
         to_agent_id: coder.id,
         kind: MessageKind::Request,
         parts: vec![MessagePart::text("loop")],
@@ -220,10 +224,8 @@ fn task_state_machine_and_hop_limit_stop_unbounded_agent_chains() {
 
 #[test]
 fn queued_delivery_can_only_be_claimed_once() {
-    let (_directory, messaging, coder, _) = service_with_agents();
-    let source = messaging
-        .open_conversation(&coder.id, Some("__adhoc_chat__"))
-        .expect("source");
+    let (_directory, messaging, coder, debugger) = service_with_agents();
+    let source = source_with_member(&messaging, &coder.id, &debugger.id);
     let delivery = messaging.send(request(&source)).expect("delivery");
 
     let claimed = messaging
@@ -245,10 +247,8 @@ fn queued_delivery_can_only_be_claimed_once() {
 
 #[test]
 fn interrupted_work_requires_attention_and_can_be_explicitly_retried() {
-    let (_directory, messaging, coder, _) = service_with_agents();
-    let source = messaging
-        .open_conversation(&coder.id, Some("__adhoc_chat__"))
-        .expect("source");
+    let (_directory, messaging, coder, debugger) = service_with_agents();
+    let source = source_with_member(&messaging, &coder.id, &debugger.id);
     let delivery = messaging.send(request(&source)).expect("delivery");
     messaging
         .claim_next("desktop-worker")
@@ -369,10 +369,8 @@ async fn a_waiting_turn_acquires_the_agent_slot_after_the_active_turn_finishes()
 
 #[test]
 fn priority_delivery_is_claimed_before_older_normal_delivery() {
-    let (_directory, messaging, coder, _) = service_with_agents();
-    let source = messaging
-        .open_conversation(&coder.id, Some("__adhoc_chat__"))
-        .expect("source");
+    let (_directory, messaging, coder, debugger) = service_with_agents();
+    let source = source_with_member(&messaging, &coder.id, &debugger.id);
     let normal = messaging.send(request(&source)).expect("normal delivery");
     let mut priority_request = request(&source);
     priority_request.idempotency_key = "priority-request".into();
@@ -387,4 +385,65 @@ fn priority_delivery_is_claimed_before_older_normal_delivery() {
     assert_eq!(claimed.task.id, priority.task.id);
     assert!(claimed.message.priority);
     assert_ne!(claimed.task.id, normal.task.id);
+}
+
+#[test]
+fn send_rejects_a_recipient_who_is_not_a_channel_member() {
+    let (_directory, messaging, coder, debugger) = service_with_agents();
+    let source = messaging
+        .open_conversation(&coder.id, Some("__adhoc_chat__"))
+        .expect("direct");
+    let error = messaging
+        .send(SendAgentMessage {
+            source_conversation_id: source.id,
+            from_agent_id: None,
+            to_agent_id: debugger.id,
+            kind: MessageKind::Request,
+            parts: vec![MessagePart::text("join first")],
+            context_id: None,
+            correlation_id: None,
+            reply_to: None,
+            idempotency_key: "non-member".into(),
+            hop_count: 1,
+            priority: false,
+        })
+        .expect_err("non-member");
+    assert!(error.to_string().contains("not a member"));
+}
+
+#[test]
+fn delegation_card_shares_the_channel_sequence_counter() {
+    let (_directory, messaging, coder, debugger) = service_with_agents();
+    let source = source_with_member(&messaging, &coder.id, &debugger.id);
+    messaging
+        .channels()
+        .append_entry(
+            &source.id,
+            None,
+            crate::channel::ChannelEntryType::UserPost,
+            crate::channel::USER_AUTHOR,
+            serde_json::json!({ "text": "hello" }),
+        )
+        .expect("user post");
+    messaging.send(request(&source)).expect("send");
+    let again = messaging.channels().append_entry(
+        &source.id,
+        None,
+        crate::channel::ChannelEntryType::UserPost,
+        crate::channel::USER_AUTHOR,
+        serde_json::json!({ "text": "again" }),
+    );
+    assert!(again.is_ok(), "{again:?}");
+    let sequences: Vec<i64> = messaging
+        .channels()
+        .entries(&source.id)
+        .expect("entries")
+        .into_iter()
+        .map(|entry| entry.sequence)
+        .collect();
+    let unique = sequences
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(unique.len(), sequences.len(), "{sequences:?}");
 }

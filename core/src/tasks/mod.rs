@@ -518,9 +518,11 @@ impl TaskExecutionGuard {
         self.finished = true;
     }
 
-    fn set_recovery(&mut self, runtime_id: &str) {
-        self.recovery = crate::subagent::transcript::TranscriptRecorder::default_path(runtime_id)
-            .ok()
+    fn set_recovery(&mut self, runtime_id: &str, transcript_file: Option<std::path::PathBuf>) {
+        self.recovery = transcript_file
+            .or_else(|| {
+                crate::subagent::transcript::TranscriptRecorder::default_path(runtime_id).ok()
+            })
             .map(|path| (runtime_id.to_string(), path));
     }
 }
@@ -691,17 +693,19 @@ impl Tool for TaskExecuteTool {
         let supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
         let cancel_token = tokio_util::sync::CancellationToken::new();
 
+        let working_dir = args
+            .get("_working_dir")
+            .and_then(Value::as_str)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+        let transcript_root = Some(crate::paths::transcripts_dir_for_workspace(&working_dir));
         let config = SubagentConfig {
             system_prompt,
             tools: custom_tools,
             max_iterations: self.model_config.max_iterations.max(1),
             max_context_tokens: self.model_config.max_context_tokens,
-            working_dir: Some(
-                args.get("_working_dir")
-                    .and_then(Value::as_str)
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())),
-            ),
+            working_dir: Some(working_dir),
+            transcript_root,
             ..SubagentConfig::default()
         };
 
@@ -738,7 +742,7 @@ impl Tool for TaskExecuteTool {
             }));
         }
         let runtime_subagent_id = subagent.id().to_string();
-        execution_guard.set_recovery(&runtime_subagent_id);
+        execution_guard.set_recovery(&runtime_subagent_id, subagent.transcript_file());
         let run_result = subagent.run(&task_prompt).await;
 
         // Persist messages (mirrors the `subagent` tool's persistence so the

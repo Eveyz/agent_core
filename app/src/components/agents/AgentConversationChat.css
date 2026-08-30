@@ -903,6 +903,58 @@
   font-size: 10px;
 }
 
+.agent-channel-system {
+  width: 100%;
+  max-width: var(--conversation-column);
+  margin: 6px auto;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.agent-ask-everyone {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.agent-channel-card {
+  align-self: stretch;
+  margin: 8px 44px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--overlay-0_04);
+}
+
+.agent-channel-card strong {
+  display: block;
+  font-size: 12px;
+}
+
+.agent-channel-card p {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.agent-turn-error {
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.agent-retry-turn {
+  appearance: none;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-main);
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
 .agent-conversation-composer {
   padding: 4px max(var(--conversation-gutter), calc((100% - var(--conversation-column)) / 2)) 22px;
   background: linear-gradient(transparent, var(--bg-main) 20%);

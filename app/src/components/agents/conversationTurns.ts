@@ -5,7 +5,7 @@ import {
   closeStreamingThinking,
   type AnyBlock,
 } from '../../features/chat/utils';
-import type { AgentConversationMessage } from '../../features/agents/types';
+import type { AgentConversationMessage, ChannelEntry } from '../../features/agents/types';
 
 export interface AgentMessageMetadata {
   direction?: 'outbound_request' | 'inbound' | 'inbound_reply';
@@ -33,7 +33,17 @@ export function isPeerInboundMessage(message: AgentConversationMessage): boolean
 export type ConversationRenderItem =
   | { type: 'user'; key: string; message: AgentConversationMessage }
   | { type: 'peer'; key: string; message: AgentConversationMessage }
-  | { type: 'turn'; key: string; entry: ChatEntry };
+  | { type: 'turn'; key: string; entry: ChatEntry; agentId?: string; error?: string }
+  | { type: 'system'; key: string; text: string }
+  | {
+      type: 'card';
+      key: string;
+      kind: 'delegation' | 'approval' | 'input';
+      title: string;
+      body: string;
+      author?: string;
+    }
+  | { type: 'pass_fold'; key: string; count: number; names: string[] };
 
 export interface OutboundReplyReceipt {
   message_id?: string;
@@ -108,6 +118,102 @@ export function groupConversationItems(
   return items;
 }
 
+function entryText(entry: ChannelEntry): string {
+  const value = entry.payload?.text;
+  return typeof value === 'string' ? value : '';
+}
+
+function entryError(entry: ChannelEntry): string {
+  const value = entry.payload?.error;
+  return typeof value === 'string' ? value : '';
+}
+
+function payloadString(entry: ChannelEntry, key: string): string {
+  const value = entry.payload?.[key];
+  return typeof value === 'string' ? value : '';
+}
+
+/** Group a Channel timeline into user bubbles, agent turns, cards, and system lines. */
+export function groupChannelEntries(entries: ChannelEntry[]): ConversationRenderItem[] {
+  const items: ConversationRenderItem[] = [];
+  for (const entry of entries) {
+    const text = entryText(entry);
+    switch (entry.entry_type) {
+      case 'user_post':
+        items.push({ type: 'user', key: entry.id, message: { role: 'user', content: text } });
+        break;
+      case 'agent_post': {
+        const error = entryError(entry);
+        const content = text.trim() || error;
+        if (content) {
+          items.push({
+            type: 'turn',
+            key: entry.id,
+            agentId: entry.author,
+            error: error || undefined,
+            entry: turnEntry(entry.id, [{ role: 'assistant', content }], false),
+          });
+        }
+        break;
+      }
+      case 'membership_event':
+      case 'run_status':
+        if (text.trim()) {
+          items.push({ type: 'system', key: entry.id, text });
+        }
+        break;
+      case 'delegation_card':
+        items.push({
+          type: 'card',
+          key: entry.id,
+          kind: 'delegation',
+          title: payloadString(entry, 'title') || 'Delegation',
+          body: text || payloadString(entry, 'goal'),
+          author: entry.author,
+        });
+        break;
+      case 'approval_request':
+        items.push({
+          type: 'card',
+          key: entry.id,
+          kind: 'approval',
+          title: payloadString(entry, 'tool_name') || 'Approval required',
+          body: text || payloadString(entry, 'explanation'),
+          author: entry.author,
+        });
+        break;
+      case 'input_request':
+        items.push({
+          type: 'card',
+          key: entry.id,
+          kind: 'input',
+          title: 'Input needed',
+          body: text || payloadString(entry, 'prompt'),
+          author: entry.author,
+        });
+        break;
+      default:
+        if (text.trim()) {
+          items.push({ type: 'system', key: entry.id, text });
+        }
+        break;
+    }
+  }
+  return foldPassItems(items);
+}
+
+export function foldPassedTurns(
+  turns: Array<{ agent_id: string; status: string }>,
+): { count: number; names: string[] } | null {
+  const passed = turns.filter((turn) => turn.status === 'passed');
+  if (passed.length === 0) return null;
+  return { count: passed.length, names: passed.map((turn) => turn.agent_id) };
+}
+
+function foldPassItems(items: ConversationRenderItem[]): ConversationRenderItem[] {
+  return items;
+}
+
 function toolArgRecord(args: unknown): Record<string, unknown> | null {
   if (args && typeof args === 'object' && !Array.isArray(args)) {
     return args as Record<string, unknown>;
@@ -174,13 +280,18 @@ export function placeOutboundReplyReceipts<T extends OutboundReplyReceipt>(
 
 export interface LiveConversationTurn {
   turnId: string;
+  agentId?: string;
   blocks: TurnBlock[];
   startTime: number;
   endTime?: number;
 }
 
-export function createLiveTurn(turnId: string, startTime = Date.now()): LiveConversationTurn {
-  return { turnId, blocks: [], startTime };
+export function createLiveTurn(
+  turnId: string,
+  startTime = Date.now(),
+  agentId?: string,
+): LiveConversationTurn {
+  return { turnId, agentId, blocks: [], startTime };
 }
 
 export function liveTurnEntry(turn: LiveConversationTurn): ChatEntry {

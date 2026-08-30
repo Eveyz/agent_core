@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,7 @@ pub enum CustomAgentContextMode {
     #[default]
     Fresh,
     ResumeSession,
+    Projected,
 }
 
 #[derive(Clone)]
@@ -63,6 +64,8 @@ pub struct CustomAgentInvocation {
     pub orchestration_context: Option<String>,
     /// Durable swarm context; when present, native coordination tools are injected.
     pub swarm_context: Option<crate::SwarmToolContext>,
+    /// When `context_mode` is `Projected`, these messages are the turn input.
+    pub projected_messages: Option<Vec<crate::types::Message>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,14 +81,16 @@ struct AgentRunHistoryGuard {
     storage: Storage,
     entry: AgentHistoryEntry,
     runtime_id: Option<String>,
+    transcript_file: Option<std::path::PathBuf>,
     started: std::time::Instant,
     finished: bool,
     enabled: bool,
 }
 
 impl AgentRunHistoryGuard {
-    fn set_runtime(&mut self, runtime_id: String) {
+    fn set_runtime(&mut self, runtime_id: String, transcript_file: Option<std::path::PathBuf>) {
         self.runtime_id = Some(runtime_id);
+        self.transcript_file = transcript_file;
     }
 
     fn finish(&mut self) {
@@ -102,8 +107,12 @@ impl Drop for AgentRunHistoryGuard {
             .runtime_id
             .as_ref()
             .and_then(|runtime_id| {
-                crate::subagent::transcript::TranscriptRecorder::default_path(runtime_id)
-                    .ok()
+                self.transcript_file
+                    .clone()
+                    .or_else(|| {
+                        crate::subagent::transcript::TranscriptRecorder::default_path(runtime_id)
+                            .ok()
+                    })
                     .filter(|path| path.exists())
                     .map(|path| {
                         format!(
@@ -147,23 +156,29 @@ impl CustomAgentRunner {
             record_history,
             orchestration_context,
             swarm_context,
+            projected_messages,
         } = invocation;
 
-        let restored_messages = if context_mode == CustomAgentContextMode::ResumeSession {
-            let restored = self.session_manager.resume(&session_id)?;
-            let session_cwd = restored
-                .as_ref()
-                .map(|session| session.meta.cwd.clone())
-                .unwrap_or_default();
-            if swarm_context.is_none() && working_dir.is_none() {
-                working_dir = restored.as_ref().map(|session| session.meta.cwd.clone());
+        let restored_messages = match context_mode {
+            CustomAgentContextMode::Projected => (
+                projected_messages.unwrap_or_default(),
+                working_dir.clone().unwrap_or_default(),
+            ),
+            CustomAgentContextMode::ResumeSession => {
+                let restored = self.session_manager.resume(&session_id)?;
+                let session_cwd = restored
+                    .as_ref()
+                    .map(|session| session.meta.cwd.clone())
+                    .unwrap_or_default();
+                if swarm_context.is_none() && working_dir.is_none() {
+                    working_dir = restored.as_ref().map(|session| session.meta.cwd.clone());
+                }
+                (
+                    restored.map(|session| session.messages).unwrap_or_default(),
+                    session_cwd,
+                )
             }
-            (
-                restored.map(|session| session.messages).unwrap_or_default(),
-                session_cwd,
-            )
-        } else {
-            (Vec::new(), String::new())
+            CustomAgentContextMode::Fresh => (Vec::new(), String::new()),
         };
         let (restored_messages, session_cwd) = restored_messages;
         let is_swarm_turn = swarm_context.is_some();
@@ -173,6 +188,9 @@ impl CustomAgentRunner {
 
         let mut subagent_config = super::build_subagent_config(&agent);
         subagent_config.working_dir = working_dir.clone().map(Into::into);
+        if let Some(ref wd) = subagent_config.working_dir {
+            subagent_config.transcript_root = Some(crate::paths::transcripts_dir_for_workspace(wd));
+        }
         if let Some(context) = orchestration_context {
             subagent_config.system_prompt.push_str("\n\n");
             subagent_config.system_prompt.push_str(&context);
@@ -256,6 +274,7 @@ impl CustomAgentRunner {
                 ..Default::default()
             },
             runtime_id: None,
+            transcript_file: None,
             started: std::time::Instant::now(),
             finished: false,
             enabled: record_history,
@@ -278,7 +297,7 @@ impl CustomAgentRunner {
         }
 
         let runtime_id = subagent.id().to_string();
-        history_guard.set_runtime(runtime_id.clone());
+        history_guard.set_runtime(runtime_id.clone(), subagent.transcript_file());
         let started = std::time::Instant::now();
         let run_result = subagent.run_with_sender(&input, event_tx).await;
         let transcript_ref = subagent
@@ -303,11 +322,14 @@ impl CustomAgentRunner {
                         .context("record custom agent failure task failed")??;
                 }
                 history_guard.finish();
-                return Err(error.context(recovery));
+                return Err(anyhow!("{error:#}\n\n{recovery}"));
             }
         };
 
-        if context_mode == CustomAgentContextMode::ResumeSession {
+        if matches!(
+            context_mode,
+            CustomAgentContextMode::ResumeSession | CustomAgentContextMode::Projected
+        ) {
             let mut messages = subagent.messages();
             if let Some(metadata) = input_metadata
                 && let Some(input_message) = messages

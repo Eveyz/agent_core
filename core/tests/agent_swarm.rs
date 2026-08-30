@@ -52,7 +52,7 @@ fn coordinator_with_agents() -> (
     let messaging = AgentMessaging::new(storage.clone());
     let active_runs = agent_core::ActiveAgentRuns::new();
     let coordinator = SwarmCoordinator::new(storage, messaging.clone(), active_runs.clone())
-        .with_scratch_root(directory.path().join("swarms"));
+        .with_scratch_root(directory.path().join("channels"));
     (directory, messaging, active_runs, coordinator)
 }
 
@@ -80,6 +80,7 @@ fn start_send_and_observe_persist_the_swarm_boundary() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Diagnose and fix the crash".into(),
             max_messages: 8,
@@ -127,6 +128,7 @@ fn participants_can_expand_the_swarm_and_only_the_root_can_complete_it() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Ship a verified fix".into(),
             max_messages: 8,
@@ -206,6 +208,7 @@ fn participants_can_expand_the_swarm_and_only_the_root_can_complete_it() {
     let completion_run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Summarize completed local work".into(),
             max_messages: 2,
@@ -276,6 +279,7 @@ async fn replies_and_agent_turns_are_accounted_against_the_same_budget() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Account for the whole exchange".into(),
             max_messages: 2,
@@ -342,6 +346,7 @@ fn budgets_and_cancel_stop_unbounded_work_but_intervention_can_resume() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Bounded work".into(),
             max_messages: 1,
@@ -440,6 +445,7 @@ async fn agent_native_tool_resolves_contacts_and_sends_inside_the_current_swarm(
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Coordinate autonomously".into(),
             max_messages: 4,
@@ -527,6 +533,7 @@ async fn completion_only_allows_the_current_root_delivery() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Finish from the root relay".into(),
             max_messages: 4,
@@ -651,6 +658,7 @@ async fn direct_root_completion_waits_for_the_durable_user_turn() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Finish a direct root turn safely".into(),
             max_messages: 2,
@@ -725,6 +733,7 @@ async fn direct_root_completion_waits_for_the_durable_user_turn() {
     let interrupted = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Recover an interrupted direct completion".into(),
             max_messages: 2,
@@ -771,6 +780,7 @@ fn hop_budget_stops_agent_chains() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Bound delegation depth".into(),
             max_messages: 4,
@@ -821,6 +831,7 @@ fn idempotency_keys_cannot_replay_across_swarms() {
         coordinator
             .start(StartSwarm {
                 project_id: "__adhoc_chat__".into(),
+                channel_id: String::new(),
                 root_agent_id: "coder".into(),
                 goal: goal.into(),
                 max_messages: 2,
@@ -872,6 +883,7 @@ async fn restart_recovery_reconciles_swarm_lifecycle() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Recover interrupted work".into(),
             max_messages: 4,
@@ -908,6 +920,7 @@ async fn restart_recovery_reconciles_swarm_lifecycle() {
     let root_run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Recover an interrupted root turn".into(),
             max_messages: 2,
@@ -936,6 +949,7 @@ async fn cancel_stops_an_active_root_turn() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Stop root work".into(),
             max_messages: 2,
@@ -979,6 +993,7 @@ async fn concurrent_user_turns_block_completion_and_are_all_cancelled() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Coordinate concurrent contacts".into(),
             max_messages: 4,
@@ -1097,6 +1112,7 @@ async fn adhoc_swarm_binds_a_managed_scratch_workspace() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Bind a scratch workspace".into(),
             max_messages: 2,
@@ -1107,8 +1123,8 @@ async fn adhoc_swarm_binds_a_managed_scratch_workspace() {
     assert!(!run.workspace_id.is_empty());
     let workspace = directory
         .path()
-        .join("swarms")
-        .join(&run.id)
+        .join("channels")
+        .join(&run.channel_id)
         .join("workspace");
     assert!(workspace.is_dir());
     let lease = begin_turn(
@@ -1136,7 +1152,7 @@ async fn adhoc_swarm_binds_a_managed_scratch_workspace() {
 }
 
 #[test]
-fn project_workspace_occupancy_rejects_a_second_running_swarm() {
+fn project_channels_bind_independent_workspaces() {
     let (directory, _messaging, _active_runs, coordinator) = coordinator_with_agents();
     let project_dir = directory.path().join("repo");
     std::fs::create_dir_all(&project_dir).expect("project dir");
@@ -1147,27 +1163,198 @@ fn project_workspace_occupancy_rejects_a_second_running_swarm() {
     let project = agent_core::ProjectManager::new(storage)
         .create(project_dir.to_str().expect("utf8"))
         .expect("create project");
-    coordinator
+    let first = coordinator
         .start(StartSwarm {
             project_id: project.id.clone(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
-            goal: "First occupant".into(),
+            goal: "First channel".into(),
             max_messages: 2,
             max_turns: 2,
             max_hops: 2,
         })
         .expect("first swarm");
-    let error = coordinator
+    let second = coordinator
         .start(StartSwarm {
             project_id: project.id,
+            channel_id: String::new(),
             root_agent_id: "debugger".into(),
-            goal: "Second occupant".into(),
+            goal: "Second channel".into(),
             max_messages: 2,
             max_turns: 2,
             max_hops: 2,
         })
-        .expect_err("occupancy");
-    assert!(error.to_string().contains("occupied"));
+        .expect("second swarm");
+    assert_ne!(first.channel_id, second.channel_id);
+    let first_workspace = directory
+        .path()
+        .join("channels")
+        .join(&first.channel_id)
+        .join("workspace");
+    let second_workspace = directory
+        .path()
+        .join("channels")
+        .join(&second.channel_id)
+        .join("workspace");
+    assert!(first_workspace.is_dir());
+    assert!(second_workspace.is_dir());
+    assert_ne!(first_workspace, second_workspace);
+}
+
+#[tokio::test]
+async fn begin_turn_rejects_a_swarm_that_needs_attention() {
+    let (_directory, _messaging, _active_runs, coordinator) = coordinator_with_agents();
+    let run = coordinator
+        .start(StartSwarm {
+            project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
+            root_agent_id: "coder".into(),
+            goal: "First turn fails".into(),
+            max_messages: 2,
+            max_turns: 2,
+            max_hops: 2,
+        })
+        .expect("start");
+    coordinator
+        .mark_needs_attention(&run.id, "Partial transcript: /tmp/dead.transcript.json")
+        .expect("attention");
+    let error = begin_turn(
+        &coordinator,
+        &run.id,
+        "coder",
+        "user:queued",
+        agent_core::AgentRunLane::User,
+    )
+    .await
+    .expect_err("dead swarm");
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("swarm run '{}' is not running", run.id)),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn next_channel_message_starts_a_new_swarm_after_needs_attention() {
+    let (_directory, _messaging, _active_runs, coordinator) = coordinator_with_agents();
+    let first = coordinator
+        .start(StartSwarm {
+            project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
+            root_agent_id: "coder".into(),
+            goal: "what kind of things we can do".into(),
+            max_messages: 12,
+            max_turns: 8,
+            max_hops: 12,
+        })
+        .expect("start");
+    coordinator
+        .mark_needs_attention(&first.id, "Partial transcript: /tmp/dead.transcript.json")
+        .expect("attention");
+    let second = coordinator
+        .start_or_continue(&first.channel_id, &first.project_id, "coder", "who are u")
+        .expect("next message");
+    assert_ne!(second.id, first.id);
+    assert_eq!(second.status, SwarmStatus::Running);
+    let lease = begin_turn(
+        &coordinator,
+        &second.id,
+        "coder",
+        "user:retry",
+        agent_core::AgentRunLane::User,
+    )
+    .await
+    .expect("begin")
+    .expect("lease");
+    coordinator.finish_turn(lease).expect("finish");
+}
+
+#[tokio::test]
+async fn a_queued_user_turn_rebinds_after_the_previous_turn_fails() {
+    let (_directory, _messaging, active_runs, coordinator) = coordinator_with_agents();
+    let first = coordinator
+        .start(StartSwarm {
+            project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
+            root_agent_id: "coder".into(),
+            goal: "first".into(),
+            max_messages: 12,
+            max_turns: 8,
+            max_hops: 12,
+        })
+        .expect("start");
+    let first_turn = format!("user:{}", uuid::Uuid::new_v4());
+    let first_lease = active_runs
+        .enter(
+            "coder",
+            first_turn.clone(),
+            agent_core::AgentRunLane::User,
+            agent_core::CancellationToken::new(),
+        )
+        .await;
+    let workspace = begin_turn(
+        &coordinator,
+        &first.id,
+        "coder",
+        &first_turn,
+        agent_core::AgentRunLane::User,
+    )
+    .await
+    .expect("begin")
+    .expect("lease");
+
+    let queued = {
+        let coordinator = coordinator.clone();
+        let active_runs = active_runs.clone();
+        let channel_id = first.channel_id.clone();
+        let project_id = first.project_id.clone();
+        tokio::spawn(async move {
+            let turn_id = format!("user:{}", uuid::Uuid::new_v4());
+            let agent_lease = active_runs
+                .enter(
+                    "coder",
+                    turn_id.clone(),
+                    agent_core::AgentRunLane::User,
+                    agent_core::CancellationToken::new(),
+                )
+                .await;
+            let bound = coordinator
+                .start_or_continue(&channel_id, &project_id, "coder", "who are u")
+                .expect("bind after the agent slot is free");
+            let workspace = begin_turn(
+                &coordinator,
+                &bound.id,
+                "coder",
+                &turn_id,
+                agent_core::AgentRunLane::User,
+            )
+            .await
+            .expect("queued begin_turn")
+            .expect("queued lease");
+            (bound, agent_lease, workspace)
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(!queued.is_finished());
+
+    coordinator
+        .mark_needs_attention(&first.id, "Partial transcript: /tmp/dead.transcript.json")
+        .expect("attention");
+    coordinator
+        .finish_turn(workspace)
+        .expect("finish first workspace");
+    drop(first_lease);
+
+    let (bound, agent_lease, workspace) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), queued)
+            .await
+            .expect("queued bind")
+            .expect("join");
+    assert_ne!(bound.id, first.id);
+    assert_eq!(bound.status, SwarmStatus::Running);
+    coordinator.finish_turn(workspace).expect("finish queued");
+    drop(agent_lease);
 }
 
 #[tokio::test]
@@ -1176,6 +1363,7 @@ async fn cancel_with_an_active_turn_stays_cancelling_until_the_lease_finishes() 
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Cancel after work starts".into(),
             max_messages: 2,
@@ -1247,6 +1435,7 @@ async fn reviewer_turns_are_readonly_and_skilled_agents_fail_closed_to_write() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Classify turn access".into(),
             max_messages: 4,
@@ -1292,6 +1481,7 @@ async fn write_turns_on_the_same_workspace_serialize() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Serialize writers".into(),
             max_messages: 4,
@@ -1345,6 +1535,7 @@ async fn cancel_unblocks_a_turn_waiting_for_the_workspace_lock() {
     let run = coordinator
         .start(StartSwarm {
             project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
             root_agent_id: "coder".into(),
             goal: "Cancel a waiter".into(),
             max_messages: 4,

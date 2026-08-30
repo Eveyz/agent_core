@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 #[derive(Clone)]
 struct RegisteredTurn {
@@ -116,7 +116,43 @@ impl AgentConversationRuntime {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
+            let mut overlay_text = String::new();
             while let Some(event) = event_rx.recv().await {
+                if let agent_core::types::AgentEvent::MessageUpdate {
+                    delta: agent_core::types::MessageDelta::Text(delta),
+                    ..
+                } = &event
+                {
+                    overlay_text.push_str(delta);
+                    if let Some(state) = app_handle.try_state::<crate::AppState>() {
+                        state.channel_room.set_live_turn(
+                            &conversation_id,
+                            agent_core::LiveTurn {
+                                turn_id: turn_id.clone(),
+                                agent_id: agent_id.clone(),
+                                overlay_revision: 0,
+                                blocks: vec![serde_json::json!({ "text": overlay_text })],
+                            },
+                        );
+                    }
+                }
+                if matches!(
+                    event,
+                    agent_core::types::AgentEvent::ApprovalRequired { .. }
+                        | agent_core::types::AgentEvent::SubagentApprovalRequired { .. }
+                ) {
+                    if let Some(state) = app_handle.try_state::<crate::AppState>() {
+                        if let Ok(Some(run)) =
+                            state.channel_room.store().active_run(&conversation_id)
+                        {
+                            let _ = state.channel_room.store().set_run_status(
+                                &run.id,
+                                agent_core::ChannelRunStatus::WaitingApproval,
+                                "",
+                            );
+                        }
+                    }
+                }
                 let _ = app_handle.emit(
                     "agent-conversation-event",
                     serde_json::json!({

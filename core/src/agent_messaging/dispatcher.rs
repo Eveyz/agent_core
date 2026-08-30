@@ -184,6 +184,7 @@ impl AgentInboxDispatcher {
                 } else {
                     self.messaging.send(SendAgentMessage {
                         source_conversation_id: delivery.target_conversation.id.clone(),
+                        from_agent_id: Some(delivery.message.to_agent_id.clone()),
                         to_agent_id: delivery.message.from_agent_id.clone(),
                         kind: MessageKind::Reply,
                         parts: vec![MessagePart::text(output)],
@@ -399,6 +400,10 @@ mod tests {
         let source = messaging
             .open_conversation("coder", Some("__adhoc_chat__"))
             .unwrap();
+        messaging
+            .channels()
+            .add_member(&source.id, "debugger")
+            .unwrap();
         (directory, messaging, source)
     }
 
@@ -408,6 +413,7 @@ mod tests {
         messaging
             .send(SendAgentMessage {
                 source_conversation_id: source.id.clone(),
+                from_agent_id: None,
                 to_agent_id: "debugger".into(),
                 kind: MessageKind::Request,
                 parts: vec![MessagePart::text("inspect panic")],
@@ -456,6 +462,7 @@ mod tests {
         let delivery = messaging
             .send(SendAgentMessage {
                 source_conversation_id: source.id.clone(),
+                from_agent_id: None,
                 to_agent_id: "debugger".into(),
                 kind: MessageKind::Request,
                 parts: vec![MessagePart::text("inspect panic")],
@@ -495,6 +502,7 @@ mod tests {
         let interrupted = messaging
             .send(SendAgentMessage {
                 source_conversation_id: source.id.clone(),
+                from_agent_id: None,
                 to_agent_id: "debugger".into(),
                 kind: MessageKind::Request,
                 parts: vec![MessagePart::text("long inspection")],
@@ -543,6 +551,7 @@ mod tests {
         messaging
             .send(SendAgentMessage {
                 source_conversation_id: source.id.clone(),
+                from_agent_id: None,
                 to_agent_id: "debugger".into(),
                 kind: MessageKind::Notification,
                 parts: vec![MessagePart::text("normal")],
@@ -580,6 +589,7 @@ mod tests {
         messaging
             .send(SendAgentMessage {
                 source_conversation_id: source.id,
+                from_agent_id: None,
                 to_agent_id: "debugger".into(),
                 kind: MessageKind::Notification,
                 parts: vec![MessagePart::text("priority")],
@@ -603,6 +613,10 @@ mod tests {
         let debugger_source = messaging
             .open_conversation("debugger", Some("__adhoc_chat__"))
             .unwrap();
+        messaging
+            .channels()
+            .add_member(&debugger_source.id, "coder")
+            .unwrap();
         for (source_conversation_id, recipient, key) in [
             (coder_source.id, "debugger", "to-debugger"),
             (debugger_source.id, "coder", "to-coder"),
@@ -610,6 +624,7 @@ mod tests {
             messaging
                 .send(SendAgentMessage {
                     source_conversation_id,
+                    from_agent_id: None,
                     to_agent_id: recipient.into(),
                     kind: MessageKind::Notification,
                     parts: vec![MessagePart::text("notification")],
