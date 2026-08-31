@@ -131,14 +131,7 @@ struct AgentConversationSendResult {
 }
 
 fn user_facing_channel_error(error: impl std::fmt::Display) -> String {
-    let text = error.to_string();
-    if text.contains("already has an open run") {
-        "Queued behind channel run".into()
-    } else if text.contains("workspace is occupied") {
-        "Waiting for workspace".into()
-    } else {
-        text
-    }
+    agent_core::user_facing_run_error(error)
 }
 
 fn nonempty_idempotency_key(key: Option<String>) -> String {
@@ -2677,20 +2670,6 @@ fn bind_channel_swarm(
             .map_err(|error| error.to_string())?;
         match snapshot.run.status {
             agent_core::SwarmStatus::Running => return Ok(snapshot.run),
-            agent_core::SwarmStatus::NeedsAttention => {
-                return Ok(coordinator
-                    .command(
-                        run_id,
-                        agent_core::SwarmCommand::Intervene {
-                            instruction: instruction.to_string(),
-                            max_messages: None,
-                            max_turns: None,
-                            max_hops: None,
-                        },
-                    )
-                    .map_err(user_facing_channel_error)?
-                    .run);
-            }
             _ => {}
         }
     }
@@ -3418,8 +3397,7 @@ async fn drive_channel_run(
     let mode = agent_core::resolve_run_mode(&channel, &plan);
     let turn_group = run_id.clone();
     let mut bound_swarm_id: Option<String> = None;
-    let turns = room.turns(&run_id).map_err(|error| error.to_string())?;
-    for (index, turn) in turns.into_iter().enumerate() {
+    loop {
         let current = room
             .store()
             .run(&run_id)
@@ -3427,15 +3405,19 @@ async fn drive_channel_run(
         if cancel_token.is_cancelled()
             || current.status == agent_core::ChannelRunStatus::Cancelled
             || current.status == agent_core::ChannelRunStatus::Cancelling
+            || current.status.is_terminal()
         {
             break;
         }
-        if !matches!(
-            turn.status,
-            agent_core::AgentTurnStatus::Queued | agent_core::AgentTurnStatus::Running
-        ) {
-            continue;
-        }
+        let turns = room.turns(&run_id).map_err(|error| error.to_string())?;
+        let Some(turn) = turns.into_iter().find(|item| {
+            matches!(
+                item.status,
+                agent_core::AgentTurnStatus::Queued | agent_core::AgentTurnStatus::Running
+            )
+        }) else {
+            break;
+        };
         let speaker = agent_core::agent_registry::get(&state.storage, &turn.agent_id)
             .map_err(|error| error.to_string())?;
         let mut conversation = source.clone();
@@ -3463,25 +3445,34 @@ async fn drive_channel_run(
         let projected = room
             .project_run(&run_id, &speaker.id)
             .map_err(|error| error.to_string())?;
+        let assignment_index = match mode {
+            agent_core::ChannelRunMode::WorkThenReview
+                if plan.agent_ids.first().is_some_and(|id| id == &speaker.id) =>
+            {
+                0
+            }
+            agent_core::ChannelRunMode::WorkThenReview => 1,
+            _ => 0,
+        };
         let assignment = agent_core::speaker_assignment(
             mode,
             &speaker.id,
-            index,
+            assignment_index,
             &run.goal,
             &prior,
             &projected.artifacts,
         );
         let orchestration = match mode {
-            agent_core::ChannelRunMode::SequentialReview => {
+            agent_core::ChannelRunMode::WorkThenReview => {
                 agent_core::sequential_review_orchestration(
                     &speaker.name,
-                    index,
+                    assignment_index,
                     plan.optional_reply,
                     &prior,
                     &projected.artifacts,
                 )
             }
-            agent_core::ChannelRunMode::Discussion => {
+            agent_core::ChannelRunMode::Discussion | agent_core::ChannelRunMode::SingleOwner => {
                 agent_core::group_room_orchestration_with_prior(
                     &agent_core::resolved_title(&channel, &state.storage),
                     &speaker.name,
@@ -3505,7 +3496,7 @@ async fn drive_channel_run(
                 Some(format!("user:{turn_group}:{}", speaker.id)),
                 Some(orchestration.clone()),
                 false,
-                if index == 0 {
+                if assignment_index == 0 && prior.is_empty() {
                     Some(run.goal.clone())
                 } else {
                     None
@@ -3540,12 +3531,43 @@ async fn drive_channel_run(
                 continue;
             }
             let speaker_out = match result {
-                Ok(result) if agent_core::is_silent_reply(&result.output) => {
-                    agent_core::SpeakerOutput::Pass
+                Ok(result) => {
+                    let outcome = agent_core::parse_turn_outcome(&result.output);
+                    let body = agent_core::visible_turn_text(&result.output);
+                    match (outcome, body) {
+                        (
+                            agent_core::TurnOutcome::Silent | agent_core::TurnOutcome::Verified,
+                            None,
+                        ) => agent_core::SpeakerOutput::Pass,
+                        (
+                            agent_core::TurnOutcome::Silent
+                            | agent_core::TurnOutcome::Verified
+                            | agent_core::TurnOutcome::Completed,
+                            Some(text),
+                        ) => agent_core::SpeakerOutput::Reply {
+                            text,
+                            messages: result.messages,
+                        },
+                        (agent_core::TurnOutcome::Completed, None) => {
+                            agent_core::SpeakerOutput::Reply {
+                                text: result.output,
+                                messages: result.messages,
+                            }
+                        }
+                        (agent_core::TurnOutcome::ChangesRequested, body) => {
+                            agent_core::SpeakerOutput::ChangesRequested {
+                                text: body.unwrap_or(result.output),
+                                messages: result.messages,
+                            }
+                        }
+                        (agent_core::TurnOutcome::Blocked, body) => {
+                            agent_core::SpeakerOutput::Blocked {
+                                text: body.unwrap_or(result.output),
+                                messages: result.messages,
+                            }
+                        }
+                    }
                 }
-                Ok(result) => agent_core::SpeakerOutput::Reply {
-                    text: result.output,
-                },
                 Err(error) => agent_core::SpeakerOutput::Fail { error },
             };
             let room_clone = room.clone();
@@ -3569,15 +3591,9 @@ async fn drive_channel_run(
             .run(&run_id)
             .map_err(|error| error.to_string())?;
         if snapshot.status.is_terminal() {
-            let _ = state.swarm_coordinator.command(
-                &swarm_id,
-                agent_core::SwarmCommand::Complete {
-                    agent_id: source.agent_id.clone(),
-                    summary: snapshot.summary,
-                    current_task_id: None,
-                    current_turn_id: Some(format!("user:{turn_group}")),
-                },
-            );
+            let _ = state
+                .swarm_coordinator
+                .complete_after_channel_run(&swarm_id, &snapshot.summary);
         }
     }
     let _ = app.emit(
@@ -4563,12 +4579,23 @@ pub fn run() {
                 .map(|value| !matches!(value.as_str(), "0" | "false" | "off"))
                 .unwrap_or(true);
 
+            let run_manager = Arc::new(AsyncMutex::new(run_manager));
+            let run_manager_for_coord = run_manager.clone();
             let channel_room = agent_core::ChannelRoom::new(
                 storage.clone(),
                 Arc::new(AppDriveExecutor {
                     app: app.handle().clone(),
                 }),
-            );
+            )
+            .with_intent_classifier(Arc::new(agent_core::ModelIntentClassifier::new(move || {
+                let manager = run_manager_for_coord.blocking_lock();
+                let mut client = agent_core::client::OpenAIClient::new(
+                    manager.brain().current_model_config()?,
+                );
+                client.set_temperature(0.0);
+                client.set_max_tokens(256);
+                Ok(client)
+            })));
             let recovered_room = channel_room.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) = recovered_room.recover_interrupted() {
@@ -4577,7 +4604,7 @@ pub fn run() {
             });
 
             app.manage(AppState {
-                run_manager: Arc::new(AsyncMutex::new(run_manager)),
+                run_manager,
                 config_path: config_path_str,
                 project_manager,
                 session_manager,

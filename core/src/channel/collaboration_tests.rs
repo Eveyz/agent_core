@@ -3,8 +3,9 @@ use crate::memory::storage::Storage;
 use crate::types::{Message, Role};
 
 use super::{
-    ChannelEntryType, ChannelRunMode, ChannelStore, CreateChannel, PriorSpeaker, USER_AUTHOR,
-    project, resolve_run_mode, sequential_review_orchestration, speaker_assignment, speaker_plan,
+    ChannelEntryType, ChannelRunMode, ChannelStore, ClassifiedIntent, CreateChannel, PriorSpeaker,
+    USER_AUTHOR, coordinate_with, project, resolve_run_mode, sequential_review_orchestration,
+    speaker_assignment, speaker_plan,
 };
 
 fn store_with_coder_and_debugger() -> (tempfile::TempDir, ChannelStore) {
@@ -125,6 +126,7 @@ fn projected_system_context_reaches_provider() {
     assert!(prompt.contains("Share the workspace. Verify before claiming success."));
     assert!(prompt.contains("/tmp/channels/pandas-lab/workspace"));
     assert!(prompt.contains(&run.goal));
+    assert!(prompt.contains("Follow the assignment for this turn"));
     assert!(
         !assembled
             .history
@@ -230,7 +232,7 @@ fn debugger_receives_review_assignment_not_original_assignment() {
         .unwrap();
     let plan = speaker_plan(&channel, &[]).unwrap();
     let mode = resolve_run_mode(&channel, &plan);
-    assert_eq!(mode, ChannelRunMode::SequentialReview);
+    assert_eq!(mode, ChannelRunMode::WorkThenReview);
     let request = "同志们，给我搞一个 pandas 生成简单 df";
     let coder = speaker_assignment(mode, "coder", 0, request, &[], &[]);
     assert!(coder.objective.contains("Implement the user's request"));
@@ -260,7 +262,7 @@ fn debugger_receives_review_assignment_not_original_assignment() {
 #[test]
 fn valid_coder_result_allows_debugger_to_pass() {
     let assignment = speaker_assignment(
-        ChannelRunMode::SequentialReview,
+        ChannelRunMode::WorkThenReview,
         "debugger",
         1,
         "build a dataframe",
@@ -290,7 +292,7 @@ fn valid_coder_result_allows_debugger_to_pass() {
 #[test]
 fn broken_coder_result_produces_debugger_finding() {
     let assignment = speaker_assignment(
-        ChannelRunMode::SequentialReview,
+        ChannelRunMode::WorkThenReview,
         "debugger",
         1,
         "build a dataframe",
@@ -301,9 +303,8 @@ fn broken_coder_result_produces_debugger_finding() {
         }],
         &["pandas_demo.py".into()],
     );
-    assert!(assignment.objective.contains("Report correctness problems"));
+    assert!(assignment.objective.contains("report only concrete issues"));
     assert!(assignment.objective.contains("Never invent command output"));
-    assert!(assignment.objective.contains("how to reproduce"));
 }
 
 #[test]
@@ -333,12 +334,13 @@ fn direct_channel_keeps_the_original_user_request() {
         .create_direct("coder", "__adhoc_chat__")
         .expect("direct");
     let plan = speaker_plan(&channel, &[]).unwrap();
+    assert_eq!(plan.mode, ChannelRunMode::SingleOwner);
     assert_eq!(
         resolve_run_mode(&channel, &plan),
-        ChannelRunMode::Discussion
+        ChannelRunMode::SingleOwner
     );
     let assignment = speaker_assignment(
-        ChannelRunMode::Discussion,
+        ChannelRunMode::SingleOwner,
         "coder",
         0,
         "who are you",
@@ -380,4 +382,187 @@ fn discussion_mode_keeps_group_chat_assignments() {
         &[],
     );
     assert_eq!(debugger.objective, request);
+}
+
+#[test]
+fn unaddressed_team_with_reviewer_is_work_then_review() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let channel = store
+        .create(CreateChannel {
+            title: "pandas lab".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .unwrap();
+    let plan = speaker_plan(&channel, &[]).unwrap();
+    assert_eq!(plan.agent_ids, ["coder", "debugger"]);
+    assert_eq!(plan.mode, ChannelRunMode::WorkThenReview);
+}
+
+#[test]
+fn two_implementers_without_a_reviewer_use_single_owner() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Storage::new(directory.path().join("test.db").to_str().expect("path")).expect("storage");
+    for (id, name) in [("coder", "Coder"), ("writer", "Writer")] {
+        crate::agent_registry::create(
+            &storage,
+            &AgentDef {
+                id: id.into(),
+                name: name.into(),
+                system_prompt: "You implement software.".into(),
+                ..AgentDef::default()
+            },
+        )
+        .expect("agent");
+    }
+    let store = ChannelStore::new(storage);
+    let channel = store
+        .create(CreateChannel {
+            title: "pair".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "writer".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .unwrap();
+    let plan = speaker_plan(&channel, &[]).unwrap();
+    assert_eq!(plan.agent_ids, ["coder"]);
+    assert_eq!(plan.mode, ChannelRunMode::SingleOwner);
+}
+
+#[test]
+fn classifier_discussion_keeps_group_chat_assignments() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let channel = store
+        .create(CreateChannel {
+            title: "pandas lab".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .unwrap();
+    let profiles = crate::channel::MemberProfile::from_channel(&channel);
+    let classifier = super::coordinate::FixedIntentClassifier {
+        intent: ClassifiedIntent {
+            mode: ChannelRunMode::Discussion,
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            optional_reply: Some(true),
+        },
+    };
+    let decision = coordinate_with(
+        crate::channel::CoordinationInput {
+            channel: &channel,
+            user_text: "how does this plan look",
+            mentioned_agent_ids: &[],
+            members: &profiles,
+        },
+        Some(&classifier),
+    );
+    assert_eq!(decision.plan.mode, ChannelRunMode::Discussion);
+    assert!(decision.plan.optional_reply);
+    assert_eq!(decision.plan.agent_ids, ["coder", "debugger"]);
+    assert_eq!(
+        resolve_run_mode(&channel, &decision.plan),
+        ChannelRunMode::Discussion
+    );
+}
+
+#[test]
+fn classifier_required_discussion_does_not_review_the_original_task() {
+    let (_directory, store) = store_with_coder_and_debugger();
+    let channel = store
+        .create(CreateChannel {
+            title: "intro".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .unwrap();
+    let request = "please each say who you are";
+    let profiles = crate::channel::MemberProfile::from_channel(&channel);
+    let classifier = super::coordinate::FixedIntentClassifier {
+        intent: ClassifiedIntent {
+            mode: ChannelRunMode::Discussion,
+            agent_ids: vec!["coder".into(), "debugger".into()],
+            optional_reply: Some(false),
+        },
+    };
+    let decision = coordinate_with(
+        crate::channel::CoordinationInput {
+            channel: &channel,
+            user_text: request,
+            mentioned_agent_ids: &[],
+            members: &profiles,
+        },
+        Some(&classifier),
+    );
+    assert_eq!(decision.plan.mode, ChannelRunMode::Discussion);
+    assert!(!decision.plan.optional_reply);
+    let debugger = speaker_assignment(
+        resolve_run_mode(&channel, &decision.plan),
+        "debugger",
+        1,
+        request,
+        &[PriorSpeaker {
+            agent_id: "coder".into(),
+            name: "Coder".into(),
+            status: "completed".into(),
+        }],
+        &[],
+    );
+    assert_eq!(debugger.objective, request);
+    assert!(!debugger.objective.contains("NO_REPLY"));
+}
+
+#[test]
+fn classifier_can_require_every_current_member() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Storage::new(directory.path().join("test.db").to_str().expect("path")).expect("storage");
+    for (id, name, prompt) in [
+        ("coder", "Coder", "You implement in the shared workspace."),
+        ("debugger", "Debugger", "You are very good debugger."),
+        ("reviewer", "Reviewer", "You verify other agents' work."),
+    ] {
+        crate::agent_registry::create(
+            &storage,
+            &AgentDef {
+                id: id.into(),
+                name: name.into(),
+                system_prompt: prompt.into(),
+                ..AgentDef::default()
+            },
+        )
+        .expect("agent");
+    }
+    let store = ChannelStore::new(storage);
+    let channel = store
+        .create(CreateChannel {
+            title: "intro".into(),
+            project_id: "__adhoc_chat__".into(),
+            agent_ids: vec!["coder".into(), "debugger".into(), "reviewer".into()],
+            lead_agent_id: "coder".into(),
+        })
+        .unwrap();
+    let profiles = crate::channel::MemberProfile::from_channel(&channel);
+    let classifier = super::coordinate::FixedIntentClassifier {
+        intent: ClassifiedIntent {
+            mode: ChannelRunMode::Discussion,
+            agent_ids: vec!["coder".into(), "debugger".into(), "reviewer".into()],
+            optional_reply: Some(false),
+        },
+    };
+    let decision = coordinate_with(
+        crate::channel::CoordinationInput {
+            channel: &channel,
+            user_text: "the other two should speak too",
+            mentioned_agent_ids: &[],
+            members: &profiles,
+        },
+        Some(&classifier),
+    );
+    assert_eq!(decision.plan.mode, ChannelRunMode::Discussion);
+    assert!(!decision.plan.optional_reply);
+    assert_eq!(decision.plan.agent_ids, ["coder", "debugger", "reviewer"]);
 }

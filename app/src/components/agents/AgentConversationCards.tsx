@@ -45,7 +45,9 @@ export function AgentTurnFrame({
           )}
           {error && <div className="agent-turn-error">{error}</div>}
         </div>
-        <AgentTurnUI entry={entry} variant="conversation" />
+        {(entry.blocks?.length ?? 0) > 0 && (
+          <AgentTurnUI entry={entry} variant="conversation" />
+        )}
       </div>
     </div>
   );

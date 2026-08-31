@@ -1271,6 +1271,100 @@ async fn next_channel_message_starts_a_new_swarm_after_needs_attention() {
 }
 
 #[tokio::test]
+async fn next_channel_message_on_a_running_swarm_extends_the_turn_budget() {
+    let (_directory, _messaging, _active_runs, coordinator) = coordinator_with_agents();
+    let first = coordinator
+        .start(StartSwarm {
+            project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
+            root_agent_id: "coder".into(),
+            goal: "first question".into(),
+            max_messages: 2,
+            max_turns: 1,
+            max_hops: 2,
+        })
+        .expect("start");
+    let lease = begin_turn(
+        &coordinator,
+        &first.id,
+        "coder",
+        "user:first",
+        agent_core::AgentRunLane::User,
+    )
+    .await
+    .expect("first turn")
+    .expect("lease");
+    coordinator.finish_turn(lease).expect("finish");
+    assert_eq!(
+        coordinator
+            .snapshot(&first.id)
+            .expect("used")
+            .run
+            .turns_used,
+        1
+    );
+
+    let continued = coordinator
+        .start_or_continue(&first.channel_id, &first.project_id, "coder", "follow up")
+        .expect("continue");
+    assert_eq!(continued.id, first.id);
+    assert!(
+        continued.max_turns > continued.turns_used,
+        "continued max_turns={} turns_used={}",
+        continued.max_turns,
+        continued.turns_used
+    );
+    let lease = begin_turn(
+        &coordinator,
+        &continued.id,
+        "coder",
+        "user:follow-up",
+        agent_core::AgentRunLane::User,
+    )
+    .await
+    .expect("follow-up turn")
+    .expect("lease");
+    coordinator.finish_turn(lease).expect("finish");
+}
+
+#[tokio::test]
+async fn complete_after_channel_run_closes_the_lease_once_turns_are_finished() {
+    let (_directory, _messaging, _active_runs, coordinator) = coordinator_with_agents();
+    let run = coordinator
+        .start(StartSwarm {
+            project_id: "__adhoc_chat__".into(),
+            channel_id: String::new(),
+            root_agent_id: "coder".into(),
+            goal: "ship it".into(),
+            max_messages: 4,
+            max_turns: 2,
+            max_hops: 4,
+        })
+        .expect("start");
+    let lease = begin_turn(
+        &coordinator,
+        &run.id,
+        "coder",
+        "user:run",
+        agent_core::AgentRunLane::User,
+    )
+    .await
+    .expect("begin")
+    .expect("lease");
+    coordinator.finish_turn(lease).expect("finish");
+
+    let closed = coordinator
+        .complete_after_channel_run(&run.id, "1 replies")
+        .expect("close");
+    assert_eq!(closed.run.status, SwarmStatus::Completed);
+
+    let next = coordinator
+        .start_or_continue(&run.channel_id, &run.project_id, "coder", "next question")
+        .expect("next");
+    assert_ne!(next.id, run.id);
+}
+
+#[tokio::test]
 async fn a_queued_user_turn_rebinds_after_the_previous_turn_fails() {
     let (_directory, _messaging, active_runs, coordinator) = coordinator_with_agents();
     let first = coordinator

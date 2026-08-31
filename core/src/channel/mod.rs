@@ -3,11 +3,17 @@
 //! `agent_conversations.id` is the Channel id so existing A2A foreign keys keep
 //! working. Direct Chat is a Channel with one membership; Team has more.
 
+mod coordinate;
 mod projection;
 mod room;
 mod speakers;
 mod store;
 
+pub use coordinate::{
+    COLLABORATION_CONTRACT, ClassifiedIntent, CoordinationDecision, CoordinationInput,
+    IntentClassifier, MemberProfile, ModelIntentClassifier, coordinate, coordinate_with,
+    infer_roles, parse_classified_intent,
+};
 pub use projection::{
     AgentTurnContext, ChannelContext, ProjectedTurnInput, RunContext, causal_entries, project,
 };
@@ -18,11 +24,39 @@ pub use room::{
     RunView, SpeakerOutput, SystemClock,
 };
 pub use speakers::{
-    AgentTurnAssignment, ChannelRunMode, PriorSpeaker, SpeakerPlan, group_room_orchestration,
-    group_room_orchestration_with_prior, is_silent_reply, resolve_run_mode,
-    sequential_review_orchestration, speaker_assignment, speaker_plan, text_addresses_all,
+    AgentTurnAssignment, ChannelRunMode, PriorSpeaker, SpeakerPlan, TurnOutcome,
+    group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply,
+    parse_turn_outcome, resolve_run_mode, sequential_review_orchestration, speaker_assignment,
+    speaker_plan, speaker_plan_classified, speaker_plan_with, text_addresses_all,
+    visible_turn_text,
 };
 pub use store::ChannelStore;
+
+/// Defaults for one ChannelRun. The workspace lease must not use a tighter cap.
+pub const CHANNEL_RUN_MAX_MESSAGES: u32 = 32;
+pub const CHANNEL_RUN_MAX_TURNS: u32 = 16;
+pub const CHANNEL_RUN_MAX_HOPS: u8 = 12;
+
+/// Map executor failures onto Channel-facing copy. Users never see "swarm".
+pub fn user_facing_run_error(error: impl std::fmt::Display) -> String {
+    let text = error.to_string();
+    if text.contains("already has an open run") {
+        "Queued behind channel run".into()
+    } else if text.contains("workspace is occupied") {
+        "Waiting for workspace".into()
+    } else if text.contains("turn budget exhausted") {
+        "This run ran out of turns".into()
+    } else if text.contains("message budget exhausted") {
+        "This run ran out of messages".into()
+    } else if text.contains("hop budget exhausted") {
+        "This run ran out of forwarding steps".into()
+    } else if text.contains("swarm") || text.contains("Swarm") {
+        text.replace("swarm ", "").replace("Swarm ", "")
+    } else {
+        text
+    }
+}
+
 pub(crate) use store::append_entry_tx;
 
 use anyhow::{Result, bail};

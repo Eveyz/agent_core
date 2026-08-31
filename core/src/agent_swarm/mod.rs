@@ -412,9 +412,10 @@ impl SwarmCoordinator {
 
     /// Bind a Channel message to a live swarm after the caller owns the agent slot.
     ///
-    /// Only a `Running` swarm is reused (via intervene). `NeedsAttention`,
-    /// `Completing`, and terminal states start a new ChannelRun so a queued
-    /// user message cannot `begin_turn` on a swarm the previous turn just closed.
+    /// Only a `Running` swarm is reused. Each new user message extends the turn
+    /// budget so a leftover lease cannot die at the old 8-turn cap. `NeedsAttention`,
+    /// `Completing`, and terminal states start a new swarm so a queued user
+    /// message cannot `begin_turn` on a swarm the previous turn just closed.
     pub fn start_or_continue(
         &self,
         channel_id: &str,
@@ -425,14 +426,27 @@ impl SwarmCoordinator {
         if let Some(snapshot) = self.latest_for_channel(channel_id)?
             && snapshot.run.status == SwarmStatus::Running
         {
+            let run = &snapshot.run;
             return Ok(self
                 .command(
-                    &snapshot.run.id,
+                    &run.id,
                     SwarmCommand::Intervene {
                         instruction: instruction.to_string(),
-                        max_messages: None,
-                        max_turns: None,
-                        max_hops: None,
+                        max_messages: Some(
+                            run.messages_used
+                                .saturating_add(crate::CHANNEL_RUN_MAX_MESSAGES)
+                                .max(run.max_messages),
+                        ),
+                        max_turns: Some(
+                            run.turns_used
+                                .saturating_add(crate::CHANNEL_RUN_MAX_TURNS)
+                                .max(run.max_turns),
+                        ),
+                        max_hops: Some(
+                            run.hops_used
+                                .saturating_add(crate::CHANNEL_RUN_MAX_HOPS)
+                                .max(run.max_hops),
+                        ),
                     },
                 )?
                 .run);
@@ -442,10 +456,42 @@ impl SwarmCoordinator {
             channel_id: channel_id.to_string(),
             root_agent_id: root_agent_id.to_string(),
             goal: instruction.to_string(),
-            max_messages: 12,
-            max_turns: 8,
-            max_hops: 12,
+            max_messages: crate::CHANNEL_RUN_MAX_MESSAGES,
+            max_turns: crate::CHANNEL_RUN_MAX_TURNS,
+            max_hops: crate::CHANNEL_RUN_MAX_HOPS,
         })
+    }
+
+    /// Close the workspace lease after a ChannelRun is terminal.
+    ///
+    /// Speaker turns are already `finish_turn`'d, so this must not pass a live
+    /// `current_turn_id` — that would fail "turns are still active" and leave
+    /// the swarm `Running` for the next user message to burn.
+    pub fn complete_after_channel_run(&self, run_id: &str, summary: &str) -> Result<SwarmSnapshot> {
+        let Some(run) = self.try_run(run_id)? else {
+            bail!("swarm run '{run_id}' not found");
+        };
+        match run.status {
+            SwarmStatus::Completed | SwarmStatus::Cancelled => return self.snapshot(run_id),
+            SwarmStatus::NeedsAttention | SwarmStatus::Cancelling | SwarmStatus::Completing => {
+                return self.snapshot(run_id);
+            }
+            SwarmStatus::Running => {}
+        }
+        let summary = if summary.trim().is_empty() {
+            "Channel run finished"
+        } else {
+            summary
+        };
+        self.command(
+            run_id,
+            SwarmCommand::Complete {
+                agent_id: run.root_agent_id,
+                summary: summary.to_string(),
+                current_task_id: None,
+                current_turn_id: None,
+            },
+        )
     }
 
     pub fn command(&self, run_id: &str, command: SwarmCommand) -> Result<SwarmSnapshot> {

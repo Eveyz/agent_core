@@ -697,6 +697,92 @@ describe("AgentConversationChat contact experience", () => {
     expect(container.textContent).toContain("Waiting for agent");
   });
 
+  it("shows one finished speaker overlay when the next agent starts streaming", async () => {
+    const view = conversationView();
+    view.session.messages = [];
+    view.entries = [
+      {
+        id: "entry-user-1",
+        channel_id: "conversation-coder",
+        entry_type: "user_post",
+        author: "user",
+        payload: { text: "可以给一份具体的报告吗" },
+        sequence: 1,
+        created_at: "2026-08-25T00:00:00Z",
+        updated_at: "2026-08-25T00:00:00Z",
+      },
+    ];
+    view.active_run = {
+      run: {
+        id: "run-1",
+        channel_id: "conversation-coder",
+        status: "running",
+        current_speaker: "debugger",
+      },
+      turns: [
+        { id: "turn-coder", run_id: "run-1", agent_id: "coder", ordinal: 0, status: "completed" },
+        { id: "turn-debugger", run_id: "run-1", agent_id: "debugger", ordinal: 1, status: "running" },
+      ],
+    };
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "list_channel_artifacts") return Promise.resolve([]);
+      return Promise.resolve(view);
+    });
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+
+    const emit = (payload: {
+      agent_id: string;
+      turn_id: string;
+      event: unknown;
+    }) => {
+      mocks.listeners.get("agent-conversation-event")?.({
+        payload: { conversation_id: "conversation-coder", ...payload },
+      });
+    };
+
+    await act(async () => {
+      emit({
+        agent_id: "coder",
+        turn_id: "turn-coder",
+        event: {
+          SubagentToolStart: {
+            subagent_id: "coder",
+            tool_call_id: "call-1",
+            tool_name: "write_file",
+          },
+        },
+      });
+      emit({
+        agent_id: "coder",
+        turn_id: "turn-coder",
+        event: { SubagentEnd: { subagent_id: "coder", success: true, iterations_used: 1 } },
+      });
+    });
+    await act(async () => {
+      emit({ agent_id: "debugger", turn_id: "turn-debugger", event: { AgentStart: {} } });
+      emit({
+        agent_id: "debugger",
+        turn_id: "turn-debugger",
+        event: {
+          SubagentMessageUpdate: {
+            subagent_id: "debugger",
+            message_id: "m1",
+            delta: { Text: "checking the report" },
+          },
+        },
+      });
+    });
+
+    const authors = [...container.querySelectorAll(".agent-turn-author")].map(
+      (node) => node.textContent,
+    );
+    expect(authors.filter((name) => name === "Coder")).toHaveLength(1);
+    expect(authors.filter((name) => name === "Debugger")).toHaveLength(1);
+    expect(container.textContent).toContain("checking the report");
+  });
+
   it("streams live thinking into the chat turn UI", async () => {
     await act(async () => {
       root.render(<AgentConversationChat agent={coder} />);

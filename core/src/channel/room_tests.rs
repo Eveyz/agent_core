@@ -7,7 +7,7 @@ use super::room::{
     ChannelCommand, ChannelRoom, CommandOutcome, FakeExecutor, ListScope, ObserveCursor,
     SpeakerOutput,
 };
-use super::{ChannelEntryType, ChannelRunStatus, USER_AUTHOR};
+use super::{AgentTurnStatus, ChannelEntryType, ChannelRunStatus, USER_AUTHOR};
 
 fn room_with_agents() -> (tempfile::TempDir, ChannelRoom, Arc<FakeExecutor>) {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -218,14 +218,8 @@ fn later_queued_user_post_is_not_in_prior_run_projection() {
         ask_everyone: None,
     })
     .unwrap();
-    room.finish_speaker(
-        &run_a,
-        "coder",
-        SpeakerOutput::Reply {
-            text: "done A".into(),
-        },
-    )
-    .unwrap();
+    room.finish_speaker(&run_a, "coder", SpeakerOutput::reply("done A"))
+        .unwrap();
     room.finish_speaker(&run_a, "reviewer", SpeakerOutput::Pass)
         .unwrap();
     let projected = room.project_run(&run_b, "coder").unwrap();
@@ -362,14 +356,8 @@ fn speaker_failure_cancels_remaining_and_keeps_error_post() {
     else {
         panic!("post");
     };
-    room.finish_speaker(
-        &run_id,
-        "coder",
-        SpeakerOutput::Reply {
-            text: "first".into(),
-        },
-    )
-    .unwrap();
+    room.finish_speaker(&run_id, "coder", SpeakerOutput::reply("first"))
+        .unwrap();
     let run = room
         .finish_speaker(
             &run_id,
@@ -382,14 +370,55 @@ fn speaker_failure_cancels_remaining_and_keeps_error_post() {
     assert_eq!(run.status, ChannelRunStatus::CompletedWithErrors);
     let snap = room.snapshot(&channel_id).unwrap();
     assert!(
+        snap.entries.iter().any(|entry| {
+            entry.entry_type == ChannelEntryType::AgentPost
+                && entry.text().is_empty()
+                && entry.payload.get("error").and_then(|value| value.as_str()) == Some("boom")
+        }),
+        "{:?}",
         snap.entries
-            .iter()
-            .any(|entry| entry.entry_type == ChannelEntryType::AgentPost && entry.text() == "boom")
     );
     let view = snap.active_run.or(None);
     let _ = view;
     let stored = room.store().run(&run_id).unwrap();
     assert!(!stored.outcome_json.is_empty());
+}
+
+#[test]
+fn speaker_failure_does_not_post_swarm_budget_as_agent_speech() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "work".into(),
+            mentions: Vec::new(),
+            idempotency_key: "budget-fail".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    room.finish_speaker(
+        &run_id,
+        "coder",
+        SpeakerOutput::Fail {
+            error: "swarm turn budget exhausted".into(),
+        },
+    )
+    .unwrap();
+    let snap = room.snapshot(&channel_id).unwrap();
+    let fail = snap
+        .entries
+        .iter()
+        .find(|entry| entry.entry_type == ChannelEntryType::AgentPost)
+        .expect("fail post");
+    assert_eq!(fail.text(), "");
+    assert_eq!(
+        fail.payload.get("error").and_then(|value| value.as_str()),
+        Some("This run ran out of turns")
+    );
 }
 
 #[test]
@@ -408,14 +437,8 @@ fn pass_does_not_overwrite_summary_with_quiet_room() {
     else {
         panic!("post");
     };
-    room.finish_speaker(
-        &run_id,
-        "coder",
-        SpeakerOutput::Reply {
-            text: "answer".into(),
-        },
-    )
-    .unwrap();
+    room.finish_speaker(&run_id, "coder", SpeakerOutput::reply("answer"))
+        .unwrap();
     let run = room
         .finish_speaker(&run_id, "reviewer", SpeakerOutput::Pass)
         .unwrap();
@@ -791,9 +814,7 @@ fn finish_speaker_attaches_workspace_artifacts_for_the_next_turn() {
     room.finish_speaker(
         &run_id,
         "coder",
-        SpeakerOutput::Reply {
-            text: "created pandas_demo.py".into(),
-        },
+        SpeakerOutput::reply("created pandas_demo.py"),
     )
     .unwrap();
     let entries = room.store().entries(&channel_id).unwrap();
@@ -809,5 +830,170 @@ fn finish_speaker_attaches_workspace_artifacts_for_the_next_turn() {
             .is_some(),
         "AgentPost must carry an artifacts list: {}",
         post.payload
+    );
+}
+
+#[test]
+fn speaker_reply_persists_tool_transcript_on_the_agent_post() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "what env".into(),
+            mentions: Vec::new(),
+            idempotency_key: "env".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    let messages = vec![
+        crate::types::Message::assistant_with_tools(
+            "<think>check python</think>",
+            vec![crate::types::ToolCall {
+                id: "call-1".into(),
+                call_type: "function".into(),
+                function: crate::types::FunctionCall {
+                    name: "shell".into(),
+                    arguments: "{\"command\":\"python --version\"}".into(),
+                },
+            }],
+        ),
+        crate::types::Message::tool(
+            "call-1".into(),
+            "Python 3.11.7".into(),
+            Some("shell".into()),
+        ),
+        crate::types::Message::assistant("Python 3.11.7 via anaconda"),
+    ];
+    room.finish_speaker(
+        &run_id,
+        "coder",
+        SpeakerOutput::Reply {
+            text: "Python 3.11.7 via anaconda".into(),
+            messages,
+        },
+    )
+    .unwrap();
+    let post = room
+        .store()
+        .entries(&channel_id)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.entry_type == ChannelEntryType::AgentPost && entry.author == "coder")
+        .expect("coder post");
+    let stored = post
+        .payload
+        .get("messages")
+        .and_then(|value| value.as_array())
+        .expect("messages");
+    assert_eq!(stored.len(), 3);
+    assert!(
+        stored.iter().any(|message| {
+            message
+                .get("tool_calls")
+                .and_then(|value| value.as_array())
+                .is_some()
+        }),
+        "{stored:?}"
+    );
+}
+
+#[test]
+fn unaddressed_implementers_without_a_reviewer_only_run_the_lead() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let storage =
+        Storage::new(directory.path().join("test.db").to_str().expect("path")).expect("storage");
+    for (id, name) in [("coder", "Coder"), ("writer", "Writer")] {
+        crate::agent_registry::create(
+            &storage,
+            &crate::agent_registry::AgentDef {
+                id: id.into(),
+                name: name.into(),
+                system_prompt: "You implement software.".into(),
+                ..crate::agent_registry::AgentDef::default()
+            },
+        )
+        .expect("agent");
+    }
+    let executor = Arc::new(FakeExecutor::default());
+    let room = ChannelRoom::new(storage, executor);
+    let channel_id = match room
+        .command(ChannelCommand::CreateChannel {
+            title: "pair".into(),
+            agent_ids: vec!["coder".into(), "writer".into()],
+            lead_agent_id: "coder".into(),
+            project_id: Some("__adhoc_chat__".into()),
+            idempotency_key: "pair".into(),
+        })
+        .unwrap()
+    {
+        CommandOutcome::ChannelCreated { channel_id } => channel_id,
+        other => panic!("{other:?}"),
+    };
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "write a script".into(),
+            mentions: Vec::new(),
+            idempotency_key: "one".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    let turns = room.turns(&run_id).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].agent_id, "coder");
+}
+
+#[test]
+fn reviewer_changes_request_queues_the_implementer_again() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "make a script".into(),
+            mentions: Vec::new(),
+            idempotency_key: "rework".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    room.finish_speaker(
+        &run_id,
+        "coder",
+        SpeakerOutput::reply("created pandas_demo.py"),
+    )
+    .unwrap();
+    room.finish_speaker(
+        &run_id,
+        "reviewer",
+        SpeakerOutput::ChangesRequested {
+            text: "min should be 25\nCHANGES_REQUESTED".into(),
+            messages: Vec::new(),
+        },
+    )
+    .unwrap();
+    let turns = room.turns(&run_id).unwrap();
+    let coder_turns: Vec<_> = turns
+        .iter()
+        .filter(|turn| turn.agent_id == "coder")
+        .collect();
+    assert_eq!(coder_turns.len(), 2, "{turns:?}");
+    assert!(
+        matches!(
+            coder_turns[1].status,
+            AgentTurnStatus::Queued | AgentTurnStatus::Running
+        ),
+        "{:?}",
+        coder_turns[1].status
     );
 }

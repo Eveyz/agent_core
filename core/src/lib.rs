@@ -51,15 +51,18 @@ pub use agent_swarm::{
     register_swarm_tools,
 };
 pub use channel::{
-    AgentTurnAssignment, AgentTurnContext, AgentTurnLedger, AgentTurnStatus, Channel,
+    AgentTurnAssignment, AgentTurnContext, AgentTurnLedger, AgentTurnStatus, CHANNEL_RUN_MAX_HOPS,
+    CHANNEL_RUN_MAX_MESSAGES, CHANNEL_RUN_MAX_TURNS, COLLABORATION_CONTRACT, Channel,
     ChannelArtifact, ChannelCommand, ChannelEntry, ChannelEntryType, ChannelListItem,
     ChannelListPage, ChannelMembership, ChannelRoom, ChannelRun, ChannelRunMode, ChannelRunStatus,
-    ChannelStore, CommandOutcome, CreateChannel, FakeExecutor, ListScope, LiveTurn, MembershipRole,
-    ObserveCursor, PendingAction, PriorSpeaker, ProjectedTurnInput, QueuedRunView, ReadState,
-    RoomExecutor, RoomSnapshot, RunView, SpeakerOutput, SpeakerPlan, causal_entries,
-    group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply, project,
-    resolve_run_mode, resolved_title, sequential_review_orchestration, speaker_assignment,
-    speaker_plan, text_addresses_all,
+    ChannelStore, ClassifiedIntent, CommandOutcome, CreateChannel, FakeExecutor, IntentClassifier,
+    ListScope, LiveTurn, MembershipRole, ModelIntentClassifier, ObserveCursor, PendingAction,
+    PriorSpeaker, ProjectedTurnInput, QueuedRunView, ReadState, RoomExecutor, RoomSnapshot,
+    RunView, SpeakerOutput, SpeakerPlan, TurnOutcome, causal_entries, coordinate, coordinate_with,
+    group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply,
+    parse_classified_intent, parse_turn_outcome, project, resolve_run_mode, resolved_title,
+    sequential_review_orchestration, speaker_assignment, speaker_plan, speaker_plan_classified,
+    speaker_plan_with, text_addresses_all, user_facing_run_error, visible_turn_text,
 };
 pub use config::{
     ApiMode, Config, MemoryConfig, MemoryMode, ModelConfig, ReflectionConfig, RuntimeOverrides,

@@ -144,6 +144,25 @@ function payloadString(entry: ChannelEntry, key: string): string {
   return typeof value === 'string' ? value : '';
 }
 
+function payloadMessages(entry: ChannelEntry): AgentConversationMessage[] {
+  const value = entry.payload?.messages;
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const record = item as Record<string, unknown>;
+    if (typeof record.role !== 'string') return [];
+    return [{
+      role: record.role,
+      content: typeof record.content === 'string' ? record.content : '',
+      model: typeof record.model === 'string' ? record.model : undefined,
+      tool_calls: Array.isArray(record.tool_calls) ? record.tool_calls as AgentConversationMessage['tool_calls'] : undefined,
+      tool_call_id: typeof record.tool_call_id === 'string' ? record.tool_call_id : undefined,
+      name: typeof record.name === 'string' ? record.name : undefined,
+      metadata: record.metadata && typeof record.metadata === 'object' ? record.metadata as Record<string, unknown> : undefined,
+    }];
+  });
+}
+
 /** Group a Channel timeline into user bubbles, agent turns, cards, and system lines. */
 export function groupChannelEntries(entries: ChannelEntry[]): ConversationRenderItem[] {
   const items: ConversationRenderItem[] = [];
@@ -155,15 +174,22 @@ export function groupChannelEntries(entries: ChannelEntry[]): ConversationRender
         break;
       case 'agent_post': {
         const error = entryError(entry);
-        const content = text.trim() || error;
-        if (content) {
+        const textBody = text.trim();
+        const content = textBody && textBody !== error ? textBody : '';
+        const transcript = payloadMessages(entry);
+        const turnMessages = transcript.length > 0
+          ? transcript
+          : content
+            ? [{ role: 'assistant', content }]
+            : [];
+        if (turnMessages.length > 0 || error) {
           items.push({
             type: 'turn',
             key: entry.id,
             agentId: entry.author,
             runId: entry.run_id ?? undefined,
             error: error || undefined,
-            entry: turnEntry(entry.id, [{ role: 'assistant', content }], false),
+            entry: turnEntry(entry.id, turnMessages, false),
           });
         }
         break;
@@ -304,6 +330,114 @@ export function createLiveTurn(
   agentId?: string,
 ): LiveConversationTurn {
   return { turnId, agentId, blocks: [], startTime };
+}
+
+/** Park the current overlay when a different speaker or turn starts streaming. */
+export function shouldParkLiveTurn(
+  current: Pick<LiveConversationTurn, 'turnId' | 'agentId' | 'blocks'> | null,
+  incoming: { agentId: string; turnId: string },
+): boolean {
+  if (!current || current.turnId === 'pending' || current.blocks.length === 0) {
+    return false;
+  }
+  if (current.agentId && current.agentId !== incoming.agentId) return true;
+  return current.turnId !== incoming.turnId;
+}
+
+/** Keep one finished overlay per turn_id so a speaker handoff cannot duplicate it. */
+export function appendFinishedLiveTurn(
+  previous: LiveConversationTurn[],
+  parked: LiveConversationTurn,
+): LiveConversationTurn[] {
+  if (previous.some((turn) => turn.turnId === parked.turnId)) return previous;
+  return [...previous, parked];
+}
+
+export type OverlayEvent = { agentId: string; turnId: string; event: unknown };
+
+export type ConversationOverlay = {
+  live: LiveConversationTurn | null;
+  parked: LiveConversationTurn[];
+  queued: OverlayEvent[];
+};
+
+function sameOverlayTurn(
+  current: LiveConversationTurn | null,
+  incoming: { agentId: string; turnId: string },
+): boolean {
+  return Boolean(
+    current &&
+      (current.turnId === 'pending' || current.turnId === incoming.turnId) &&
+      (!current.agentId || current.agentId === incoming.agentId),
+  );
+}
+
+function applyOneOverlayEvent(
+  state: ConversationOverlay,
+  incoming: OverlayEvent,
+): ConversationOverlay {
+  const parkedIndex = state.parked.findIndex((turn) => turn.turnId === incoming.turnId);
+  if (parkedIndex >= 0) {
+    const parked = [...state.parked];
+    parked[parkedIndex] = applyConversationAgentEvent(parked[parkedIndex], incoming.event);
+    return { ...state, parked };
+  }
+
+  const live = state.live;
+  if (
+    live &&
+    live.turnId !== 'pending' &&
+    live.blocks.length > 0 &&
+    live.agentId &&
+    live.agentId !== incoming.agentId &&
+    !live.endTime
+  ) {
+    return { ...state, queued: [...state.queued, incoming] };
+  }
+
+  let parked = state.parked;
+  let nextLive = live;
+  if (live && shouldParkLiveTurn(live, incoming)) {
+    parked = appendFinishedLiveTurn(parked, live);
+    nextLive = createLiveTurn(incoming.turnId, Date.now(), incoming.agentId);
+  } else if (sameOverlayTurn(live, incoming) && live) {
+    nextLive = { ...live, agentId: incoming.agentId, turnId: incoming.turnId };
+  } else {
+    nextLive = createLiveTurn(incoming.turnId, Date.now(), incoming.agentId);
+  }
+  return {
+    live: applyConversationAgentEvent(nextLive, incoming.event),
+    parked,
+    queued: state.queued,
+  };
+}
+
+/** Apply a stream event. Hold the next speaker until the current turn ends. */
+export function applyOverlayEvent(
+  state: ConversationOverlay,
+  incoming: OverlayEvent,
+): ConversationOverlay {
+  let next = applyOneOverlayEvent(state, incoming);
+  while (next.live?.endTime && next.queued.length > 0) {
+    const [queued, ...rest] = next.queued;
+    next = applyOneOverlayEvent({ ...next, queued: rest }, queued);
+  }
+  return next;
+}
+
+/** Keep a parked overlay only while the timeline post is still missing its tools. */
+export function parkedTurnsStillNeeded(
+  parked: LiveConversationTurn[],
+  items: ConversationRenderItem[],
+): LiveConversationTurn[] {
+  return parked.filter((turn) => {
+    const matches = items.filter((item) => item.type === 'turn' && item.agentId === turn.agentId);
+    const timeline = matches[matches.length - 1];
+    if (!timeline || timeline.type !== 'turn') return true;
+    const overlayHasTool = turn.blocks.some((block) => block.type === 'tool');
+    const timelineHasTool = (timeline.entry.blocks ?? []).some((block) => block.type === 'tool');
+    return overlayHasTool && !timelineHasTool;
+  });
 }
 
 export function liveTurnEntry(turn: LiveConversationTurn): ChatEntry {
@@ -505,12 +639,14 @@ export function shouldClearLiveTurn(args: {
 
 export function overlayHidesTimelineTurn(
   item: ConversationRenderItem,
-  overlayAgentIds: Set<string>,
+  liveTurn: Pick<LiveConversationTurn, 'agentId' | 'endTime'> | null,
   activeRunId?: string,
 ): boolean {
-  if (item.type !== 'turn' || !item.agentId || !overlayAgentIds.has(item.agentId)) {
+  if (item.type !== 'turn' || !item.agentId || !liveTurn?.agentId) {
     return false;
   }
+  if (liveTurn.endTime) return false;
+  if (item.agentId !== liveTurn.agentId) return false;
   if (!activeRunId || !item.runId) return false;
   return item.runId === activeRunId;
 }

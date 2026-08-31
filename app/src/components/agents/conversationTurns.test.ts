@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyConversationAgentEvent,
+  applyOverlayEvent,
+  appendFinishedLiveTurn,
   createLiveTurn,
   groupChannelEntries,
   groupConversationItems,
   overlayHidesTimelineTurn,
+  parkedTurnsStillNeeded,
   placeOutboundReplyReceipts,
   shouldClearLiveTurn,
+  shouldParkLiveTurn,
   trailingUserContent,
 } from './conversationTurns';
 import type { AgentConversationMessage } from '../../features/agents/types';
@@ -155,6 +159,69 @@ describe('groupChannelEntries', () => {
     expect(items[4]).toMatchObject({ type: 'card', kind: 'approval' });
     expect(items[5]).toMatchObject({ type: 'card', kind: 'input' });
   });
+
+  it('does not repeat a failed post as both error banner and assistant copy', () => {
+    const items = groupChannelEntries([
+      {
+        id: 'e1',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'coder',
+        payload: {
+          text: 'swarm turn budget exhausted',
+          error: 'swarm turn budget exhausted',
+          success: false,
+        },
+        sequence: 1,
+        created_at: '',
+        updated_at: '',
+      },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      type: 'turn',
+      agentId: 'coder',
+      error: 'swarm turn budget exhausted',
+    });
+    if (items[0].type !== 'turn') return;
+    const assistant = items[0].entry.blocks?.filter((block) => block.type === 'assistant') ?? [];
+    expect(assistant).toEqual([]);
+  });
+
+  it('rebuilds tool blocks from a persisted agent transcript', () => {
+    const items = groupChannelEntries([
+      {
+        id: 'e1',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'coder',
+        payload: {
+          text: 'Python 3.11.7',
+          messages: [
+            {
+              role: 'assistant',
+              content: '<think>check python</think>',
+              tool_calls: [{ id: 'call-1', function: { name: 'shell', arguments: '{"command":"python --version"}' } }],
+            },
+            { role: 'tool', content: 'Python 3.11.7', tool_call_id: 'call-1', name: 'shell' },
+            { role: 'assistant', content: 'Python 3.11.7 via anaconda' },
+          ],
+        },
+        sequence: 1,
+        created_at: '',
+        updated_at: '',
+      },
+    ]);
+    expect(items).toHaveLength(1);
+    if (items[0].type !== 'turn') return;
+    expect(items[0].entry.blocks?.map((block) => block.type)).toEqual([
+      'thinking',
+      'tool',
+      'assistant',
+    ]);
+    const tool = items[0].entry.blocks?.find((block) => block.type === 'tool');
+    expect(tool).toMatchObject({ type: 'tool', name: 'shell', result: 'Python 3.11.7', active: false });
+  });
 });
 
 describe('placeOutboundReplyReceipts', () => {
@@ -267,8 +334,104 @@ describe('shouldClearLiveTurn', () => {
   });
 });
 
+describe('shouldParkLiveTurn', () => {
+  it('parks a finished speaker when a different agent starts', () => {
+    expect(
+      shouldParkLiveTurn(
+        { turnId: 'turn-coder', agentId: 'coder', blocks: [{ type: 'tool', call_id: 'c1', name: 'write_file' }], startTime: 1 },
+        { agentId: 'debugger', turnId: 'turn-debugger' },
+      ),
+    ).toBe(true);
+  });
+
+  it('does not park a pending placeholder or an empty overlay', () => {
+    expect(shouldParkLiveTurn(createLiveTurn('pending'), { agentId: 'debugger', turnId: 'turn-debugger' })).toBe(false);
+    expect(shouldParkLiveTurn(createLiveTurn('turn-coder', 1, 'coder'), { agentId: 'debugger', turnId: 'turn-debugger' })).toBe(false);
+  });
+});
+
+describe('appendFinishedLiveTurn', () => {
+  it('does not park the same speaker turn twice', () => {
+    const parked = {
+      turnId: 'turn-coder',
+      agentId: 'coder',
+      blocks: [{ type: 'tool' as const, call_id: 'c1', name: 'write_file' }],
+      startTime: 1,
+      endTime: 2,
+    };
+    const once = appendFinishedLiveTurn([], parked);
+    expect(appendFinishedLiveTurn(once, parked)).toEqual(once);
+  });
+});
+
+describe('applyOverlayEvent', () => {
+  it('holds the next speaker until the current turn ends', () => {
+    let state = {
+      live: null as ReturnType<typeof createLiveTurn> | null,
+      parked: [] as ReturnType<typeof createLiveTurn>[],
+      queued: [],
+    };
+    state = applyOverlayEvent(state, {
+      agentId: 'coder',
+      turnId: 'turn-coder',
+      event: {
+        SubagentToolStart: { subagent_id: 'coder', tool_call_id: 'call-1', tool_name: 'shell' },
+      },
+    });
+    state = applyOverlayEvent(state, {
+      agentId: 'debugger',
+      turnId: 'turn-debugger',
+      event: { AgentStart: {} },
+    });
+    expect(state.live?.agentId).toBe('coder');
+    expect(state.live?.endTime).toBeUndefined();
+    expect(state.queued).toHaveLength(1);
+
+    state = applyOverlayEvent(state, {
+      agentId: 'coder',
+      turnId: 'turn-coder',
+      event: { SubagentEnd: { subagent_id: 'coder', success: true, iterations_used: 1 } },
+    });
+    expect(state.parked).toHaveLength(1);
+    expect(state.parked[0]?.agentId).toBe('coder');
+    expect(state.live?.agentId).toBe('debugger');
+    expect(state.queued).toHaveLength(0);
+  });
+});
+
+describe('parkedTurnsStillNeeded', () => {
+  it('drops a parked overlay once the timeline post already has the tools', () => {
+    const parked = [{
+      turnId: 'turn-coder',
+      agentId: 'coder',
+      blocks: [{ type: 'tool' as const, call_id: 'c1', name: 'shell', result: 'ok', active: false, is_error: false }],
+      startTime: 1,
+      endTime: 2,
+    }];
+    const items = groupChannelEntries([
+      {
+        id: 'e2',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'coder',
+        payload: {
+          text: 'done',
+          messages: [
+            { role: 'assistant', content: '', tool_calls: [{ id: 'c1', function: { name: 'shell', arguments: '{}' } }] },
+            { role: 'tool', content: 'ok', tool_call_id: 'c1', name: 'shell' },
+          ],
+        },
+        sequence: 1,
+        created_at: '',
+        updated_at: '',
+      },
+    ]);
+    expect(parkedTurnsStillNeeded(parked, items)).toEqual([]);
+  });
+});
+
 describe('overlayHidesTimelineTurn', () => {
-  it('hides the persisted agent post while the live overlay covers that speaker', () => {
+  it('hides the persisted agent post only while that speaker is still streaming', () => {
     expect(
       overlayHidesTimelineTurn(
         {
@@ -278,10 +441,23 @@ describe('overlayHidesTimelineTurn', () => {
           runId: 'run-1',
           entry: { id: 'e2', type: 'turn', blocks: [] },
         },
-        new Set(['coder']),
+        { agentId: 'coder' },
         'run-1',
       ),
     ).toBe(true);
+    expect(
+      overlayHidesTimelineTurn(
+        {
+          type: 'turn',
+          key: 'e2',
+          agentId: 'coder',
+          runId: 'run-1',
+          entry: { id: 'e2', type: 'turn', blocks: [] },
+        },
+        { agentId: 'coder', endTime: 1 },
+        'run-1',
+      ),
+    ).toBe(false);
   });
 });
 

@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use crate::{agent_registry, memory::storage::Storage};
 
 use super::{
-    Channel, ChannelArtifact, ChannelEntry, ChannelEntryType, ChannelMembership, ChannelRun,
+    CHANNEL_RUN_MAX_HOPS, CHANNEL_RUN_MAX_MESSAGES, CHANNEL_RUN_MAX_TURNS, Channel,
+    ChannelArtifact, ChannelEntry, ChannelEntryType, ChannelMembership, ChannelRun,
     ChannelRunStatus, CreateChannel, MembershipRole, SYSTEM_AUTHOR,
 };
 
@@ -460,11 +461,11 @@ impl ChannelStore {
             lead_agent_id: lead_agent_id.to_string(),
             status: ChannelRunStatus::Running,
             goal: goal.to_string(),
-            max_messages: 32,
+            max_messages: CHANNEL_RUN_MAX_MESSAGES,
             messages_used: 0,
-            max_turns: 16,
+            max_turns: CHANNEL_RUN_MAX_TURNS,
             turns_used: 0,
-            max_hops: 12,
+            max_hops: CHANNEL_RUN_MAX_HOPS,
             hops_used: 0,
             summary: String::new(),
             error: String::new(),

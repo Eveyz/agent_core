@@ -3,9 +3,10 @@ use crate::memory::storage::Storage;
 use crate::types::Role;
 
 use super::{
-    ChannelEntryType, ChannelStore, CreateChannel, MembershipRole, USER_AUTHOR,
-    group_room_orchestration, is_silent_reply, project, resolved_title, speaker_plan,
-    store::list_artifacts_under, store::resolve_workspace_child, text_addresses_all,
+    ChannelEntryType, ChannelRunMode, ChannelStore, CreateChannel, MembershipRole, TurnOutcome,
+    USER_AUTHOR, group_room_orchestration, is_silent_reply, parse_turn_outcome, project,
+    resolved_title, speaker_plan, store::list_artifacts_under, store::resolve_workspace_child,
+    text_addresses_all, visible_turn_text,
 };
 
 fn store_with_agents() -> (tempfile::TempDir, ChannelStore) {
@@ -245,7 +246,7 @@ fn projection_omits_the_current_request_already_appended_to_the_timeline() {
 }
 
 #[test]
-fn unaddressed_team_posts_offer_every_member_an_optional_turn() {
+fn unaddressed_team_with_a_reviewer_runs_work_then_review() {
     let (_directory, store) = store_with_agents();
     let channel = store
         .create(CreateChannel {
@@ -258,6 +259,7 @@ fn unaddressed_team_posts_offer_every_member_an_optional_turn() {
     let plan = speaker_plan(&channel, &[]).expect("plan");
     assert_eq!(plan.agent_ids, ["coder", "reviewer"]);
     assert!(plan.optional_reply);
+    assert_eq!(plan.mode, ChannelRunMode::WorkThenReview);
 }
 
 #[test]
@@ -329,6 +331,29 @@ fn silent_replies_are_detected_even_when_fenced() {
     assert!(is_silent_reply("  no_reply  "));
     assert!(is_silent_reply("```\nNO_REPLY\n```"));
     assert!(!is_silent_reply("I can help with that."));
+    assert_eq!(
+        parse_turn_outcome("looks good\nVERIFIED"),
+        TurnOutcome::Verified
+    );
+    assert_eq!(
+        parse_turn_outcome("min should be 25\nCHANGES_REQUESTED"),
+        TurnOutcome::ChangesRequested
+    );
+    assert_eq!(
+        parse_turn_outcome("pandas_demo.py was not found\nBLOCKED"),
+        TurnOutcome::Blocked
+    );
+    assert_eq!(
+        visible_turn_text("I'm the debugger on this team.\nVERIFIED").as_deref(),
+        Some("I'm the debugger on this team.")
+    );
+    assert_eq!(visible_turn_text("NO_REPLY"), None);
+    assert_eq!(visible_turn_text("```\nNO_REPLY\n```"), None);
+    assert_eq!(visible_turn_text("VERIFIED"), None);
+    assert_eq!(
+        visible_turn_text("Created pandas_demo.py\nCOMPLETED").as_deref(),
+        Some("Created pandas_demo.py")
+    );
 }
 
 #[test]
@@ -341,6 +366,19 @@ fn group_room_prompt_asks_unaddressed_members_to_stay_quiet() {
     );
     assert!(prompt.contains("NO_REPLY"));
     assert!(prompt.contains("not to you specifically"));
+}
+
+#[test]
+fn user_facing_run_error_hides_swarm_budget_jargon() {
+    assert_eq!(
+        super::user_facing_run_error("swarm turn budget exhausted"),
+        "This run ran out of turns"
+    );
+    assert_eq!(
+        super::user_facing_run_error("swarm message budget exhausted"),
+        "This run ran out of messages"
+    );
+    assert!(!super::user_facing_run_error("swarm run 'abc' is not running").contains("swarm"));
 }
 
 #[test]

@@ -99,6 +99,13 @@ pub fn assemble_projected_request(
     history: Vec<crate::types::Message>,
 ) -> AssembledProjectedRequest {
     let mut system_prompt = persona.to_string();
+    if trusted_system_context
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(crate::COLLABORATION_CONTRACT);
+    }
     merge_trusted_runtime_context(&mut system_prompt, trusted_system_context);
     if let Some(context) = orchestration
         .map(str::trim)
@@ -123,6 +130,8 @@ pub struct CustomAgentRunResult {
     pub iterations_used: usize,
     pub transcript_ref: Option<String>,
     pub model_used: String,
+    #[serde(default)]
+    pub messages: Vec<crate::types::Message>,
 }
 
 struct AgentRunHistoryGuard {
@@ -239,6 +248,15 @@ impl CustomAgentRunner {
         subagent_config.working_dir = working_dir.clone().map(Into::into);
         if let Some(ref wd) = subagent_config.working_dir {
             subagent_config.transcript_root = Some(crate::paths::transcripts_dir_for_workspace(wd));
+        }
+        if projected_system_context
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            subagent_config.system_prompt.push_str("\n\n");
+            subagent_config
+                .system_prompt
+                .push_str(crate::COLLABORATION_CONTRACT);
         }
         merge_trusted_runtime_context(
             &mut subagent_config.system_prompt,
@@ -426,8 +444,47 @@ impl CustomAgentRunner {
             iterations_used: result.iterations_used,
             transcript_ref,
             model_used: model_config.model_id,
+            messages: transcript_after_last_user(&subagent.messages()),
         })
     }
+}
+
+fn transcript_after_last_user(messages: &[crate::types::Message]) -> Vec<crate::types::Message> {
+    let start = messages
+        .iter()
+        .rposition(|message| message.role == crate::types::Role::User)
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    messages[start..]
+        .iter()
+        .filter(|message| message.role != crate::types::Role::System)
+        .cloned()
+        .map(embed_reasoning_in_content)
+        .collect()
+}
+
+fn embed_reasoning_in_content(mut message: crate::types::Message) -> crate::types::Message {
+    if message.role != crate::types::Role::Assistant {
+        return message;
+    }
+    let Some(text) = message
+        .reasoning
+        .as_ref()
+        .and_then(|reasoning| reasoning.text.clone())
+        .filter(|text| !text.is_empty())
+    else {
+        return message;
+    };
+    let content = message.content.clone().unwrap_or_default();
+    if content.contains("<think>") {
+        return message;
+    }
+    message.content = Some(if content.is_empty() {
+        format!("<think>{text}</think>")
+    } else {
+        format!("<think>{text}</think>\n{content}")
+    });
+    message
 }
 
 fn require_swarm_working_dir(working_dir: Option<&str>) -> Result<String> {

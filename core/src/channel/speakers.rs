@@ -2,18 +2,23 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::Channel;
+use super::coordinate::{CoordinationInput, IntentClassifier, MemberProfile, coordinate_with};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelRunMode {
     Discussion,
-    SequentialReview,
+    SingleOwner,
+    #[default]
+    WorkThenReview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpeakerPlan {
     pub agent_ids: Vec<String>,
     pub optional_reply: bool,
+    #[serde(default)]
+    pub mode: ChannelRunMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,21 +29,27 @@ pub struct AgentTurnAssignment {
     pub referenced_artifacts: Vec<String>,
 }
 
-const REVIEWER_OBJECTIVE: &str = "\
-You are reviewing prior work in this shared channel workspace. \
+const IMPLEMENT_OBJECTIVE: &str = "\
+Implement the user's request in the shared workspace.
+Create or modify files, run them, and report what changed.
+Do not wait for another agent to do the implementation.";
+
+const REVIEW_OBJECTIVE: &str = "\
+Review prior work in this shared channel workspace.
 Do not redo the user's original task from scratch.
+Inspect handed-off artifacts and the workspace, run the implementation,
+and report only concrete issues.
+If the previous work is correct and you have nothing to add, reply exactly NO_REPLY.
+Never invent command output.";
 
-Before responding:
-1. Read prior agents' posts.
-2. Inspect the files already created or modified in the shared workspace.
-3. Run the relevant script or tests and verify the actual output.
-4. Report correctness problems, inconsistencies, and concrete fixes \
-(file, location, how to reproduce, suggested fix).
-5. If the previous implementation is correct and you have nothing meaningful \
-to add, reply exactly NO_REPLY.
-
-Never invent command output. Do not provide another tutorial or alternative \
-implementation unless it fixes a specific issue you found.";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Verified,
+    ChangesRequested,
+    Blocked,
+    Silent,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PriorSpeaker {
@@ -62,52 +73,124 @@ pub fn text_addresses_all(text: &str) -> bool {
 
 /// Who should take a turn after a human post, and whether silence is allowed.
 ///
-/// Unaddressed Team messages give every member a chance to speak.
-/// `@` mentions those agents only. `@all` is expanded by the room before this
-/// runs, so the mentioned set is every member and a reply is required.
-/// Direct (one member) is always required.
+/// Unaddressed Team messages pick a collaboration mode: work-then-review when a
+/// reviewer is present, otherwise a single owner. `@` mentions those agents
+/// only. `@all` is expanded by the room before this runs, so the mentioned set
+/// is every member and a reply is required. Direct (one member) is always
+/// required.
 pub fn speaker_plan(channel: &Channel, mentioned_agent_ids: &[String]) -> Result<SpeakerPlan> {
-    if mentioned_agent_ids.is_empty() {
-        let mut agent_ids = Vec::new();
-        if channel.member(&channel.lead_agent_id).is_some() {
-            agent_ids.push(channel.lead_agent_id.clone());
-        }
-        for member in &channel.members {
-            if !agent_ids.iter().any(|id| id == &member.agent_id) {
-                agent_ids.push(member.agent_id.clone());
-            }
-        }
-        if agent_ids.is_empty() {
-            bail!("a channel needs at least one agent");
-        }
-        return Ok(SpeakerPlan {
-            optional_reply: agent_ids.len() > 1,
-            agent_ids,
-        });
-    }
+    speaker_plan_with(
+        channel,
+        mentioned_agent_ids,
+        "",
+        &MemberProfile::from_channel(channel),
+    )
+}
 
-    let mut agent_ids = Vec::new();
+pub fn speaker_plan_with(
+    channel: &Channel,
+    mentioned_agent_ids: &[String],
+    user_text: &str,
+    members: &[MemberProfile],
+) -> Result<SpeakerPlan> {
+    speaker_plan_classified(channel, mentioned_agent_ids, user_text, members, None)
+}
+
+pub fn speaker_plan_classified(
+    channel: &Channel,
+    mentioned_agent_ids: &[String],
+    user_text: &str,
+    members: &[MemberProfile],
+    classifier: Option<&dyn IntentClassifier>,
+) -> Result<SpeakerPlan> {
     for agent_id in mentioned_agent_ids {
         if channel.member(agent_id).is_none() {
             bail!("agent '{agent_id}' is not a member of this channel");
         }
-        if !agent_ids.iter().any(|existing| existing == agent_id) {
-            agent_ids.push(agent_id.clone());
-        }
     }
-    Ok(SpeakerPlan {
-        agent_ids,
-        optional_reply: false,
-    })
+    if channel.members.is_empty() {
+        bail!("a channel needs at least one agent");
+    }
+    Ok(coordinate_with(
+        CoordinationInput {
+            channel,
+            user_text,
+            mentioned_agent_ids,
+            members,
+        },
+        classifier,
+    )
+    .plan)
 }
 
 /// Models may wrap `NO_REPLY` in fences or extra whitespace when staying silent.
 pub fn is_silent_reply(output: &str) -> bool {
+    matches!(parse_turn_outcome(output), TurnOutcome::Silent)
+}
+
+pub fn parse_turn_outcome(output: &str) -> TurnOutcome {
     let trimmed = strip_wrapping_fences(output.trim());
+    let last = last_nonempty_line(&trimmed);
+    match normalize_outcome_token(last).as_str() {
+        "NO_REPLY" | "NOREPLY" | "PASS" => TurnOutcome::Silent,
+        "VERIFIED" => TurnOutcome::Verified,
+        "CHANGES_REQUESTED" => TurnOutcome::ChangesRequested,
+        "BLOCKED" => TurnOutcome::Blocked,
+        "COMPLETED" => TurnOutcome::Completed,
+        _ => {
+            let lower = trimmed.to_ascii_lowercase();
+            if matches!(lower.as_str(), "no_reply" | "noreply" | "no reply" | "pass") {
+                TurnOutcome::Silent
+            } else {
+                TurnOutcome::Completed
+            }
+        }
+    }
+}
+
+fn last_nonempty_line(text: &str) -> &str {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+}
+
+fn normalize_outcome_token(line: &str) -> String {
+    line.trim_matches(|c: char| matches!(c, '.' | '!' | '*' | '`'))
+        .to_ascii_uppercase()
+        .replace(' ', "_")
+}
+
+fn is_outcome_token(line: &str) -> bool {
     matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "no_reply" | "noreply" | "no reply" | "pass"
+        normalize_outcome_token(line).as_str(),
+        "NO_REPLY"
+            | "NOREPLY"
+            | "PASS"
+            | "VERIFIED"
+            | "CHANGES_REQUESTED"
+            | "BLOCKED"
+            | "COMPLETED"
     )
+}
+
+/// Body of a speaker turn with the trailing outcome token removed.
+/// Empty when the model only returned a silence/verified token.
+pub fn visible_turn_text(output: &str) -> Option<String> {
+    let trimmed = strip_wrapping_fences(output.trim());
+    let mut lines: Vec<&str> = trimmed.lines().collect();
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines
+        .last()
+        .is_some_and(|line| is_outcome_token(line.trim()))
+    {
+        lines.pop();
+    }
+    let body = lines.join("\n").trim().to_string();
+    if body.is_empty() { None } else { Some(body) }
 }
 
 fn strip_wrapping_fences(text: &str) -> String {
@@ -184,32 +267,10 @@ pub fn group_room_orchestration_with_prior(
     }
 }
 
-/// Channel instructions can force a mode. Otherwise unaddressed Team turns
-/// run as sequential review (lead implements, later members verify).
-/// `@` / `@all` stay discussion. Direct Channels stay discussion.
-pub fn resolve_run_mode(channel: &Channel, plan: &SpeakerPlan) -> ChannelRunMode {
-    if let Some(mode) = parse_instructions_mode(&channel.instructions) {
-        return mode;
-    }
-    if plan.optional_reply && plan.agent_ids.len() > 1 {
-        ChannelRunMode::SequentialReview
-    } else {
-        ChannelRunMode::Discussion
-    }
-}
-
-fn parse_instructions_mode(instructions: &str) -> Option<ChannelRunMode> {
-    let lower = instructions.to_ascii_lowercase();
-    if lower.contains("sequential review")
-        || lower.contains("pipeline")
-        || lower.contains("协作流水线")
-    {
-        Some(ChannelRunMode::SequentialReview)
-    } else if lower.contains("discussion") || lower.contains("群聊") {
-        Some(ChannelRunMode::Discussion)
-    } else {
-        None
-    }
+/// Prefer the mode stored on the plan. Channel instructions were already
+/// applied when the plan was written.
+pub fn resolve_run_mode(_channel: &Channel, plan: &SpeakerPlan) -> ChannelRunMode {
+    plan.mode
 }
 
 pub fn speaker_assignment(
@@ -226,11 +287,11 @@ pub fn speaker_assignment(
         .collect();
     let referenced_artifacts = artifacts.to_vec();
     let objective = match mode {
-        ChannelRunMode::Discussion => request.to_string(),
-        ChannelRunMode::SequentialReview if speaker_index == 0 => format!(
-            "Implement the user's request in the shared workspace.\n\nUser request:\n{request}"
-        ),
-        ChannelRunMode::SequentialReview => {
+        ChannelRunMode::Discussion | ChannelRunMode::SingleOwner => request.to_string(),
+        ChannelRunMode::WorkThenReview if speaker_index == 0 => {
+            format!("{IMPLEMENT_OBJECTIVE}\n\nUser request:\n{request}")
+        }
+        ChannelRunMode::WorkThenReview => {
             let prior_names = prior
                 .iter()
                 .map(|speaker| speaker.name.as_str())
@@ -242,7 +303,7 @@ pub fn speaker_assignment(
                 format!("Referenced artifacts: {}.", artifacts.join(", "))
             };
             format!(
-                "{REVIEWER_OBJECTIVE}\n\nUser request (for context only, do not redo it):\n{request}\n\
+                "{REVIEW_OBJECTIVE}\n\nUser request (for context only, do not redo it):\n{request}\n\
                  Prior speakers this round: {prior_names}.\n{artifact_line}"
             )
         }
@@ -264,7 +325,7 @@ pub fn sequential_review_orchestration(
 ) -> String {
     if speaker_index == 0 {
         return format!(
-            "You are {speaker_name}, the implementer for this sequential-review channel turn. \
+            "You are {speaker_name}, the implementer for this work-then-review turn. \
              Complete the user's request in the shared workspace. Create or modify files and run them. \
              Later members will verify your work."
         );
@@ -290,7 +351,7 @@ pub fn sequential_review_orchestration(
         "You were asked to review; report verification results even if everything looks correct."
     };
     format!(
-        "You are {speaker_name}, the reviewer for this sequential-review channel turn.\n\
+        "You are {speaker_name}, the reviewer for this work-then-review turn.\n\
          {prior_line}{artifact_line}\
          Inspect prior posts and workspace files. Run the implementation. \
          Report only concrete issues. Do not redo the original task.\n\

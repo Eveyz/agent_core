@@ -12,15 +12,17 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::memory::storage::Storage;
+use crate::types::Message;
 
+use super::coordinate::MemberProfile;
 use super::projection::{ProjectedTurnInput, causal_entries, project};
-use super::speakers::speaker_plan;
+use super::speakers::speaker_plan_classified;
 use super::store::{
     ChannelStore, EXECUTING_STATUSES, append_entry_tx, load_channel, touch_channel,
 };
 use super::{
-    Channel, ChannelEntry, ChannelEntryType, ChannelRun, ChannelRunStatus, CreateChannel,
-    SYSTEM_AUTHOR, USER_AUTHOR,
+    Channel, ChannelEntry, ChannelEntryType, ChannelMembership, ChannelRun, ChannelRunStatus,
+    CreateChannel, IntentClassifier, MembershipRole, SYSTEM_AUTHOR, USER_AUTHOR,
 };
 
 pub trait Clock: Send + Sync {
@@ -358,6 +360,7 @@ pub struct ChannelRoom {
     clock: Arc<dyn Clock>,
     live: Arc<Mutex<HashMap<String, LiveState>>>,
     cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    classifier: Option<Arc<dyn IntentClassifier>>,
 }
 
 impl ChannelRoom {
@@ -377,7 +380,13 @@ impl ChannelRoom {
             clock,
             live: Arc::new(Mutex::new(HashMap::new())),
             cancellations: Arc::new(Mutex::new(HashMap::new())),
+            classifier: None,
         }
+    }
+
+    pub fn with_intent_classifier(mut self, classifier: Arc<dyn IntentClassifier>) -> Self {
+        self.classifier = Some(classifier);
+        self
     }
 
     pub fn run_cancel_token(&self, run_id: &str) -> CancellationToken {
@@ -639,6 +648,49 @@ impl ChannelRoom {
         load_turns(&self.storage, run_id)
     }
 
+    fn record_speaker_post(
+        &self,
+        run_id: &str,
+        channel_id: &str,
+        agent_id: &str,
+        text: &str,
+        outcome: &str,
+        success: bool,
+        messages: &[Message],
+    ) -> Result<()> {
+        let now = self.clock.now_rfc3339();
+        let artifacts: Vec<String> = self
+            .store
+            .list_artifacts(channel_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|artifact| artifact.relative_path)
+            .collect();
+        let entry = self.store.append_entry(
+            channel_id,
+            Some(run_id),
+            ChannelEntryType::AgentPost,
+            agent_id,
+            serde_json::json!({
+                "text": text,
+                "success": success,
+                "outcome": outcome,
+                "artifacts": artifacts,
+                "messages": messages,
+            }),
+        )?;
+        update_turn(
+            &self.storage,
+            run_id,
+            agent_id,
+            AgentTurnStatus::Completed,
+            Some(&entry.id),
+            "",
+            &now,
+        )?;
+        Ok(())
+    }
+
     /// Fake / executor: record a speaker result without a model.
     pub fn finish_speaker(
         &self,
@@ -652,33 +704,15 @@ impl ChannelRoom {
         }
         let now = self.clock.now_rfc3339();
         match output {
-            SpeakerOutput::Reply { text } => {
-                let artifacts: Vec<String> = self
-                    .store
-                    .list_artifacts(&run.channel_id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|artifact| artifact.relative_path)
-                    .collect();
-                let entry = self.store.append_entry(
-                    &run.channel_id,
-                    Some(run_id),
-                    ChannelEntryType::AgentPost,
-                    agent_id,
-                    serde_json::json!({
-                        "text": text,
-                        "success": true,
-                        "artifacts": artifacts
-                    }),
-                )?;
-                update_turn(
-                    &self.storage,
+            SpeakerOutput::Reply { text, messages } => {
+                self.record_speaker_post(
                     run_id,
+                    &run.channel_id,
                     agent_id,
-                    AgentTurnStatus::Completed,
-                    Some(&entry.id),
-                    "",
-                    &now,
+                    &text,
+                    "completed",
+                    true,
+                    &messages,
                 )?;
             }
             SpeakerOutput::Pass => {
@@ -692,13 +726,38 @@ impl ChannelRoom {
                     &now,
                 )?;
             }
+            SpeakerOutput::ChangesRequested { text, messages } => {
+                self.record_speaker_post(
+                    run_id,
+                    &run.channel_id,
+                    agent_id,
+                    &text,
+                    "changes_requested",
+                    true,
+                    &messages,
+                )?;
+                enqueue_rework(&self.storage, &run)?;
+            }
+            SpeakerOutput::Blocked { text, messages } => {
+                self.record_speaker_post(
+                    run_id,
+                    &run.channel_id,
+                    agent_id,
+                    &text,
+                    "blocked",
+                    true,
+                    &messages,
+                )?;
+                enqueue_rework(&self.storage, &run)?;
+            }
             SpeakerOutput::Fail { error } => {
+                let error = super::user_facing_run_error(&error);
                 let entry = self.store.append_entry(
                     &run.channel_id,
                     Some(run_id),
                     ChannelEntryType::AgentPost,
                     agent_id,
-                    serde_json::json!({ "text": error.clone(), "success": false, "error": error }),
+                    serde_json::json!({ "success": false, "error": error }),
                 )?;
                 update_turn(
                     &self.storage,
@@ -864,7 +923,7 @@ impl ChannelRoom {
         if text.trim().is_empty() {
             bail!("message must not be empty");
         }
-        let channel = self.store.get(&channel_id)?;
+        let mut channel = self.store.get(&channel_id)?;
         let address_all = ask_everyone.unwrap_or(false) || super::text_addresses_all(&text);
         let mut extras = Vec::new();
         for agent_id in &mentions {
@@ -875,6 +934,62 @@ impl ChannelRoom {
             }
         }
         let now = self.clock.now_rfc3339();
+        let mut profiles: Vec<MemberProfile> = channel
+            .members
+            .iter()
+            .map(
+                |member| match crate::agent_registry::get(&self.storage, &member.agent_id) {
+                    Ok(agent) => MemberProfile::from_def(&agent),
+                    Err(_) => MemberProfile::from_id(&member.agent_id),
+                },
+            )
+            .collect();
+        for (agent_id, _) in &extras {
+            if !profiles.iter().any(|profile| profile.agent_id == *agent_id) {
+                match crate::agent_registry::get(&self.storage, agent_id) {
+                    Ok(agent) => profiles.push(MemberProfile::from_def(&agent)),
+                    Err(_) => profiles.push(MemberProfile::from_id(agent_id)),
+                }
+            }
+            if channel.member(agent_id).is_none() {
+                channel.members.push(ChannelMembership {
+                    channel_id: channel_id.clone(),
+                    agent_id: agent_id.clone(),
+                    role: MembershipRole::Member,
+                    joined_at: now.clone(),
+                });
+            }
+        }
+        let mention_ids = if address_all {
+            let mut ids: Vec<String> = channel
+                .members
+                .iter()
+                .map(|member| member.agent_id.clone())
+                .collect();
+            for extra in &mentions {
+                if !ids.iter().any(|id| id == extra) {
+                    ids.push(extra.clone());
+                }
+            }
+            ids
+        } else {
+            mentions
+        };
+        for member in &channel.members {
+            if !profiles
+                .iter()
+                .any(|profile| profile.agent_id == member.agent_id)
+            {
+                profiles.push(MemberProfile::from_id(&member.agent_id));
+            }
+        }
+        let plan = speaker_plan_classified(
+            &channel,
+            &mention_ids,
+            &text,
+            &profiles,
+            self.classifier.as_deref(),
+        )?;
         let mut db = self.storage.conn();
         let tx = db.transaction()?;
         for (agent_id, name) in &extras {
@@ -900,22 +1015,6 @@ impl ChannelRoom {
         }
         let channel = load_channel(&tx, &channel_id)?
             .with_context(|| format!("channel '{channel_id}' not found"))?;
-        let mention_ids = if address_all {
-            let mut ids: Vec<String> = channel
-                .members
-                .iter()
-                .map(|member| member.agent_id.clone())
-                .collect();
-            for extra in &mentions {
-                if !ids.iter().any(|id| id == extra) {
-                    ids.push(extra.clone());
-                }
-            }
-            ids
-        } else {
-            mentions
-        };
-        let plan = speaker_plan(&channel, &mention_ids)?;
         let user_post = append_entry_tx(
             &tx,
             &channel_id,
@@ -1159,11 +1258,13 @@ impl ChannelRoom {
                         super::SpeakerPlan {
                             agent_ids: Vec::new(),
                             optional_reply: false,
+                            mode: super::ChannelRunMode::Discussion,
                         }
                     } else {
                         serde_json::from_str(&plan).unwrap_or(super::SpeakerPlan {
                             agent_ids: Vec::new(),
                             optional_reply: false,
+                            mode: super::ChannelRunMode::Discussion,
                         })
                     };
                     Ok(QueuedRunView {
@@ -1220,9 +1321,31 @@ impl ChannelRoom {
 
 #[derive(Debug, Clone)]
 pub enum SpeakerOutput {
-    Reply { text: String },
+    Reply {
+        text: String,
+        messages: Vec<Message>,
+    },
     Pass,
-    Fail { error: String },
+    ChangesRequested {
+        text: String,
+        messages: Vec<Message>,
+    },
+    Blocked {
+        text: String,
+        messages: Vec<Message>,
+    },
+    Fail {
+        error: String,
+    },
+}
+
+impl SpeakerOutput {
+    pub fn reply(text: impl Into<String>) -> Self {
+        Self::Reply {
+            text: text.into(),
+            messages: Vec::new(),
+        }
+    }
 }
 
 fn pending_from(active: &Option<RunView>, _channel: &Channel) -> Vec<PendingAction> {
@@ -1445,10 +1568,10 @@ fn insert_turns_tx(
         if ordinal == 0 {
             first_id = Some(id.clone());
         }
-        let kind = if plan.optional_reply {
-            AgentTurnKind::Optional
-        } else {
+        let kind = if ordinal == 0 || !plan.optional_reply {
             AgentTurnKind::Required
+        } else {
+            AgentTurnKind::Optional
         };
         tx.execute(
             "INSERT INTO channel_agent_turns
@@ -1464,6 +1587,49 @@ fn insert_turns_tx(
         )?;
     }
     Ok(first_id)
+}
+
+const MAX_IMPLEMENTER_CYCLES: usize = 3;
+
+fn enqueue_rework(storage: &Storage, run: &ChannelRun) -> Result<()> {
+    let implementer = if run.lead_at_start.is_empty() {
+        run.lead_agent_id.clone()
+    } else {
+        run.lead_at_start.clone()
+    };
+    let turns = load_turns(storage, &run.id)?;
+    let cycles = turns
+        .iter()
+        .filter(|turn| {
+            turn.agent_id == implementer
+                && matches!(
+                    turn.status,
+                    AgentTurnStatus::Completed | AgentTurnStatus::Passed | AgentTurnStatus::Failed
+                )
+        })
+        .count();
+    if cycles >= MAX_IMPLEMENTER_CYCLES {
+        return Ok(());
+    }
+    if turns.iter().any(|turn| {
+        turn.agent_id == implementer
+            && matches!(
+                turn.status,
+                AgentTurnStatus::Queued | AgentTurnStatus::Running
+            )
+    }) {
+        return Ok(());
+    }
+    let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(-1) + 1;
+    let id = uuid::Uuid::new_v4().to_string();
+    let db = storage.conn();
+    db.execute(
+        "INSERT INTO channel_agent_turns
+         (id, run_id, agent_id, ordinal, required, status, started_at, completed_at, agent_post_id, error)
+         VALUES (?1, ?2, ?3, ?4, 1, 'queued', NULL, NULL, NULL, '')",
+        params![id, run.id, implementer, ordinal],
+    )?;
+    Ok(())
 }
 
 fn load_turns(storage: &Storage, run_id: &str) -> Result<Vec<AgentTurnLedger>> {

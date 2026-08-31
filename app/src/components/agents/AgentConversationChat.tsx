@@ -30,9 +30,10 @@ import {
 } from "../chat/agentMentions";
 import { channelDisplayTitle } from "./channelDisplayTitle";
 import {
-  applyConversationAgentEvent,
   createLiveTurn,
   foldPassedTurns,
+  applyOverlayEvent,
+  parkedTurnsStillNeeded,
   groupChannelEntries,
   groupConversationItems,
   liveTurnEntry,
@@ -47,6 +48,7 @@ import { AgentTurnFrame, ChannelEntryCard, PeerMessageCard, ReplyReceipt } from 
 import { useConfirmDialog } from "../ui/DialogManager";
 import { ChannelSettingsModal } from "../ui/ChannelSettingsModal";
 import { channelWaitLabel } from "./channelWaitReason";
+import { channelWorkStatus } from "./channelWorkStatus";
 import "./AgentConversationChat.css";
 
 interface AgentConversationChatProps {
@@ -112,6 +114,9 @@ export function AgentConversationChat({
   const liveStartedMessageCountRef = useRef(0);
   const liveTurnRef = useRef<LiveConversationTurn | null>(null);
   liveTurnRef.current = liveTurn;
+  const finishedLiveTurnsRef = useRef<LiveConversationTurn[]>([]);
+  finishedLiveTurnsRef.current = finishedLiveTurns;
+  const overlayQueueRef = useRef<Array<{ agentId: string; turnId: string; event: unknown }>>([]);
   const pendingPostRef = useRef<{ key: string; text: string } | null>(null);
 
   const mentionQuery = useMemo(() => {
@@ -309,22 +314,21 @@ export function AgentConversationChat({
       event: unknown;
     }>("agent-conversation-event", (event) => {
       if (!mounted || event.payload.conversation_id !== conversationIdRef.current) return;
+      const incoming = {
+        agentId: event.payload.agent_id,
+        turnId: event.payload.turn_id,
+        event: event.payload.event,
+      };
       const current = liveTurnRef.current;
-      if (
-        current &&
-        current.turnId !== "pending" &&
-        current.blocks.length > 0 &&
-        (current.agentId !== event.payload.agent_id || current.turnId !== event.payload.turn_id)
-      ) {
-        setFinishedLiveTurns((previous) => [...previous, current]);
-      }
-      const base =
-        current &&
-        (current.turnId === "pending" || current.turnId === event.payload.turn_id) &&
-        (!current.agentId || current.agentId === event.payload.agent_id)
-          ? { ...current, agentId: event.payload.agent_id, turnId: event.payload.turn_id }
-          : createLiveTurn(event.payload.turn_id, Date.now(), event.payload.agent_id);
-      setLiveTurn(applyConversationAgentEvent(base, event.payload.event));
+      const reduced = applyOverlayEvent(
+        { live: current, parked: finishedLiveTurnsRef.current, queued: overlayQueueRef.current },
+        incoming,
+      );
+      overlayQueueRef.current = reduced.queued;
+      finishedLiveTurnsRef.current = reduced.parked;
+      liveTurnRef.current = reduced.live;
+      setFinishedLiveTurns(reduced.parked);
+      setLiveTurn(reduced.live);
     }).then((dispose) => {
       if (mounted) unlisten = dispose;
       else dispose();
@@ -423,6 +427,9 @@ export function AgentConversationChat({
 
   useEffect(() => {
     if (sending || !shouldClearLiveTurn({ liveTurn, runActive: runIsActive })) return;
+    overlayQueueRef.current = [];
+    finishedLiveTurnsRef.current = [];
+    liveTurnRef.current = null;
     setLiveTurn(null);
     setFinishedLiveTurns([]);
   }, [liveTurn, runIsActive, sending]);
@@ -458,14 +465,10 @@ export function AgentConversationChat({
     [conversationItems, outboundReplyEvents],
   );
   const showLiveTurn = liveTurn != null;
-  const overlayAgentIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const turn of finishedLiveTurns) {
-      if (turn.agentId) ids.add(turn.agentId);
-    }
-    if (liveTurn?.agentId) ids.add(liveTurn.agentId);
-    return ids;
-  }, [finishedLiveTurns, liveTurn?.agentId]);
+  const visibleFinishedLiveTurns = useMemo(
+    () => parkedTurnsStillNeeded(finishedLiveTurns, conversationItems),
+    [finishedLiveTurns, conversationItems],
+  );
   const liveReplyReceipts = showLiveTurn ? placedReplies.leftover : [];
   const historyLeftoverReceipts = showLiveTurn ? [] : placedReplies.leftover;
 
@@ -622,16 +625,23 @@ export function AgentConversationChat({
     (view?.channel
       ? channelDisplayTitle(view.channel, agentsById)
       : "") || agent.name;
-  const askingCount = view?.active_run?.turns.filter((turn) =>
-    ["queued", "running"].includes(turn.status),
-  ).length ?? 0;
-  const currentSpeaker = view?.active_run?.run.current_speaker
-    ? agentsById.get(view.active_run.run.current_speaker)?.name
+  const currentSpeakerId = view?.active_run?.run.current_speaker || undefined;
+  const currentSpeaker = currentSpeakerId
+    ? agentsById.get(currentSpeakerId)?.name
     : undefined;
-  const headerStatus = waitLabel
-    ?? (currentSpeaker ? `${currentSpeaker} is speaking` : agentIsWorking ? "Working" : "Ready");
+  const workStatus = channelWorkStatus(
+    view?.active_run?.turns ?? [],
+    (id) => agentsById.get(id)?.name || id,
+    currentSpeakerId,
+  );
+  const headerStatus =
+    waitLabel && waitLabel !== "Waiting for agent"
+      ? waitLabel
+      : workStatus
+        ?? waitLabel
+        ?? (currentSpeaker ? `${currentSpeaker} is speaking` : agentIsWorking ? "Working" : "Ready");
   const headerMeta = memberCount > 1
-    ? (askingCount > 0 ? `Asking ${askingCount} members` : `${memberCount} members`)
+    ? `${memberCount} members`
     : (agent.model || "Default model");
   const queueDepth = view?.queued_runs?.length ?? 0;
   const passFold = foldPassedTurns(view?.active_run?.turns ?? []);
@@ -729,7 +739,7 @@ export function AgentConversationChat({
           </div>
         )}
         {conversationItems.map((item) => {
-          if (overlayHidesTimelineTurn(item, overlayAgentIds, view?.active_run?.run.id)) {
+          if (overlayHidesTimelineTurn(item, liveTurn, view?.active_run?.run.id)) {
             return null;
           }
           if (item.type === "peer") {
@@ -872,7 +882,7 @@ export function AgentConversationChat({
             />
           );
         })}
-        {finishedLiveTurns.map((turn) => (
+        {visibleFinishedLiveTurns.map((turn) => (
           <div key={`finished-${turn.turnId}`} className="agent-turn-with-receipts">
             <AgentTurnFrame
               name={speakerName(turn.agentId)}
@@ -886,7 +896,7 @@ export function AgentConversationChat({
           <div className="agent-turn-with-receipts">
             <AgentTurnFrame
               name={speakerName(liveTurn.agentId)}
-              working
+              working={!liveTurn.endTime}
               color={speakerColor(liveTurn.agentId)}
               entry={liveTurnEntry(liveTurn)}
             />
