@@ -347,7 +347,6 @@ impl ProcessSupervisor {
     /// child, making it a process group leader (pgid == pid).
     #[cfg(unix)]
     fn apply_process_group(&self, cmd: &mut tokio::process::Command) {
-        use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
 

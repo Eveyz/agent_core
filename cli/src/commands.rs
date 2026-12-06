@@ -68,6 +68,7 @@ pub const ALL_COMMANDS: &[(&str, &str)] = &[
 #[derive(Debug, Clone)]
 pub enum CmdMessage {
     Info(String),
+    #[allow(dead_code)]
     Warn(String),
     Error(String),
 }
@@ -122,6 +123,7 @@ impl CommandOutcome {
             messages: vec![CmdMessage::Error(s.into())],
         }
     }
+    #[allow(dead_code)]
     fn msgs(messages: Vec<CmdMessage>) -> Self {
         Self::Handled { messages }
     }
@@ -138,6 +140,7 @@ pub fn approval_from_choice_key(s: &str) -> ApprovalChoice {
     }
 }
 
+#[allow(dead_code)]
 pub fn command_names() -> Vec<String> {
     ALL_COMMANDS.iter().map(|(c, _)| (*c).to_string()).collect()
 }

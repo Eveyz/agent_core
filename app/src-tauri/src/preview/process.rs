@@ -73,8 +73,11 @@ impl LogRing {
 }
 
 pub struct FrameworkProcess {
+    #[allow(dead_code)]
     pub child_id: Uuid,
+    #[allow(dead_code)]
     pub program: String,
+    #[allow(dead_code)]
     pub args: Vec<String>,
     pub logs: Arc<Mutex<LogRing>>,
     ready_tx: watch::Sender<bool>,
@@ -219,7 +222,6 @@ impl FrameworkProcess {
 
 #[cfg(unix)]
 fn apply_process_group(cmd: &mut Command) {
-    use std::os::unix::process::CommandExt;
     cmd.process_group(0);
 }
 

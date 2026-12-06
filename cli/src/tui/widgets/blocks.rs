@@ -417,12 +417,6 @@ pub fn turn_block_to_blocks(
 
     match block {
         TurnBlock::Thought { text, expanded, id } => {
-            let show = if *expanded {
-                text.as_str()
-            } else {
-                // collapsed one-liner
-                text
-            };
             let lines = if *expanded {
                 thought_block_lines(text, width, &pad)
             } else {
@@ -716,6 +710,7 @@ impl<'a> Widget for UserBlock<'a> {
 pub struct ThoughtBlock<'a> {
     lines: &'a [Line<'static>],
     skip: u16,
+    #[allow(dead_code)]
     expanded: bool,
     focused: bool,
 }

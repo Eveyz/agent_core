@@ -33,6 +33,7 @@ fn should_ignore(path: &Path) -> bool {
 
 pub struct PreviewWatcher {
     _debouncer: notify_debouncer_mini::Debouncer<notify::RecommendedWatcher>,
+    #[allow(dead_code)]
     revision: Arc<Mutex<u64>>,
 }
 
@@ -100,6 +101,7 @@ impl PreviewWatcher {
         })
     }
 
+    #[allow(dead_code)]
     pub fn current_revision(&self) -> u64 {
         *self.revision.lock()
     }

@@ -50,19 +50,6 @@ impl<'a> InputBar<'a> {
 impl<'a> Widget for InputBar<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let state = self.state;
-        let prompt = Span::styled(
-            " ❯ ",
-            Style::default()
-                .fg(SUCCESS_COLOR)
-                .add_modifier(Modifier::BOLD),
-        );
-        let mut spans = vec![prompt];
-        for (i, line) in state.input.split('\n').enumerate() {
-            if i > 0 {
-                // Paragraph wraps on newlines via Text lines — build multi Line
-            }
-            let _ = line;
-        }
         let lines: Vec<Line> = {
             let mut out = Vec::new();
             let parts: Vec<&str> = state.input.split('\n').collect();

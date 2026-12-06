@@ -35,6 +35,7 @@ pub fn register_task_tools(
     )));
 }
 
+#[cfg(test)]
 fn detect_cycle(board: &TaskBoard, new_id: &str, depends_on: &[String]) -> Result<(), String> {
     let mut visited = std::collections::HashSet::new();
     let mut stack = depends_on.to_vec();
@@ -820,6 +821,7 @@ impl Tool for TaskExecuteTool {
 /// - The goal is complex (>80 chars, suggesting multi-step work)
 /// - There are parallel tasks that could run concurrently
 /// - The goal mentions tools or file operations
+#[cfg(test)]
 fn should_use_subagent(goal: &str, board: &TaskBoard, current_id: &str) -> bool {
     // Check for parallel-ready siblings first (always use subagent for concurrency)
     let ready = board.ready_tasks();

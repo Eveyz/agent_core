@@ -116,7 +116,8 @@ fn push_unique_capped(list: &mut Vec<String>, path: String, cap: usize) {
 
 fn extract_path_arg(arguments: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(arguments).ok()?;
-    v.get("path")
+    v.get("file_path")
+        .or_else(|| v.get("path"))
         .and_then(|p| p.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -156,7 +157,7 @@ mod tests {
         led.observe_tool("read_file", r#"{"path":"/tmp/x.rs","offset":1}"#);
         led.observe_tool(
             "edit",
-            r#"{"path":"/tmp/x.rs","old_string":"a","new_string":"b"}"#,
+            r#"{"file_path":"/tmp/x.rs","old_string":"a","new_string":"b"}"#,
         );
         assert!(led.read.is_empty());
         assert_eq!(led.wrote, vec!["/tmp/x.rs".to_string()]);

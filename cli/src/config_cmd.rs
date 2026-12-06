@@ -83,6 +83,9 @@ fn print_config_redacted(path: &Path, cfg: &Config) {
     if let Some(ref m) = cfg.coordinator_model {
         println!("coordinator_model = {m:?}");
     }
+    if let Some(limit) = cfg.max_run_tokens {
+        println!("max_run_tokens = {limit}");
+    }
     println!("reflector_enabled = {}", cfg.reflector_enabled);
     println!();
     println!("[permissions]");

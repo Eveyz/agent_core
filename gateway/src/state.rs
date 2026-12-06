@@ -3,14 +3,50 @@
 use crate::error::ApiError;
 use crate::store::AgentStore;
 use agent_core::memory::storage::Storage;
-use agent_core::{AgentMode, RunManager, SessionManager};
+use agent_core::{
+    ActiveAgentRuns, AgentMode, Brain, ChannelDriver, ChannelRoom, ModelIntentClassifier,
+    NoopChannelEventSink, RoomExecutor, RunManager, SessionManager, WorkspaceLeaseManager,
+    coordinator_model_key,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OnceCell, RwLock};
+
+struct GatewayChannelExecutor {
+    storage: Storage,
+    brain_snapshot: Arc<parking_lot::RwLock<Arc<Brain>>>,
+    session_manager: Arc<SessionManager>,
+    active_agent_runs: ActiveAgentRuns,
+    workspace_leases: WorkspaceLeaseManager,
+}
+
+impl RoomExecutor for GatewayChannelExecutor {
+    fn schedule(&self, room: ChannelRoom, run_id: String) {
+        let storage = self.storage.clone();
+        let brain_snapshot = self.brain_snapshot.clone();
+        let session_manager = self.session_manager.clone();
+        let active_agent_runs = self.active_agent_runs.clone();
+        let workspace_leases = self.workspace_leases.clone();
+        tokio::spawn(async move {
+            let driver = ChannelDriver::new(
+                storage,
+                Arc::new(move || brain_snapshot.read().clone()),
+                session_manager,
+                active_agent_runs,
+                workspace_leases,
+                Arc::new(NoopChannelEventSink),
+            );
+            if let Err(error) = driver.drive_run(room, run_id).await {
+                tracing::warn!("gateway channel run failed: {error:#}");
+            }
+        });
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub run_manager: Arc<Mutex<RunManager>>,
+    pub brain_snapshot: Arc<parking_lot::RwLock<Arc<Brain>>>,
     pub session_manager: Arc<SessionManager>,
     pub agent_store: Arc<AgentStore>,
     pub api_key: String,
@@ -22,6 +58,9 @@ pub struct AppState {
     /// Per-run isolated RunManagers so concurrent HTTP handlers never mutate
     /// global model/mode state on `run_manager`.
     pub run_managers: Arc<RwLock<HashMap<String, Arc<Mutex<RunManager>>>>>,
+    pub active_agent_runs: ActiveAgentRuns,
+    pub channel_workspace_leases: WorkspaceLeaseManager,
+    channel_room: Arc<OnceCell<ChannelRoom>>,
 }
 
 impl AppState {
@@ -34,8 +73,10 @@ impl AppState {
         public_base_url: String,
         storage: Option<Storage>,
     ) -> Self {
+        let brain_snapshot = Arc::new(parking_lot::RwLock::new(run_manager.brain().clone()));
         Self {
             run_manager: Arc::new(Mutex::new(run_manager)),
+            brain_snapshot,
             session_manager,
             agent_store,
             api_key,
@@ -43,7 +84,56 @@ impl AppState {
             public_base_url,
             storage,
             run_managers: Arc::new(RwLock::new(HashMap::new())),
+            active_agent_runs: ActiveAgentRuns::default(),
+            channel_workspace_leases: WorkspaceLeaseManager::new(),
+            channel_room: Arc::new(OnceCell::new()),
         }
+    }
+
+    /// Lazily construct the shared `ChannelRoom` backed by `ChannelDriver` so
+    /// the remote HTTP gateway shares the exact same multi-agent engine as Desktop.
+    pub async fn channel_room(&self) -> Result<ChannelRoom, ApiError> {
+        let storage = self
+            .registry_storage()
+            .await
+            .ok_or_else(|| ApiError::Internal("channel storage unavailable".into()))?;
+        let room = self
+            .channel_room
+            .get_or_init(|| async {
+                let executor = Arc::new(GatewayChannelExecutor {
+                    storage: storage.clone(),
+                    brain_snapshot: self.brain_snapshot.clone(),
+                    session_manager: self.session_manager.clone(),
+                    active_agent_runs: self.active_agent_runs.clone(),
+                    workspace_leases: self.channel_workspace_leases.clone(),
+                });
+                let brain_for_coord = self.brain_snapshot.clone();
+                let room = ChannelRoom::new(storage, executor).with_intent_classifier(Arc::new(
+                    ModelIntentClassifier::new(move |input| {
+                        let brain = brain_for_coord.read().clone();
+                        let config = brain.config();
+                        let model = if let Some(key) =
+                            coordinator_model_key(input, config.coordinator_model.as_deref())
+                        {
+                            config
+                                .get_model(&key)
+                                .cloned()
+                                .or_else(|| config.default_model().ok().cloned())
+                        } else {
+                            config.default_model().ok().cloned()
+                        }
+                        .ok_or_else(|| anyhow::anyhow!("no model configured for coordinator"))?;
+                        let mut client = agent_core::client::OpenAIClient::new(model);
+                        client.set_temperature(0.0);
+                        client.set_max_tokens(256);
+                        Ok(client)
+                    }),
+                ));
+                let _ = room.recover_interrupted();
+                room
+            })
+            .await;
+        Ok(room.clone())
     }
 
     /// Resolve SQLite storage for agent registry lookups, falling back to the

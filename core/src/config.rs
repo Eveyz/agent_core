@@ -389,6 +389,11 @@ pub struct Config {
     /// Unset uses the Channel lead's model, then `default_model`.
     #[serde(default)]
     pub coordinator_model: Option<String>,
+    /// Optional hard cap on cumulative tokens spent in a single Run.
+    /// When reached (`Some(n)` with `n > 0`), the runtime stops cleanly before
+    /// starting another model turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_run_tokens: Option<u64>,
 }
 
 impl Config {
@@ -502,6 +507,7 @@ impl Config {
             btw_model: None,
             learn_model: None,
             coordinator_model: None,
+            max_run_tokens: None,
         })
     }
 
@@ -754,6 +760,7 @@ pub fn default_scaffold_config() -> Config {
         btw_model: None,
         learn_model: None,
         coordinator_model: None,
+        max_run_tokens: None,
     };
     config.rebuild_models();
     config
@@ -830,6 +837,28 @@ model_id = "m"
         let (cfg, _) = load_or_init_default(Some(&path)).unwrap();
         assert_eq!(cfg.default_model, "p/m");
         assert!(cfg.models.contains_key("p/m"));
+        assert_eq!(cfg.max_run_tokens, None);
+    }
+
+    #[test]
+    fn load_or_init_default_parses_max_run_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let content = r#"
+default_model = "p/m"
+max_run_tokens = 250000
+
+[providers.p]
+name = "p"
+base_url = "http://localhost"
+api_key = "k"
+
+[providers.p.models.m]
+model_id = "m"
+"#;
+        std::fs::write(&path, content).unwrap();
+        let (cfg, _) = load_or_init_default(Some(&path)).unwrap();
+        assert_eq!(cfg.max_run_tokens, Some(250_000));
     }
 }
 

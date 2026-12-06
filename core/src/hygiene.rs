@@ -215,7 +215,6 @@ pub fn truncate_thinking_in_content(content: &str) -> Option<String> {
         } else {
             result.push_str(THINKING_OPEN);
             result.push_str(&truncate_thinking_body(rest));
-            modified = true;
             return Some(result);
         }
     }

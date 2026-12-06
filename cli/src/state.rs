@@ -21,6 +21,7 @@ pub struct CliState {
     /// Currently active Run ID (for cancel/steer commands).
     pub current_run_id: Option<String>,
     /// Cancel token for the current Run.
+    #[allow(dead_code)]
     pub cancel_token: Option<CancellationToken>,
     /// Shared todo list.
     pub todo_list: Arc<Mutex<TodoList>>,

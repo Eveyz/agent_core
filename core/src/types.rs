@@ -744,7 +744,7 @@ mod tests {
         match &events[5] {
             AgentEvent::SubagentEnd {
                 subagent_id,
-                role_name,
+                role_name: _,
                 success,
                 iterations_used,
             } => {

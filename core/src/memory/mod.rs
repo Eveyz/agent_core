@@ -32,6 +32,11 @@ pub use self::recall_gate::{
     RECALL_HINT, RecallIntent, format_recall_results, intent_for_mode, route_recall_intent,
 };
 pub use self::salience::{MemoryCategory, SalienceConfig, SalienceScorer, ScoredRecord};
+
+/// Maximum number of vectors buffered in the brute-force HNSW fallback pool
+/// before folding them back into the HNSW graph via `rebuild_in_place`.
+pub const HNSW_AUTO_REBUILD_THRESHOLD: usize = 64;
+
 pub struct MemoryManager {
     core: CoreMemory,
     recall: RecallMemory,
@@ -245,10 +250,7 @@ impl MemoryManager {
         Self::build_hnsw_from(&self.recall.storage())
     }
 
-    /// Same as `build_hnsw` but takes a `&Storage` directly — use this when
-    /// you have a Storage handle and want to build without holding the
-    /// `MemoryManager` lock.
-    pub fn build_hnsw_from(storage: &Storage) -> Result<HNSWIndex> {
+    fn load_recall_embeddings(storage: &Storage) -> Result<Vec<(String, Vec<f32>)>> {
         use crate::memory::embedding::bytes_to_embedding;
         use crate::memory::hnsw::normalize_embedding;
         let db = storage.conn();
@@ -270,6 +272,14 @@ impl MemoryManager {
             .collect();
         drop(stmt);
         drop(db);
+        Ok(records)
+    }
+
+    /// Same as `build_hnsw` but takes a `&Storage` directly — use this when
+    /// you have a Storage handle and want to build without holding the
+    /// `MemoryManager` lock.
+    pub fn build_hnsw_from(storage: &Storage) -> Result<HNSWIndex> {
+        let records = Self::load_recall_embeddings(storage)?;
         HNSWIndex::from_records(records)
     }
 
@@ -343,12 +353,23 @@ impl MemoryManager {
             let _ = bm25.insert(&id, content);
         }
 
-        // Sync to HNSW index if enabled (fallback pool for immutable index)
+        // Sync to HNSW index if enabled (fallback pool for immutable index,
+        // auto-rebuilt in place once it reaches HNSW_AUTO_REBUILD_THRESHOLD).
         if let Some(ref hnsw) = self.hnsw
             && !embedding.is_empty()
         {
             let normalized = hnsw::normalize_embedding(&embedding);
             hnsw.add_fallback(id.clone(), normalized);
+            if hnsw.fallback_count() >= HNSW_AUTO_REBUILD_THRESHOLD {
+                match Self::load_recall_embeddings(&self.recall.storage()) {
+                    Ok(records) => {
+                        hnsw.rebuild_in_place(records);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "HNSW auto-rebuild failed; retaining fallback pool");
+                    }
+                }
+            }
         }
 
         // Track insertion order for eviction
@@ -1069,6 +1090,44 @@ mod tests {
 
         let hnsw_hits = memory.hnsw().unwrap().search(&sentinel, 5);
         assert!(hnsw_hits.contains(&id));
+    }
+
+    #[test]
+    fn test_hnsw_auto_rebuilds_when_fallback_reaches_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hnsw_autorebuild.db");
+        let mut memory =
+            MemoryManager::new(db_path.to_str().unwrap(), "BAAI/bge-small-en-v1.5", 2000, None)
+                .unwrap();
+        memory.set_hnsw(HNSWIndex::new());
+
+        let mut last_id = String::new();
+        let mut last_vec = [0.0_f32; 4];
+        for i in 0..HNSW_AUTO_REBUILD_THRESHOLD {
+            let angle = (i as f32) * 0.05;
+            let emb = [angle.cos(), angle.sin(), 0.1_f32, 0.0_f32];
+            last_id = memory
+                .store_conversation_for_session_precomputed(
+                    "sess-rebuild",
+                    "user",
+                    &format!("record {i}"),
+                    Some(&emb),
+                )
+                .unwrap();
+            last_vec = emb;
+        }
+
+        let hnsw = memory.hnsw().unwrap();
+        assert_eq!(
+            hnsw.fallback_count(),
+            0,
+            "fallback pool should be folded into the HNSW graph at threshold"
+        );
+        let hits = hnsw.search(&last_vec, 5);
+        assert!(
+            hits.contains(&last_id),
+            "rebuilt HNSW graph should still return newly folded records"
+        );
     }
 }
 pub mod diff_preference;

@@ -23,6 +23,7 @@ export function ChannelSettingsModal({
 }) {
   const [title, setTitle] = useState(channel.title);
   const [instructions, setInstructions] = useState(channel.instructions);
+  const [workspaceMode, setWorkspaceMode] = useState<"isolated" | "project">("isolated");
   const [artifacts, setArtifacts] = useState<ChannelArtifact[]>([]);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,7 +77,35 @@ export function ChannelSettingsModal({
   useEffect(() => {
     if (!isOpen) return;
     void loadArtifacts();
-  }, [isOpen, loadArtifacts]);
+    void invoke<string>("get_channel_workspace_mode", { channelId: channel.id })
+      .then((mode) => {
+        setWorkspaceMode(mode === "project" ? "project" : "isolated");
+      })
+      .catch(() => undefined);
+  }, [channel.id, isOpen, loadArtifacts]);
+
+  const changeWorkspaceMode = useCallback(
+    async (mode: "isolated" | "project") => {
+      setError(null);
+      setStatus(null);
+      try {
+        const saved = await invoke<string>("set_channel_workspace_mode", {
+          channelId: channel.id,
+          mode,
+        });
+        const resolved = saved === "project" ? "project" : "isolated";
+        setWorkspaceMode(resolved);
+        setStatus(
+          resolved === "project"
+            ? "Workspace bound directly to project directory (protected by async read/write leases)."
+            : "Workspace isolated to dedicated channel scratch directory.",
+        );
+      } catch (reason) {
+        setError(String(reason));
+      }
+    },
+    [channel.id],
+  );
 
   const agentsById = useMemo(
     () => new Map(agents.map((agent) => [agent.id, agent])),
@@ -336,6 +365,26 @@ export function ChannelSettingsModal({
             </div>
           </section>
         </div>
+
+        {channel.project_id && channel.project_id !== "__adhoc_chat__" && (
+          <div className="channel-workspace-mode">
+            <label className="new-project-label" htmlFor="channel-workspace-mode-select">
+              Execution Workspace
+            </label>
+            <select
+              id="channel-workspace-mode-select"
+              className="dialog-input"
+              value={workspaceMode}
+              onChange={(event) =>
+                void changeWorkspaceMode(event.target.value === "project" ? "project" : "isolated")
+              }
+              disabled={saving}
+            >
+              <option value="isolated">Isolated channel sandbox (Apply Back manually)</option>
+              <option value="project">Direct project directory (shared live workspace)</option>
+            </select>
+          </div>
+        )}
 
         <label className="new-project-label">Artifacts</label>
         <div className="channel-artifact-actions">

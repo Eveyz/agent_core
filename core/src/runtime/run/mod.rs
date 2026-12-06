@@ -155,6 +155,10 @@ pub struct Run {
 
     // ── Configuration ─────────────────────────────────────────────
     max_iterations: usize,
+    /// Optional hard cap on cumulative tokens spent in this Run (`None` = unlimited).
+    max_run_tokens: Option<u64>,
+    /// Cumulative tokens consumed across completed model turns in this Run.
+    run_tokens_used: u64,
     /// Working directory for this Run. When set, tools that don't specify
     /// an explicit working_dir will execute here instead of the process CWD.
     /// Used for worktree isolation — each concurrent Run can work in its own
@@ -267,6 +271,7 @@ impl Run {
         let identity = brain.identity_text();
         let max_context_tokens = model_config.max_context_tokens;
         let max_iterations = model_config.max_iterations;
+        let max_run_tokens = brain.config.max_run_tokens.filter(|&limit| limit > 0);
 
         // Build the supervisor BEFORE the registry so we can inject it
         // into the ShellTool. The supervisor is owned by the Run and
@@ -452,6 +457,8 @@ impl Run {
             working_dir,
             mode,
             max_iterations,
+            max_run_tokens,
+            run_tokens_used: 0,
             last_prefix_fingerprint,
             cache_metrics: CacheMetrics::default(),
             last_turn_end_time: None,
@@ -538,11 +545,6 @@ impl Run {
     /// potentially large model window would add latency without new data.
     pub(crate) fn refresh_context_usage_snapshot(&self) {
         *self.usage_snapshot.write() = self.context.usage_snapshot();
-    }
-
-    /// Todo / plan store for this Run's session.
-    pub(crate) fn session_plan_store(&self) -> Arc<crate::todo::SessionPlanStore> {
-        self.brain.todo_lists.clone()
     }
 
     /// Active plan items for this session (detached snapshot for read-only sync).
@@ -738,6 +740,40 @@ fn build_iteration_limit_summary(context: &Context, max_iterations: usize) -> St
 
     msg
 }
+
+pub(super) fn estimate_turn_tokens(
+    cache_usage: &crate::types::CacheUsage,
+    context_tokens: usize,
+    text: &str,
+    thinking: &str,
+    tool_calls: &[crate::types::ToolCall],
+) -> u64 {
+    let input_tokens = if cache_usage.total() > 0 {
+        cache_usage.total()
+    } else {
+        context_tokens as u64
+    };
+    let mut output_tokens = ((text.len() + thinking.len()) / 4) as u64;
+    for tc in tool_calls {
+        output_tokens = output_tokens
+            .saturating_add(((tc.function.name.len() + tc.function.arguments.len()) / 4) as u64)
+            .saturating_add(10);
+    }
+    input_tokens.saturating_add(output_tokens)
+}
+
+pub(super) fn build_token_budget_summary(context: &Context, used: u64, budget: u64) -> String {
+    let messages = context.messages();
+    let user_request = messages
+        .iter()
+        .rfind(|m| m.role == Role::User)
+        .map(|m| m.content.as_deref().unwrap_or(""))
+        .unwrap_or("your request");
+    format!(
+        "Reached the per-run token budget ({used} / {budget} tokens) while working on: \"{user_request}\". \
+         Raise `max_run_tokens` in config.toml or break the task into smaller steps."
+    )
+}
 pub type ScopedToolFactory =
     Arc<dyn Fn(&mut ToolRegistry, CancellationToken, RunId) -> Option<String> + Send + Sync>;
 
@@ -762,5 +798,33 @@ mod recovery_init_tests {
         cfg.max_tokens = None;
         let ctx_default = initial_recovery_context(&cfg);
         assert_eq!(ctx_default.max_tokens, 8_192);
+    }
+
+    #[test]
+    fn estimate_turn_tokens_prefers_provider_usage_and_counts_output() {
+        let usage = crate::types::CacheUsage {
+            hit_tokens: 1_000,
+            miss_tokens: 500,
+        };
+        let total = estimate_turn_tokens(&usage, 9_999, "12345678", "1234", &[]);
+        assert_eq!(total, 1_503);
+
+        let fallback = estimate_turn_tokens(
+            &crate::types::CacheUsage::default(),
+            400,
+            "12345678",
+            "",
+            &[],
+        );
+        assert_eq!(fallback, 402);
+    }
+
+    #[test]
+    fn token_budget_summary_reports_used_and_limit() {
+        let mut ctx = Context::new("sys", 8_192);
+        ctx.add(Message::user("refactor the parser"));
+        let msg = build_token_budget_summary(&ctx, 12_500, 10_000);
+        assert!(msg.contains("12500 / 10000 tokens"));
+        assert!(msg.contains("refactor the parser"));
     }
 }

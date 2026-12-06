@@ -66,3 +66,27 @@
 - **`cd app && npx tsc --noEmit && npm test`**: **0 TS errors**, **34/34 test files (236/236 tests) passed** in 2.55s
 - **`cd app && npm run build`**: Production Vite bundle succeeded in 3.50s
 - **`./evals/run_contract.sh`**: **10/10 (`pass@1=100%`, `harness_fail_rate=0%`, `p50=603ms`, `p90=3459ms`)**
+
+---
+
+## 6. Wave 2: Production Hardening, Gateway API, Tauri Decomposition & Zero-Warning Workspace
+
+1. **Gateway Multi-Agent Channels HTTP API** (`gateway/src/channels.rs`, `gateway/src/state.rs`, `gateway/src/lib.rs`)
+   - Wired `ChannelRoom` + `ChannelDriver` + `ModelIntentClassifier` + `WorkspaceLeaseManager` into `agverse-gateway` using lock-free `brain_snapshot`.
+   - Exposed 6 authenticated REST endpoints: `GET/POST /v1/channels`, `GET /v1/channels/{id}`, `POST /v1/channels/{id}/messages`, `POST /v1/channels/{id}/stop`, `GET /v1/channels/{id}/board`, and `PUT /v1/channels/{id}/workspace-mode`, covered by an end-to-end Axum router roundtrip test.
+2. **Desktop Channel Workspace Mode UI** (`app/src/components/ui/ChannelSettingsModal.tsx`, `app/src-tauri/src/channel_commands.rs`)
+   - Added `get_channel_workspace_mode` IPC command and an **Execution Workspace** selector (`isolated` vs `project`) in `ChannelSettingsModal` for project-linked channels.
+3. **Core Harness Hardening** (`core/src/runtime/file_ledger.rs`, `core/src/memory/hnsw.rs`, `core/src/memory/mod.rs`, `core/src/config.rs`, `core/src/runtime/run/{mod,lifecycle,turn}.rs`)
+   - Fixed `FileLedger::extract_path_arg` to inspect `file_path` as well as `path` so `edit` tool mutations are accurately tracked in rolling summaries.
+   - Added `HNSWIndex::rebuild_in_place()` and automatic in-place HNSW rebuild in `MemoryManager` when the brute-force fallback pool reaches `HNSW_AUTO_REBUILD_THRESHOLD` (64).
+   - Added optional `max_run_tokens: Option<u64>` hard budget guard on `Config` and `Run` (accumulates provider usage with context-size fallback, prevents premature-final nudges once over budget, and stops cleanly with a `token_budget_exceeded` notice before starting another turn).
+4. **Tauri Backend Modularization & Zero-Warning Workspace** (`app/src-tauri/src/channel_commands.rs`, `app/src-tauri/src/lib.rs`, `core/`, `cli/`, `app/src-tauri/src/preview/`)
+   - Extracted ~1,320 lines of Custom Agent CRUD, Agent Conversation, Channel, RoomBoard, WorkspaceMode, and Swarm Tauri commands + `AppDriveExecutor`/`TauriChannelEventSink` out of `app/src-tauri/src/lib.rs` into `app/src-tauri/src/channel_commands.rs` (shrinking `lib.rs` from ~4,650 to ~3,337 lines).
+   - Eliminated all compiler warnings across all 4 workspace crates (`agent_core`, `agverse-gateway`, `agent-cli`, `app`) — `cargo check --workspace --tests` now finishes with **0 errors and 0 warnings**.
+
+### Wave 2 Verification Results
+
+- **`cargo check --workspace --tests`**: Passed (**0 errors, 0 warnings**)
+- **`cargo test --workspace --lib --bins` + `core/tests`**: **1,033 Rust tests passed, 0 failed** (`agent_core` 962 lib + 28 integration, `app` 23, `agent-cli` 17, `agverse-gateway` 3)
+- **`cd app && npx tsc --noEmit && npm test && npm run build`**: **0 TS errors**, **34/34 active test files (236/236 tests) passed**, Vite production bundle built in 3.50s
+- **`./evals/run_contract.sh`**: **10/10 (`pass@1=100%`, `harness_fail=0%`, `p50=636ms`, `p90=3482ms`)**

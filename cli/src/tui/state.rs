@@ -37,6 +37,7 @@ impl CachedBlock {
         }
     }
 
+    #[allow(dead_code)]
     pub fn separator(label: &str) -> Self {
         Self {
             kind: BlockKind::Separator(label.to_string()),
@@ -144,6 +145,7 @@ pub enum ModalState {
     SessionList {
         sessions: Vec<(String, String)>, // (id, display line)
         selected: usize,
+        #[allow(dead_code)]
         filter: String,
     },
     Help,
@@ -168,6 +170,7 @@ pub const APPROVAL_CHOICES: &[(&str, &str)] = &[
     ("5", "Allow always"),
 ];
 
+#[allow(dead_code)]
 pub fn approval_choice_for_index(idx: usize) -> ApprovalChoice {
     crate::commands::approval_from_choice_key(
         APPROVAL_CHOICES[idx.min(APPROVAL_CHOICES.len() - 1)].0,
@@ -242,6 +245,7 @@ pub struct AppState {
 
     // ── Lifecycle ───────────────────────────────────────────────────
     pub should_quit: bool,
+    #[allow(dead_code)]
     pub quit_confirm_armed: bool,
     pub agent_running: bool,
 
@@ -277,6 +281,7 @@ pub struct AppState {
     // ── Block focus / expand ────────────────────────────────────────
     pub focused_block_id: Option<u64>,
     pub thought_expanded: bool,
+    #[allow(dead_code)]
     pub tool_expanded: HashSet<u64>,
     next_block_id: u64,
 
@@ -571,6 +576,7 @@ impl AppState {
         };
     }
 
+    #[allow(dead_code)]
     pub fn open_model_picker(&mut self, models: Vec<String>, current: String) {
         self.modal = ModalState::ModelPicker {
             models,
@@ -580,6 +586,7 @@ impl AppState {
         };
     }
 
+    #[allow(dead_code)]
     pub fn open_model_form(&mut self) {
         self.modal = ModalState::ModelForm {
             provider: String::new(),
@@ -715,6 +722,7 @@ impl AppState {
         self.focused_block_id = Some(prev);
     }
 
+    #[allow(dead_code)]
     pub fn toggle_focused_tool_expand(&mut self) {
         if let Some(id) = self.focused_block_id {
             if self.tool_expanded.contains(&id) {
@@ -900,7 +908,7 @@ impl AppState {
             RunEvent::ToolPreparing { .. } => {}
             RunEvent::ToolStarted {
                 subagent_id,
-                call_id,
+                call_id: _,
                 name,
                 args,
             } => {

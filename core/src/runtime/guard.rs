@@ -371,7 +371,7 @@ mod tests {
             Err(())?; // early return — guard drops without complete()
             Ok(())
         }
-        let _ = might_fail(counter.clone());
+        let _ = might_fail(c);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 

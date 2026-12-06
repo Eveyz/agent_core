@@ -72,40 +72,7 @@ pub fn register_subagent_tools(
     registry.register(Box::new(SubagentTranscriptTool::default()));
 }
 
-/// Re-wire `subagent`/`subagents` tools in `registry` so that any spawn from
-/// this registry propagates cancellation and process isolation.
-///
-/// Use at any agent-level execution boundary to fix up the Brain-built
-/// registry (which is constructed with `None, None` for the meta tools,
-/// because `Brain::build_tool_registry` doesn't have a `CancellationToken`
-/// or `ProcessSupervisor` of its own — the boundary — Run, WorkflowNode,
-/// Standalone — owns one and must inject it).
-///
-/// `parent_depth` is the recursion depth of the agent owning `registry`;
-/// spawn calls inside it will become depth `parent_depth + 1`.
-pub(crate) fn re_wire_subagent_tools(
-    registry: &mut ToolRegistry,
-    model_config: ModelConfig,
-    session_mgr: Option<Arc<SessionManager>>,
-    permission_config: PermissionConfig,
-    supervisor: Option<Arc<Mutex<crate::runtime::supervisor::ProcessSupervisor>>>,
-    cancel_token: Option<tokio_util::sync::CancellationToken>,
-    parent_depth: u8,
-) {
-    re_wire_subagent_tools_with_skills(
-        registry,
-        model_config,
-        session_mgr,
-        permission_config,
-        supervisor,
-        cancel_token,
-        parent_depth,
-        None,
-        ApprovalRouting::LegacyScoped,
-        None,
-    );
-}
-
+/// How subagent approval prompts route back to the caller.
 #[derive(Clone)]
 pub enum ApprovalRouting {
     Run(crate::runtime::ApprovalResolver),
@@ -114,8 +81,8 @@ pub enum ApprovalRouting {
     LegacyScoped,
 }
 
-/// Like [`re_wire_subagent_tools`], but also wires a shared [`SkillManager`]
-/// so spawned subagents inherit parent session actives.
+/// Replace placeholder subagent tools on `registry` with supervised,
+/// cancel-aware, skill-sharing instances.
 pub(crate) fn re_wire_subagent_tools_with_skills(
     registry: &mut ToolRegistry,
     model_config: ModelConfig,

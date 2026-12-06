@@ -4,7 +4,7 @@
 
 | Surface | Binary / app | What it is |
 | -------- | ------------ | ---------- |
-| **Desktop** | Agverse (Tauri + React) | Full GUI with streaming chat, saved agents, swarms, skills, workflows |
+| **Desktop** | Agverse (Tauri + React) | Full GUI with streaming chat, saved agents, multi-agent channels, skills, workflows |
 | **CLI** | `ageverse` | Interactive REPL |
 | **TUI** | `ageverse --tui` | Full-screen terminal UI |
 | **Gateway** | `agverse-gateway` | Remote HTTP control plane (Axum) |
@@ -19,13 +19,13 @@ Repo name: **`agent_core`**. Shared library crate: `agent_core`. CLI package: `a
 
 Most agent CLIs glue a chat UI to an HTTP client. Agverse treats the **model window as an engineered artifact**:
 
-- **KV-cache–aware prompts** — frozen system prefix, trailing per-turn injection, cache hit/miss telemetry
-- **Dual-track history** — lean model window vs full UI/persistence transcript
-- **Layered memory** — Core / Recall / Archival + `~/.agverse/agverse.md`
+- **KV-cache–aware prompts** — frozen system prefix, trailing per-turn injection, cache hit/miss telemetry, optional per-run `max_run_tokens` budget guard
+- **Dual-track history** — lean model window vs full UI/persistence transcript, with resilient JSON compaction and multi-step ping-pong doom-loop detection
+- **Layered memory** — Core / Recall (BM25 + auto-rebuilding HNSW) / Archival + `~/.agverse/agverse.md`
 - **Permission policy** — sandbox → modes → rules; five-tier human approvals
-- **Durable runs** — crash-friendly sessions, SQLite memory, append-only run logs
+- **Durable runs** — crash-friendly sessions, SQLite WAL memory, append-only run logs
 - **MCP & skills** — remote tools + on-disk skill packs with live refresh
-- **Saved agents & swarms** — durable in-app messaging between named agents; a swarm binds one execution workspace for the run, not the chat session's cwd
+- **Multi-agent channels** — Grok-Bots-style shared rooms with context-aware routing, native `handoff_to` / `pass_turn` / `update_room_board` tools, shared Room Board, parallel read-only speaker waves, live mid-run human steering, and isolated or direct-project workspace modes
 - **Workflows** — agent-driven durable workflows and `@workflow` mentions
 - **Eval harness** — contract / golden suites + Harbor adapter
 
@@ -51,6 +51,8 @@ Minimal config:
 
 ```toml
 default_model = "deepseek"
+# Optional hard token cap per Run:
+# max_run_tokens = 250000
 
 [models.deepseek]
 base_url = "https://api.deepseek.com/v1"
@@ -118,16 +120,19 @@ See [`gateway/README.md`](gateway/README.md).
 
 ---
 
-## Agents and swarms
+## Multi-agent channels & workspaces
 
-The desktop **Agents** page is a contact list of saved agents. A conversation is history. A **swarm** is a bounded coordination run: one root agent, a goal, message/turn/hop budgets, and a workspace that is bound when the swarm starts and does not change for the life of the run.
+Saved agents collaborate inside shared **Channels** driven by the core-owned `ChannelDriver` (available from both the Desktop GUI and `agverse-gateway`'s `/v1/channels` HTTP API):
 
-| Swarm | Execution workspace |
-| ----- | ------------------- |
-| Project | The project's canonical directory. Only one non-terminal swarm may occupy a given path. |
-| Ad hoc | Managed scratch under `~/.agverse/swarms/<run_id>/workspace` |
+- **Native collaboration tools**: Channel agents invoke `handoff_to(target_agent, task, artifacts)` to pass explicit objectives with visible delegation cards, `pass_turn(reason)` to stay silent cleanly when another teammate already covered the point, and `update_room_board(...)` to maintain shared decisions, open questions, notes, and artifact pointers.
+- **Parallel read-only waves**: Read-only teammates run concurrently (up to 3 in parallel per wave) while write-capable agents serialize safely through a zero-polling async `WorkspaceLeaseManager` (`tokio::sync::RwLock` per canonical path).
+- **Context-aware routing & live steering**: An invisible coordinator routes based on recent dialogue snippets, respects `@Name` mentions and `Ask everyone`, and surfaces mid-run human interjections into the next speaker's trailing turn context without invalidating the KV-cache system prefix.
+- **Workspace modes**: Each project-linked channel can run in **`isolated`** mode (a dedicated channel scratch workspace with explicit Apply-back to the project) or **`project`** mode (direct edits in the linked project directory under the per-path async workspace lease).
 
-Turns execute only after they hold a workspace lease. Agents whose tools are only `read_file` / `grep` / `glob` may run in parallel; anything else (inherit-all tools, skills, or unknown names) waits for exclusive write access. Cancelling a swarm waits for in-flight turns and unblocks lock waiters. The lock covers swarm execution only — not ordinary chat, the editor, or your shell.
+| Channel workspace mode | Execution directory |
+| ---------------------- | ------------------- |
+| `isolated` (default) | `~/.agverse/channels/<channel_id>/workspace` (import files in, apply changes back when ready) |
+| `project` | The linked project's canonical directory (read-parallel, write-exclusive via `WorkspaceLeaseManager`) |
 
 ---
 

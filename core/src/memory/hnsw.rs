@@ -91,6 +91,23 @@ impl HNSWIndex {
             .len()
     }
 
+    /// Atomically rebuild the immutable HNSW graph from fresh normalized `(id, embedding)`
+    /// records and clear the brute-force fallback pool.
+    pub fn rebuild_in_place(&self, records: Vec<(String, Vec<f32>)>) {
+        let points: Vec<NormalizedEmbedding> = records
+            .iter()
+            .map(|(_, emb)| NormalizedEmbedding(normalize_embedding(emb)))
+            .collect();
+        let values: Vec<String> = records.into_iter().map(|(id, _)| id).collect();
+        let builder = Builder::default().ef_search(150);
+        let new_map = builder.build(points, values);
+        *self.map.write().expect("HNSW map lock poisoned") = new_map;
+        self.fallback
+            .write()
+            .expect("HNSW fallback lock poisoned")
+            .clear();
+    }
+
     /// Search for the top_k nearest neighbors to the query embedding.
     /// Merges HNSW results with brute-force fallback results by distance before truncation.
     pub fn search(&self, query: &[f32], top_k: usize) -> Vec<String> {
@@ -157,6 +174,22 @@ mod tests {
         let index = HNSWIndex::new();
         let results = index.search(&[1.0f32; 4], 5);
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn rebuild_in_place_folds_fallback_and_clears_pool() {
+        let index = HNSWIndex::new();
+        index.add_fallback("a".into(), normalize_embedding(&[1.0, 0.0, 0.0, 0.0]));
+        index.add_fallback("b".into(), normalize_embedding(&[0.0, 1.0, 0.0, 0.0]));
+        assert_eq!(index.fallback_count(), 2);
+
+        index.rebuild_in_place(vec![
+            ("a".into(), vec![1.0, 0.0, 0.0, 0.0]),
+            ("b".into(), vec![0.0, 1.0, 0.0, 0.0]),
+        ]);
+        assert_eq!(index.fallback_count(), 0);
+        let top = index.search(&[0.95, 0.05, 0.0, 0.0], 1);
+        assert_eq!(top, vec!["a".to_string()]);
     }
 
     #[test]

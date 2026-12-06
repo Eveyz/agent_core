@@ -218,9 +218,13 @@ impl Run {
 
             match self.run_turn(turn_index).await {
                 Ok(TurnOutcome::Final(text)) => {
+                    let over_token_budget = self
+                        .max_run_tokens
+                        .is_some_and(|limit| self.run_tokens_used >= limit);
                     // Soft autopilot: block premature Final while Execute/Verify
-                    // still has incomplete steps (goal-pinned or not).
-                    if self.should_block_premature_final() {
+                    // still has incomplete steps (goal-pinned or not), unless the
+                    // per-run token budget is already exhausted.
+                    if !over_token_budget && self.should_block_premature_final() {
                         self.execution.note_final_blocked();
                         self.goal_continue_nudges = self.goal_continue_nudges.saturating_add(1);
                         let step = self
@@ -257,7 +261,24 @@ impl Run {
                     }
                     return Ok(text);
                 }
-                Ok(TurnOutcome::Continue) => {}
+                Ok(TurnOutcome::Continue) => {
+                    if let Some(budget) = self.max_run_tokens
+                        && self.run_tokens_used >= budget
+                    {
+                        let summary = super::build_token_budget_summary(
+                            &self.context,
+                            self.run_tokens_used,
+                            budget,
+                        );
+                        self.emit(RunEvent::Notice {
+                            code: "token_budget_exceeded".to_string(),
+                            severity: "warning".to_string(),
+                            recoverable: false,
+                            message: summary.clone(),
+                        });
+                        return Err(RunError::Failed(summary));
+                    }
+                }
                 Err(RunError::Cancelled) => return Err(RunError::Cancelled),
                 Err(RunError::Failed(e)) => return Err(RunError::Failed(e)),
             }

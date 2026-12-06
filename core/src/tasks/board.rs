@@ -336,7 +336,7 @@ mod tests {
     fn test_create_and_list() {
         let mut board = TaskBoard::new();
         let id1 = board.create("First task", "goal 1", vec![]);
-        let id2 = board.create("Second task", "goal 2", vec![id1.clone()]);
+        let _id2 = board.create("Second task", "goal 2", vec![id1.clone()]);
 
         assert_eq!(board.all_tasks().len(), 2);
         assert_eq!(board.ready_tasks().len(), 1);

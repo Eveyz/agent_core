@@ -116,6 +116,7 @@ pub enum PreviewEvent {
         revision: u64,
         paths: Vec<String>,
     },
+    #[allow(dead_code)]
     #[serde(rename = "log")]
     Log {
         v: u8,
@@ -123,6 +124,7 @@ pub enum PreviewEvent {
         stream: String,
         line: String,
     },
+    #[allow(dead_code)]
     #[serde(rename = "error")]
     Error {
         v: u8,
@@ -150,6 +152,7 @@ impl PreviewEvent {
         }
     }
 
+    #[allow(dead_code)]
     pub fn log(preview_id: Uuid, stream: &str, line: String) -> Self {
         Self::Log {
             v: 1,
@@ -159,6 +162,7 @@ impl PreviewEvent {
         }
     }
 
+    #[allow(dead_code)]
     pub fn error(preview_id: Uuid, code: &str, message: String) -> Self {
         Self::Error {
             v: 1,

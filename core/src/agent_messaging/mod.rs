@@ -970,67 +970,6 @@ fn transition(
     }
 }
 
-fn open_conversation_tx(
-    tx: &Transaction<'_>,
-    agent: &agent_registry::AgentDef,
-    project_id: &str,
-) -> Result<AgentConversation> {
-    if let Some(existing) = conversation_by_agent_project(tx, &agent.id, project_id)? {
-        return Ok(existing);
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let now = Utc::now().to_rfc3339();
-    let cwd = if project_id.is_empty() || project_id == "__adhoc_chat__" {
-        String::new()
-    } else {
-        tx.query_row(
-            "SELECT path FROM projects WHERE id = ?1",
-            params![project_id],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?
-        .with_context(|| format!("project '{project_id}' not found"))?
-    };
-    tx.execute(
-        "INSERT INTO sessions
-         (id, title, start_time, message_count, prompt_count, cwd, model_used,
-          parent_session_id, session_type, project_id, mode, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, '', 'agent', ?6, 'build', ?3, ?3)",
-        params![session_id, agent.name, now, cwd, agent.model, project_id],
-    )?;
-    tx.execute(
-        "INSERT INTO agent_conversations
-         (id, agent_id, project_id, session_id, unread_count, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
-        params![id, agent.id, project_id, session_id, now],
-    )?;
-    Ok(AgentConversation {
-        id,
-        agent_id: agent.id.clone(),
-        project_id: project_id.to_string(),
-        session_id,
-        unread_count: 0,
-        created_at: now.clone(),
-        updated_at: now,
-    })
-}
-
-fn conversation_by_agent_project(
-    db: &rusqlite::Connection,
-    agent_id: &str,
-    project_id: &str,
-) -> Result<Option<AgentConversation>> {
-    db.query_row(
-        "SELECT id, agent_id, project_id, session_id, unread_count, created_at, updated_at
-         FROM agent_conversations WHERE agent_id = ?1 AND project_id = ?2",
-        params![agent_id, project_id],
-        conversation_from_row,
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
 fn conversation_by_id(
     db: &rusqlite::Connection,
     conversation_id: &str,

@@ -12,6 +12,7 @@ use std::time::Instant;
 pub struct LayoutAreas {
     pub status: Rect,
     pub main: Rect,
+    #[allow(dead_code)]
     pub dropdown: Rect,
     pub input: Rect,
 }

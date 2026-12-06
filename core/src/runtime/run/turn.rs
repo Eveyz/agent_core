@@ -148,6 +148,16 @@ impl Run {
             });
         }
 
+        // Accumulate cumulative run tokens for optional hard budget enforcement.
+        let turn_tokens = super::estimate_turn_tokens(
+            &cache_usage,
+            self.context.current_token_count(),
+            &text,
+            &thinking,
+            &tool_calls,
+        );
+        self.run_tokens_used = self.run_tokens_used.saturating_add(turn_tokens);
+
         // Stage: Dispatch
         if tool_calls.is_empty() {
             if let Some(required_tool) = self.required_tool.clone() {

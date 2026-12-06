@@ -1,10 +1,14 @@
-use anyhow::{Result, bail};
+use anyhow::Result;
+#[cfg(not(feature = "embeddings"))]
+use anyhow::bail;
+#[cfg(feature = "embeddings")]
 use parking_lot::Mutex;
 
 #[cfg(feature = "embeddings")]
 use fastembed::{InitOptions, TextEmbedding};
 
 pub struct EmbeddingModel {
+    #[cfg(feature = "embeddings")]
     model_name: String,
     #[cfg(feature = "embeddings")]
     inner: Mutex<Option<TextEmbedding>>,
@@ -12,7 +16,10 @@ pub struct EmbeddingModel {
 
 impl EmbeddingModel {
     pub fn new(model_name: &str) -> Result<Self> {
+        #[cfg(not(feature = "embeddings"))]
+        let _ = model_name;
         Ok(Self {
+            #[cfg(feature = "embeddings")]
             model_name: model_name.to_string(),
             #[cfg(feature = "embeddings")]
             inner: Mutex::new(None),

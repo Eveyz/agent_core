@@ -241,6 +241,7 @@ mod tests {
             btw_model: None,
             learn_model: None,
             coordinator_model: None,
+            max_run_tokens: None,
         };
         apply_isolated_overrides(&mut cfg);
         let mem = cfg.memory.as_ref().expect("memory config populated");

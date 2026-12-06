@@ -1,6 +1,5 @@
 //! Loopback preview gateway: static serving, reload WebSocket, framework proxy.
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,13 +13,11 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use futures::StreamExt;
 use mime_guess::from_path;
 use parking_lot::RwLock;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
-use tower::ServiceExt;
 
 use super::path_policy::{default_preview_csp, resolve_under_root, PathPolicyOptions};
 use super::types::PreviewMode;
@@ -40,7 +37,9 @@ pub struct GatewayState {
 }
 
 pub struct PreviewGateway {
+    #[allow(dead_code)]
     pub port: u16,
+    #[allow(dead_code)]
     pub token: String,
     pub url: String,
     cancel: CancellationToken,
@@ -94,10 +93,6 @@ impl PreviewGateway {
             cancel,
             shutdown_tx: Some(shutdown_tx),
         })
-    }
-
-    pub fn set_proxy_target(&self, _target: &str) {
-        // Updated via shared GatewayState in manager
     }
 
     pub async fn shutdown(mut self) {

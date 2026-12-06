@@ -126,7 +126,7 @@ pub fn spawn_run(
 
 /// Send a steer message to the active run (no-op if none active).
 pub async fn send_steer(cli: &Arc<TokioMutex<CliState>>, message: String) -> Option<String> {
-    let mut state = cli.lock().await;
+    let state = cli.lock().await;
     let run_id = state.current_run_id.clone()?;
     let steer_id = format!(
         "steer-{}",

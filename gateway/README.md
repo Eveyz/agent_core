@@ -49,6 +49,13 @@ Auth: `Authorization: Bearer <AGVERSE_API_KEY>` or HTTP Basic (key as username).
 | `GET` | `/v1/agents/{id}/artifacts` | List `artifacts/` |
 | `GET` | `/v1/agents/{id}/artifacts/download?path=` | Short-lived content URL |
 | `GET` | `/v1/agents/{id}/artifacts/content?path=` | Raw bytes |
+| `GET` | `/v1/channels` | List multi-agent channels (`?project_id=`) |
+| `POST` | `/v1/channels` | Create a multi-agent channel (`title`, `agent_ids`, `lead_agent_id`, `project_id`) |
+| `GET` | `/v1/channels/{id}` | Get channel snapshot (members, entries, active/queued runs, live turns) |
+| `POST` | `/v1/channels/{id}/messages` | Post a message / trigger `ChannelDriver` (`text`, `mentions`, `ask_everyone`) |
+| `POST` | `/v1/channels/{id}/stop` | Stop the active channel run |
+| `GET` | `/v1/channels/{id}/board` | Fetch the channel's shared `RoomBoard` |
+| `PUT` | `/v1/channels/{id}/workspace-mode` | Switch workspace mode (`"isolated"` \| `"project"`) |
 
 ## Create agent — workspace modes
 
