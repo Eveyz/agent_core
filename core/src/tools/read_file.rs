@@ -1,22 +1,20 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::Tool;
 
-/// Maximum file size we will open at all (1 MB). Larger files must be read
-/// in slices via offset/limit, never loaded whole.
-const MAX_FILE_SIZE_BYTES: u64 = 1_048_576;
+/// Maximum file size we will stream from (50 MB). Files larger than 1 MB are
+/// streamed line-by-line with `offset`/`limit` rather than loaded whole.
+const MAX_FILE_SIZE_BYTES: u64 = 50 * 1_048_576;
 
-/// Default number of lines returned when `limit` is omitted. Chosen so a typical
-/// single read lands well under the actively-read char cap (hygiene::policy,
-/// 24K) and the model can page forward with offset. See PLAN-0008.
+/// Default number of lines returned when `limit` is omitted.
 const MAX_LINES_DEFAULT: usize = 300;
 
-/// Hard cap on the returned string length (defends against pathological single
-/// lines, e.g. a 1 MB minified line). Aligns with the actively-read budget in
-/// hygiene::policy so the tool-layer cap and the hygiene cap agree.
-const MAX_OUTPUT_CHARS: usize = 24_000;
+/// Hard cap on the returned string length (~128 KB, aligned with
+/// `hygiene::policy::ACTIVE_READ_MAX_CHARS`).
+const MAX_OUTPUT_CHARS: usize = 128_000;
 
 use crate::util::floor_char_boundary;
 
@@ -35,7 +33,8 @@ The output is prefixed with a `[Lines X-Y in 'path']` range header and a \
 continuation hint when more lines remain. Each line is shown as \
 `<number>\\t<content>` — strip the leading `N\\t` prefix before using a line as \
 the `old_string` for the `edit` tool (edit matches the file's raw text, not the \
-line-numbered view). Refuses files larger than 1 MB and detects binary files."
+line-numbered view). Streams files up to 50 MB via offset/limit (output capped at 128 KB) \
+and detects binary files."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -83,58 +82,65 @@ line-numbered view). Refuses files larger than 1 MB and detects binary files."
             crate::paths::resolve_tool_path(path, session_id, prompt_id, working_dir);
         let resolved_path_str = resolved_path.to_string_lossy().to_string();
 
-        // 1. Size guard before opening — use tokio::fs for async I/O.
+        // 1. Size guard before opening — allow streaming large files up to 50 MB.
         let metadata = tokio::fs::metadata(&resolved_path)
             .await
             .with_context(|| format!("failed to stat file: {resolved_path_str}"))?;
-        if metadata.len() > MAX_FILE_SIZE_BYTES {
+        let total_bytes = metadata.len();
+        if total_bytes > MAX_FILE_SIZE_BYTES {
             bail!(
-                "File is too large ({} bytes > {} byte limit). Use `offset` and `limit` to read it in slices.",
-                metadata.len(),
+                "File is too large ({} bytes > {} byte limit). Use shell tools (e.g. head/tail/sed) to inspect slices.",
+                total_bytes,
                 MAX_FILE_SIZE_BYTES
             );
         }
 
-        // 2. Read entire file via tokio::fs to avoid blocking the async runtime.
-        let resolved_path_str_clone = resolved_path_str.clone();
-        let content = tokio::fs::read_to_string(&resolved_path)
+        // 2. Stream lines via BufReader so >1MB files never load whole into memory.
+        let file = tokio::fs::File::open(&resolved_path)
             .await
-            .with_context(|| format!("failed to read file: {resolved_path_str_clone}"))?;
-
-        // Binary probe: reject on NUL bytes.
-        if content.as_bytes().contains(&0u8) {
-            bail!(
-                "File appears to be binary (contains NUL bytes). read_file only handles text files."
-            );
-        }
+            .with_context(|| format!("failed to open file: {resolved_path_str}"))?;
+        let mut reader = BufReader::new(file);
 
         let mut out = String::new();
         let mut line_num: usize = 0;
         let mut collected: usize = 0;
         let mut last_emitted: usize = 0;
         let mut hit_char_cap = false;
+        let mut more_after = false;
+        let mut raw_line = Vec::new();
 
-        // Process lines from the already-read content
-        for line in content.lines() {
-            line_num += 1;
-
-            if line_num < offset {
-                continue;
-            }
-            if collected >= limit {
+        loop {
+            raw_line.clear();
+            let bytes_read = reader
+                .read_until(b'\n', &mut raw_line)
+                .await
+                .with_context(|| format!("failed to read file: {resolved_path_str}"))?;
+            if bytes_read == 0 {
                 break;
             }
 
+            // Binary probe: reject on NUL bytes.
+            if raw_line.contains(&0u8) {
+                bail!(
+                    "File appears to be binary (contains NUL bytes). read_file only handles text files."
+                );
+            }
+
+            let line_str = std::str::from_utf8(&raw_line)
+                .with_context(|| format!("failed to read file as UTF-8: {resolved_path_str}"))?;
+
+            line_num += 1;
+            if line_num < offset {
+                continue;
+            }
+
             // Strip the trailing newline so numbering is stable; we re-add it.
-            let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+            let trimmed = line_str.strip_suffix('\n').unwrap_or(line_str);
             let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
 
-            // Char-budget guard for pathological single lines / large slices.
+            // Char/byte-budget guard for pathological single lines / large slices.
             let numbered = format!("{:>6}\t{}\n", line_num, trimmed);
             if out.len() + numbered.len() > MAX_OUTPUT_CHARS {
-                // If nothing has been emitted yet, the current line alone
-                // exceeds the cap — emit a truncated prefix so the model still
-                // sees content and gets a continuation hint.
                 if out.is_empty() {
                     let prefix_len = format!("{:>6}\t", line_num).len();
                     let budget = MAX_OUTPUT_CHARS.saturating_sub(prefix_len + 1);
@@ -142,18 +148,25 @@ line-numbered view). Refuses files larger than 1 MB and detects binary files."
                     out.push_str(&format!("{:>6}\t{}\n", line_num, &trimmed[..end_byte]));
                     last_emitted = line_num;
                     collected += 1;
+                    more_after = !reader.fill_buf().await.unwrap_or(&[]).is_empty();
+                } else {
+                    more_after = true;
                 }
                 hit_char_cap = true;
                 break;
             }
+
             out.push_str(&numbered);
             last_emitted = line_num;
             collected += 1;
+
+            if collected >= limit {
+                more_after = !reader.fill_buf().await.unwrap_or(&[]).is_empty();
+                break;
+            }
         }
 
         let start = if line_num == 0 { 0 } else { offset };
-        // last_emitted is the actual last line written; fall back to start when
-        // the file had exactly one matching line (or hit a cap after one line).
         let end = if line_num == 0 {
             0
         } else if last_emitted >= start {
@@ -164,16 +177,15 @@ line-numbered view). Refuses files larger than 1 MB and detects binary files."
 
         // 3. Assemble header + continuation hint.
         let mut result = String::new();
-        result.push_str(&format!("[Lines {start}-{end} in '{path}']\n"));
+        if total_bytes > 1_048_576 {
+            result.push_str(&format!("[Lines {start}-{end} in '{path}' ({total_bytes} bytes)]\n"));
+        } else {
+            result.push_str(&format!("[Lines {start}-{end} in '{path}']\n"));
+        }
         result.push_str(&out);
 
-        // Continuation: more lines exist if we stopped because of `limit` or the
-        // char cap (not EOF). line_num reflects how far we actually scanned.
         let stopped_early = collected >= limit || hit_char_cap;
-        let more_after = line_num > end;
         if hit_char_cap {
-            // Char-cap hit (e.g. one enormous line): always surface a truncation
-            // marker. Point to the next line for continuation if more lines exist.
             let next = end + 1;
             if more_after {
                 result.push_str(&format!(
@@ -292,15 +304,63 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_oversize_file_without_reading() {
-        // Write a 2 MB file.
-        let p = write_tmp("huge.txt", &"x".repeat(2 * 1_048_576));
+        let dir = std::env::temp_dir().join("read_file_tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("over_50mb.txt");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(51 * 1_048_576).unwrap();
+
         let res = ReadFileTool
             .execute(json!({"path": p.to_string_lossy()}))
             .await;
         assert!(res.is_err());
         let msg = res.unwrap_err().to_string();
-        assert!(msg.contains("too large"));
-        assert!(msg.contains("offset"));
+        assert!(msg.contains("too large"), "msg={msg}");
+    }
+
+    #[tokio::test]
+    async fn reads_slice_from_over_1mb_file() {
+        use std::fmt::Write;
+        let mut content = String::with_capacity(2_300_000);
+        for i in 1..=25_000 {
+            writeln!(
+                &mut content,
+                "log_entry_{i:05}: payload=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            )
+            .unwrap();
+        }
+        assert!(content.len() > 2 * 1_048_576);
+        let p = write_tmp("spill_2mb.log", &content);
+
+        let out = ReadFileTool
+            .execute(json!({"path": p.to_string_lossy(), "offset": 100, "limit": 50}))
+            .await
+            .unwrap();
+        assert!(out.contains("[Lines 100-149 in"), "out={out}");
+        assert!(out.contains("   100\tlog_entry_00100:"));
+        assert!(out.contains("   149\tlog_entry_00149:"));
+        assert!(!out.contains("log_entry_00099:"));
+        assert!(!out.contains("log_entry_00150:"));
+        assert!(out.contains("Re-read with offset=150"));
+    }
+
+    #[tokio::test]
+    async fn reads_over_1mb_file_caps_output_at_128kb() {
+        use std::fmt::Write;
+        let pad = "x".repeat(250);
+        let mut content = String::with_capacity(1_500_000);
+        for i in 1..=5_500 {
+            writeln!(&mut content, "line_{i:04}_{pad}").unwrap();
+        }
+        assert!(content.len() > 1_048_576);
+        let p = write_tmp("cap_128kb.log", &content);
+
+        let out = ReadFileTool
+            .execute(json!({"path": p.to_string_lossy(), "offset": 1, "limit": 2000}))
+            .await
+            .unwrap();
+        assert!(out.len() <= MAX_OUTPUT_CHARS + 512, "len={}", out.len());
+        assert!(out.contains("Output truncated at"), "out_tail={}", &out[out.len().saturating_sub(200)..]);
     }
 
     #[tokio::test]

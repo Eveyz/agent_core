@@ -22,6 +22,8 @@ pub struct BootstrapOptions {
     pub enable_hooks: bool,
     /// Register DryRunHook — LLM runs, tools are vetoed.
     pub dry_run: bool,
+    /// Isolated mode: skip MCP servers, force Stateless memory & disable reflector.
+    pub isolated: bool,
 }
 
 impl Default for BootstrapOptions {
@@ -33,6 +35,7 @@ impl Default for BootstrapOptions {
             tool_mode: ToolExecutionMode::Parallel,
             enable_hooks: false,
             dry_run: false,
+            isolated: false,
         }
     }
 }
@@ -45,6 +48,10 @@ pub async fn bootstrap_runtime(opts: BootstrapOptions) -> anyhow::Result<CliStat
 
     if let Some(mode) = opts.permission {
         config.permissions.mode = mode;
+    }
+
+    if opts.isolated {
+        apply_isolated_overrides(&mut config);
     }
 
     let mut brain = Brain::from_config(config)?;
@@ -98,7 +105,11 @@ pub async fn bootstrap_runtime(opts: BootstrapOptions) -> anyhow::Result<CliStat
         }));
     }
 
-    let mcp_mgr = {
+    let mcp_mgr = if opts.isolated {
+        Arc::new(tokio::sync::Mutex::new(McpClientManager::from_config(
+            run_manager.mcp_config(),
+        )))
+    } else {
         let mut mgr = McpClientManager::from_config(run_manager.mcp_config());
         let errors = mgr.connect_all().await;
         for (name, errs) in &errors {
@@ -112,15 +123,27 @@ pub async fn bootstrap_runtime(opts: BootstrapOptions) -> anyhow::Result<CliStat
                 mgr.tool_count(),
                 mgr.connected_servers().len()
             );
+            let tool_defs = mgr.all_tools();
             let mgr_arc = Arc::new(tokio::sync::Mutex::new(mgr));
             {
                 let mut reg = run_manager.brain().display_registry();
                 agent_core::McpTool::register_all(&mut reg, mgr_arc.clone());
             }
             let mgr_arc2 = mgr_arc.clone();
-            run_manager.brain().register_tool_fn(Box::new({
-                let _mgr = mgr_arc2.clone();
-                move |_reg: &mut agent_core::ToolRegistry| {}
+            run_manager.brain().register_tool_fn(Box::new(move |reg: &mut agent_core::ToolRegistry| {
+                agent_core::McpTool::register_all(reg, mgr_arc2.clone());
+                for def in &tool_defs {
+                    let qname = format!("mcp__{}__{}", def.server, def.name);
+                    if !reg.has(&qname) {
+                        reg.register(Box::new(agent_core::McpTool::new(
+                            def.server.clone(),
+                            def.name.clone(),
+                            def.description.clone(),
+                            def.parameters.clone(),
+                            mgr_arc2.clone(),
+                        )));
+                    }
+                }
             }));
             mgr_arc
         } else {
@@ -191,4 +214,38 @@ pub fn parse_tool_mode(s: &str) -> anyhow::Result<ToolExecutionMode> {
 
 pub fn resolve_config_path(override_path: Option<&str>) -> Option<std::path::PathBuf> {
     override_path.map(|p| Path::new(p).to_path_buf())
+}
+
+fn apply_isolated_overrides(config: &mut agent_core::Config) {
+    let mem = config.memory.get_or_insert_with(Default::default);
+    mem.mode = agent_core::MemoryMode::Stateless.as_str().to_string();
+    mem.embedding_enabled = false;
+    config.reflector_enabled = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_overrides_force_stateless_and_disable_reflector() {
+        let mut cfg = agent_core::Config {
+            default_model: "eval/mock".into(),
+            providers: Default::default(),
+            legacy_models: Default::default(),
+            models: Default::default(),
+            memory: None,
+            permissions: Default::default(),
+            mcp: Default::default(),
+            reflector_enabled: true,
+            btw_model: None,
+            learn_model: None,
+            coordinator_model: None,
+        };
+        apply_isolated_overrides(&mut cfg);
+        let mem = cfg.memory.as_ref().expect("memory config populated");
+        assert_eq!(mem.mode, "stateless");
+        assert!(!mem.embedding_enabled);
+        assert!(!cfg.reflector_enabled);
+    }
 }

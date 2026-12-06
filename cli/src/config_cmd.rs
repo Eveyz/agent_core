@@ -80,6 +80,9 @@ fn print_config_redacted(path: &Path, cfg: &Config) {
     if let Some(ref m) = cfg.learn_model {
         println!("learn_model = {m:?}");
     }
+    if let Some(ref m) = cfg.coordinator_model {
+        println!("coordinator_model = {m:?}");
+    }
     println!("reflector_enabled = {}", cfg.reflector_enabled);
     println!();
     println!("[permissions]");

@@ -89,6 +89,15 @@ const reviewerAgent: AgentDef = {
   updated_at: "reviewer-rev",
 };
 
+const writerAgent: AgentDef = {
+  ...coder,
+  id: "writer",
+  name: "Writer",
+  description: "Writes docs",
+  color: "#f59e0b",
+  updated_at: "writer-rev",
+};
+
 function conversationView(): AgentConversationView {
   return {
     conversation: {
@@ -186,7 +195,7 @@ describe("AgentConversationChat contact experience", () => {
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     mocks.state = {
-      agents: { agents: [coder, debuggerAgent, reviewerAgent] },
+      agents: { agents: [writerAgent, coder, debuggerAgent, reviewerAgent] },
       project: { activeProjectId: "__adhoc_chat__" },
     };
     mocks.invoke.mockReset();
@@ -505,6 +514,7 @@ describe("AgentConversationChat contact experience", () => {
     });
     const options = [...container.querySelectorAll(".agent-conversation-mentions button")];
     expect(options[0]?.textContent).toContain("all");
+    expect(options.some((button) => button.textContent?.includes("Writer"))).toBe(false);
     expect(options[0]?.getAttribute("aria-selected")).toBe("true");
     await act(async () => {
       textarea.dispatchEvent(
@@ -519,6 +529,22 @@ describe("AgentConversationChat contact experience", () => {
       );
     });
     expect(textarea.value).toBe("@Coder ");
+  });
+
+  it("does not offer agents that are not in this channel", async () => {
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+    const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+    await act(async () => {
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )?.set;
+      valueSetter?.call(textarea, "@Wri");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(container.querySelector(".agent-conversation-mentions")).toBeNull();
   });
 
   it("sends @all as every channel member", async () => {
@@ -596,7 +622,7 @@ describe("AgentConversationChat contact experience", () => {
   });
 
   it("reuses the send idempotency key after a failed send", async () => {
-    vi.spyOn(crypto, "randomUUID").mockReturnValue("key-1");
+    vi.spyOn(crypto, "randomUUID").mockReturnValue("00000000-0000-4000-8000-000000000001");
     mocks.invoke.mockImplementation((command: string) => {
       if (command === "open_agent_conversation") return Promise.resolve(conversationView());
       if (command === "send_agent_conversation_message") return Promise.reject("network down");
@@ -621,8 +647,8 @@ describe("AgentConversationChat contact experience", () => {
       ([command]) => command === "send_agent_conversation_message",
     );
     expect(sends).toHaveLength(2);
-    expect(sends[0]?.[1]).toEqual(expect.objectContaining({ idempotencyKey: "key-1" }));
-    expect(sends[1]?.[1]).toEqual(expect.objectContaining({ idempotencyKey: "key-1" }));
+    expect(sends[0]?.[1]).toEqual(expect.objectContaining({ idempotencyKey: "00000000-0000-4000-8000-000000000001" }));
+    expect(sends[1]?.[1]).toEqual(expect.objectContaining({ idempotencyKey: "00000000-0000-4000-8000-000000000001" }));
     vi.mocked(crypto.randomUUID).mockRestore();
   });
 
@@ -781,6 +807,73 @@ describe("AgentConversationChat contact experience", () => {
     expect(authors.filter((name) => name === "Coder")).toHaveLength(1);
     expect(authors.filter((name) => name === "Debugger")).toHaveLength(1);
     expect(container.textContent).toContain("checking the report");
+  });
+
+  it("shows a speaker name only when the agent speaking in the channel changes", async () => {
+    const view = conversationView();
+    view.session.messages = [];
+    view.entries = [
+      {
+        id: "e1",
+        channel_id: "conversation-coder",
+        entry_type: "user_post",
+        author: "user",
+        payload: { text: "ship it" },
+        sequence: 1,
+        created_at: "2026-08-25T00:00:00Z",
+        updated_at: "2026-08-25T00:00:00Z",
+      },
+      {
+        id: "e2",
+        channel_id: "conversation-coder",
+        entry_type: "agent_post",
+        author: "coder",
+        payload: { text: "I wrote the patch." },
+        sequence: 2,
+        created_at: "2026-08-25T00:00:00Z",
+        updated_at: "2026-08-25T00:00:00Z",
+      },
+      {
+        id: "e3",
+        channel_id: "conversation-coder",
+        entry_type: "agent_post",
+        author: "coder",
+        payload: { text: "Tests are in." },
+        sequence: 3,
+        created_at: "2026-08-25T00:00:00Z",
+        updated_at: "2026-08-25T00:00:00Z",
+      },
+      {
+        id: "e4",
+        channel_id: "conversation-coder",
+        entry_type: "agent_post",
+        author: "reviewer",
+        payload: { text: "Looks good." },
+        sequence: 4,
+        created_at: "2026-08-25T00:00:00Z",
+        updated_at: "2026-08-25T00:00:00Z",
+      },
+    ];
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "list_channel_artifacts") return Promise.resolve([]);
+      return Promise.resolve(view);
+    });
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+
+    const authors = [...container.querySelectorAll(".agent-turn-author")].map(
+      (node) => node.textContent,
+    );
+    expect(authors).toEqual(["Coder", "Reviewer"]);
+    const turns = [...container.querySelectorAll(".agent-assistant-turn")];
+    expect(turns).toHaveLength(3);
+    expect(turns[0]?.getAttribute("data-group-start")).toBe("true");
+    expect(turns[1]?.getAttribute("data-group-start")).toBeNull();
+    expect(turns[2]?.getAttribute("data-group-start")).toBe("true");
+    expect(container.textContent).toContain("I wrote the patch.");
+    expect(container.textContent).toContain("Tests are in.");
+    expect(container.textContent).toContain("Looks good.");
   });
 
   it("streams live thinking into the chat turn UI", async () => {
@@ -1048,5 +1141,87 @@ describe("AgentConversationChat contact experience", () => {
     });
 
     expect(container.textContent).not.toContain("Old project approval");
+  });
+
+  it("refreshes immediately when a run_updated event transitions a run to completed", async () => {
+    let completed = false;
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "open_agent_conversation" || command === "open_agent_channel") {
+        const base = conversationView();
+        base.active_run = {
+          run: {
+            id: "run-1",
+            channel_id: "conversation-coder",
+            status: completed ? "completed" : "running",
+            current_speaker: completed ? "" : "coder",
+          },
+          turns: [
+            {
+              id: "t1",
+              run_id: "run-1",
+              agent_id: "coder",
+              ordinal: 0,
+              status: completed ? "passed" : "running",
+            },
+          ],
+          outcome: null,
+        };
+        return Promise.resolve(base);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+    expect(container.querySelector('[aria-label="Stop run"]')).not.toBeNull();
+
+    completed = true;
+    await act(async () => {
+      mocks.listeners.get("agent-conversation-event")?.({
+        payload: {
+          conversation_id: "conversation-coder",
+          channel_id: "conversation-coder",
+          run_id: "run-1",
+          run_updated: true,
+        },
+      });
+    });
+
+    expect(container.querySelector('[aria-label="Stop run"]')).toBeNull();
+  });
+
+  it("renders the shared Room Board bar when populated", async () => {
+    mocks.invoke.mockImplementation((command: string) => {
+      if (command === "open_agent_conversation") return Promise.resolve(conversationView());
+      if (command === "get_channel_room_board") {
+        return Promise.resolve({
+          goal: "Ship Grok-Bots channel",
+          status: "verifying",
+          decisions: ["Use native handoff_to tool"],
+          open_questions: [],
+          notes: [],
+          artifacts: ["core/src/channel/driver.rs"],
+          updated_by: "Coder",
+          updated_at: "2026-12-07T00:00:00Z",
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+
+    const board = container.querySelector('[data-testid="channel-room-board"]');
+    expect(board).not.toBeNull();
+    expect(board?.textContent).toContain("Ship Grok-Bots channel");
+    expect(board?.textContent).toContain("verifying");
+
+    await act(async () => {
+      (board?.querySelector("button") as HTMLButtonElement).click();
+    });
+    expect(board?.textContent).toContain("Use native handoff_to tool");
+    expect(board?.textContent).toContain("core/src/channel/driver.rs");
   });
 });

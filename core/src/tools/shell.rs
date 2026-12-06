@@ -128,12 +128,8 @@ impl Tool for ShellTool {
             .unwrap_or_else(|| ".".to_string());
         let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(60);
 
-        tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            self.run_shell(&command, &working_dir, on_update),
-        )
-        .await
-        .context("command timed out")?
+        self.run_shell(&command, &working_dir, timeout_secs, on_update)
+            .await
     }
 }
 
@@ -142,26 +138,30 @@ impl ShellTool {
         &self,
         command: &str,
         working_dir: &str,
+        timeout_secs: u64,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<String> {
         // ── Supervised path (runtime Run) ──────────────────────────
         if let Some(ref sup) = self.supervisor {
             return self
-                .run_shell_supervised(sup, command, working_dir, on_update)
+                .run_shell_supervised(sup, command, working_dir, timeout_secs, on_update)
                 .await;
         }
 
         // ── Legacy path (old Agent) ────────────────────────────────
-        self.run_shell_legacy(command, working_dir, on_update).await
+        self.run_shell_legacy(command, working_dir, timeout_secs, on_update)
+            .await
     }
 
     /// Supervised execution: spawn via ProcessSupervisor (process group),
-    /// stream stdout, kill on cancel.
+    /// stream stdout/stderr into shared accumulators, await exit without polling,
+    /// and kill the process group with partial output on timeout.
     async fn run_shell_supervised(
         &self,
         sup: &Arc<Mutex<ProcessSupervisor>>,
         command: &str,
         working_dir: &str,
+        timeout_secs: u64,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<String> {
         let child_id = {
@@ -169,203 +169,268 @@ impl ShellTool {
             supervisor.spawn_shell(command, working_dir)?
         };
 
-        let stdout_handle = {
+        let (stdout_handle, stderr_handle, mut wait_handle) = {
             let mut supervisor = sup.lock();
             let child = supervisor
                 .get_child(&child_id)
                 .ok_or_else(|| anyhow::anyhow!("child disappeared after spawn"))?;
-            child.take_stdout()
+            (
+                child.take_stdout(),
+                child.take_stderr(),
+                child.waiter(),
+            )
         };
 
-        let stderr_handle = {
-            let mut supervisor = sup.lock();
-            let child = supervisor
-                .get_child(&child_id)
-                .ok_or_else(|| anyhow::anyhow!("child disappeared after spawn"))?;
-            child.take_stderr()
-        };
+        let stdout_acc = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_acc = Arc::new(Mutex::new(Vec::<u8>::new()));
 
-        let stdout_fut = async {
-            let mut result = String::new();
-            if let Some(mut stdout) = stdout_handle {
-                if let Some(on_update) = on_update.as_ref() {
-                    let reader = tokio::io::BufReader::new(stdout);
-                    use tokio::io::AsyncBufReadExt;
-                    let mut lines = reader.lines();
-                    loop {
-                        match lines.next_line().await {
-                            Ok(Some(line)) => {
-                                // AsyncBufReadExt::lines strips the trailing newline;
-                                // re-add it so streaming UI matches the final result.
-                                let mut chunk = line;
-                                chunk.push('\n');
-                                on_update(&chunk);
-                                result.push_str(&chunk);
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "stdout read error in supervised shell");
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    use tokio::io::AsyncReadExt;
-                    let mut buf = Vec::new();
-                    if let Err(e) = stdout.read_to_end(&mut buf).await {
-                        tracing::warn!(error = %e, "stdout read error in supervised shell");
-                    }
-                    result = String::from_utf8_lossy(&buf).to_string();
+        let stdout_fut = {
+            let acc = stdout_acc.clone();
+            let cb = on_update.clone();
+            async move {
+                if let Some(stdout) = stdout_handle {
+                    read_stream_into(stdout, acc, cb, "stdout").await;
                 }
             }
-            result
         };
 
-        let stderr_fut = async {
-            let mut result = String::new();
-            if let Some(mut stderr) = stderr_handle {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                if let Err(e) = stderr.read_to_end(&mut buf).await {
-                    tracing::warn!(error = %e, "stderr read error in supervised shell");
+        let stderr_fut = {
+            let acc = stderr_acc.clone();
+            async move {
+                if let Some(stderr) = stderr_handle {
+                    read_stream_into(stderr, acc, None, "stderr").await;
                 }
-                result = String::from_utf8_lossy(&buf).to_string();
             }
-            result
         };
 
-        let sup_clone = sup.clone();
-        let child_id_clone = child_id.clone();
-        let wait_fut = async move {
-            loop {
-                let maybe_code = {
-                    let mut supervisor = sup_clone.lock();
-                    let child = supervisor.get_child(&child_id_clone);
-                    if let Some(c) = child {
-                        c.try_exit_code()
-                    } else {
-                        Some(-1)
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            async {
+                let (_, _, exit_code) = tokio::join!(stdout_fut, stderr_fut, wait_handle.wait_exit());
+                exit_code
+            },
+        )
+        .await;
+
+        match timed {
+            Ok(exit_code) => {
+                {
+                    let mut supervisor = sup.lock();
+                    if let Err(e) = supervisor.kill(&child_id) {
+                        tracing::warn!(error = %e, "failed to clean up child process");
                     }
-                };
-                if let Some(code) = maybe_code {
-                    return code;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let stdout_str = String::from_utf8_lossy(&stdout_acc.lock()).into_owned();
+                let stderr_str = String::from_utf8_lossy(&stderr_acc.lock()).into_owned();
+                Ok(format_shell_output(stdout_str, &stderr_str, exit_code))
             }
-        };
+            Err(_elapsed) => {
+                {
+                    let mut supervisor = sup.lock();
+                    if let Err(e) = supervisor.kill(&child_id) {
+                        tracing::warn!(error = %e, "failed to kill timed-out child process group");
+                    }
+                }
+                // Reap the killed direct child so its PID disappears immediately.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    wait_handle.wait_exit(),
+                )
+                .await;
 
-        let (stdout_str, stderr_str, exit_code) = tokio::join!(stdout_fut, stderr_fut, wait_fut);
-
-        // Remove the child from the supervisor (it's done)
-        {
-            let mut supervisor = sup.lock();
-            if let Err(e) = supervisor.kill(&child_id) {
-                tracing::warn!(error = %e, "failed to kill child process during cleanup");
+                let stdout_str = String::from_utf8_lossy(&stdout_acc.lock()).into_owned();
+                let stderr_str = String::from_utf8_lossy(&stderr_acc.lock()).into_owned();
+                Err(anyhow::anyhow!(format_timeout_error(
+                    timeout_secs,
+                    &stdout_str,
+                    &stderr_str
+                )))
             }
         }
-
-        let mut result = stdout_str;
-        if !stderr_str.is_empty() {
-            result.push_str("\n--- stderr ---\n");
-            result.push_str(&stderr_str);
-        }
-        if exit_code != 0 {
-            result.push_str(&format!("\n[exit code: {exit_code}]"));
-        }
-
-        Ok(result)
     }
 
-    /// Legacy execution: direct tokio::process::Command with kill_on_drop.
+    /// Legacy execution: direct tokio::process::Command with stdin=null, process group,
+    /// shared stdout/stderr accumulators, and explicit kill + partial output on timeout.
     async fn run_shell_legacy(
         &self,
         command: &str,
         working_dir: &str,
+        timeout_secs: u64,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<String> {
-        let mut child = shell_command(command)
-            .current_dir(working_dir)
+        let mut cmd = shell_command(command);
+        cmd.current_dir(working_dir)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| {
-                format!("failed to spawn {} command", platform_shell::shell_label())
-            })?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!("failed to spawn {} command", platform_shell::shell_label())
+        })?;
 
         let stdout_handle = child.stdout.take();
         let stderr_handle = child.stderr.take();
 
-        let stdout_fut = async {
-            let mut result = String::new();
-            if let Some(mut stdout) = stdout_handle {
-                if let Some(on_update) = on_update.as_ref() {
-                    let reader = tokio::io::BufReader::new(stdout);
-                    use tokio::io::AsyncBufReadExt;
-                    let mut lines = reader.lines();
-                    loop {
-                        match lines.next_line().await {
-                            Ok(Some(line)) => {
-                                // AsyncBufReadExt::lines strips the trailing newline;
-                                // re-add it so streaming UI matches the final result.
-                                let mut chunk = line;
-                                chunk.push('\n');
-                                on_update(&chunk);
-                                result.push_str(&chunk);
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "stdout read error in legacy shell");
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    use tokio::io::AsyncReadExt;
-                    let mut buf = Vec::new();
-                    if let Err(e) = stdout.read_to_end(&mut buf).await {
-                        tracing::warn!(error = %e, "stdout read error in legacy shell");
-                    }
-                    result = String::from_utf8_lossy(&buf).to_string();
+        let stdout_acc = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stderr_acc = Arc::new(Mutex::new(Vec::<u8>::new()));
+
+        let stdout_fut = {
+            let acc = stdout_acc.clone();
+            let cb = on_update.clone();
+            async move {
+                if let Some(stdout) = stdout_handle {
+                    read_stream_into(stdout, acc, cb, "stdout").await;
                 }
             }
-            result
         };
 
-        let stderr_fut = async {
-            let mut result = String::new();
-            if let Some(mut stderr) = stderr_handle {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                if let Err(e) = stderr.read_to_end(&mut buf).await {
-                    tracing::warn!(error = %e, "stderr read error in legacy shell");
+        let stderr_fut = {
+            let acc = stderr_acc.clone();
+            async move {
+                if let Some(stderr) = stderr_handle {
+                    read_stream_into(stderr, acc, None, "stderr").await;
                 }
-                result = String::from_utf8_lossy(&buf).to_string();
             }
-            result
         };
 
-        let wait_fut = async {
-            child
-                .wait()
-                .await
-                .map(|s| s.code().unwrap_or(-1))
-                .unwrap_or(-1)
-        };
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            async {
+                let (_, _, status) = tokio::join!(stdout_fut, stderr_fut, child.wait());
+                status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1)
+            },
+        )
+        .await;
 
-        let (stdout_str, stderr_str, exit_code) = tokio::join!(stdout_fut, stderr_fut, wait_fut);
+        match timed {
+            Ok(exit_code) => {
+                let stdout_str = String::from_utf8_lossy(&stdout_acc.lock()).into_owned();
+                let stderr_str = String::from_utf8_lossy(&stderr_acc.lock()).into_owned();
+                Ok(format_shell_output(stdout_str, &stderr_str, exit_code))
+            }
+            Err(_elapsed) => {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    // SAFETY: child was placed in its own process group (`process_group(0)`).
+                    unsafe {
+                        libc::killpg(pid as i32, libc::SIGKILL);
+                    }
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    child.wait(),
+                )
+                .await;
 
-        let mut result = stdout_str;
-        if !stderr_str.is_empty() {
-            result.push_str("\n--- stderr ---\n");
-            result.push_str(&stderr_str);
+                let stdout_str = String::from_utf8_lossy(&stdout_acc.lock()).into_owned();
+                let stderr_str = String::from_utf8_lossy(&stderr_acc.lock()).into_owned();
+                Err(anyhow::anyhow!(format_timeout_error(
+                    timeout_secs,
+                    &stdout_str,
+                    &stderr_str
+                )))
+            }
         }
-        if exit_code != 0 {
-            result.push_str(&format!("\n[exit code: {exit_code}]"));
-        }
-
-        Ok(result)
     }
+}
+
+async fn read_stream_into<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    acc: Arc<Mutex<Vec<u8>>>,
+    on_update: Option<ToolUpdateFn>,
+    label: &str,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 4096];
+    let mut pending_utf8 = Vec::new();
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                acc.lock().extend_from_slice(chunk);
+                if let Some(ref cb) = on_update {
+                    pending_utf8.extend_from_slice(chunk);
+                    emit_utf8_chunks(&mut pending_utf8, cb, false);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "{label} read error in shell");
+                break;
+            }
+        }
+    }
+    if let Some(ref cb) = on_update
+        && !pending_utf8.is_empty()
+    {
+        emit_utf8_chunks(&mut pending_utf8, cb, true);
+    }
+}
+
+fn emit_utf8_chunks(pending: &mut Vec<u8>, cb: &ToolUpdateFn, flush_tail: bool) {
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(s) => {
+                if !s.is_empty() {
+                    cb(s);
+                }
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                if valid > 0 {
+                    if let Ok(s) = std::str::from_utf8(&pending[..valid]) {
+                        cb(s);
+                    }
+                    pending.drain(..valid);
+                    continue;
+                }
+                match e.error_len() {
+                    Some(len) => {
+                        cb("\u{FFFD}");
+                        pending.drain(..len);
+                    }
+                    None => {
+                        if flush_tail && !pending.is_empty() {
+                            cb(&String::from_utf8_lossy(pending));
+                            pending.clear();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn format_shell_output(stdout_str: String, stderr_str: &str, exit_code: i32) -> String {
+    let mut result = stdout_str;
+    if !stderr_str.is_empty() {
+        result.push_str("\n--- stderr ---\n");
+        result.push_str(stderr_str);
+    }
+    if exit_code != 0 {
+        result.push_str(&format!("\n[exit code: {exit_code}]"));
+    }
+    result
+}
+
+fn format_timeout_error(timeout_secs: u64, stdout: &str, stderr: &str) -> String {
+    let mut msg = format!("[Command timed out after {timeout_secs}s — process group killed]");
+    if !stdout.is_empty() {
+        msg.push_str("\n--- partial stdout ---\n");
+        msg.push_str(stdout.trim_end_matches('\n'));
+    }
+    if !stderr.is_empty() {
+        msg.push_str("\n--- partial stderr ---\n");
+        msg.push_str(stderr.trim_end_matches('\n'));
+    }
+    msg
 }
 
 #[cfg(test)]
@@ -541,5 +606,119 @@ mod tests {
             "lines must not be glued together: {streamed:?}"
         );
         assert!(out.contains("a\n") || out.contains("a\r\n") || out.lines().any(|l| l == "a"));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_shell_supervised_timeout_kills_group_and_returns_partial_output() {
+        let sup = Arc::new(Mutex::new(ProcessSupervisor::new()));
+        let t = ShellTool::with_supervisor(sup.clone(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let command = format!(
+            "printf 'partial-stdout-marker\\n'; printf 'partial-stderr-marker\\n' >&2; sleep 30 & echo $! > {}; wait",
+            pid_file.display()
+        );
+        let t0 = std::time::Instant::now();
+        let err = t
+            .execute(json!({
+                "command": command,
+                "timeout_secs": 1
+            }))
+            .await
+            .unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "timeout took too long: {elapsed:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("timed out after 1s") && msg.contains("process group killed"),
+            "unexpected timeout message: {msg}"
+        );
+        assert!(
+            msg.contains("partial-stdout-marker"),
+            "partial stdout missing from timeout message: {msg}"
+        );
+        assert!(
+            msg.contains("partial-stderr-marker"),
+            "partial stderr missing from timeout message: {msg}"
+        );
+        assert_eq!(sup.lock().active_count(), 0);
+
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
+        {
+            // Give init/launchd a brief window to reap the killed grandchild.
+            let mut alive = true;
+            for _ in 0..20 {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    alive = false;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(!alive, "grandchild process {pid} should be dead after killpg");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_shell_legacy_timeout_kills_group_and_returns_partial_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("legacy.pid");
+        let command = format!(
+            "printf 'legacy-partial\\n'; sleep 30 & echo $! > {}; wait",
+            pid_file.display()
+        );
+        let t0 = std::time::Instant::now();
+        let err = tool()
+            .execute(json!({
+                "command": command,
+                "timeout_secs": 1
+            }))
+            .await
+            .unwrap_err();
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3));
+        let msg = err.to_string();
+        assert!(msg.contains("timed out after 1s"), "msg={msg}");
+        assert!(msg.contains("legacy-partial"), "msg={msg}");
+
+        if let Ok(pid_str) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
+        {
+            let mut alive = true;
+            for _ in 0..20 {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    alive = false;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(!alive, "legacy grandchild {pid} should be dead");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_shell_stdin_is_null_eof_immediate() {
+        let sup = Arc::new(Mutex::new(ProcessSupervisor::new()));
+        let supervised = ShellTool::with_supervisor(sup, None);
+        let t0 = std::time::Instant::now();
+        let out = supervised
+            .execute(json!({"command": "cat", "timeout_secs": 5}))
+            .await
+            .unwrap();
+        assert!(out.is_empty());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+        let t1 = std::time::Instant::now();
+        let out2 = tool()
+            .execute(json!({"command": "cat", "timeout_secs": 5}))
+            .await
+            .unwrap();
+        assert!(out2.is_empty());
+        assert!(t1.elapsed() < std::time::Duration::from_secs(2));
     }
 }

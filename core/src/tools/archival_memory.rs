@@ -108,12 +108,54 @@ impl Tool for ArchivalMemorySearchTool {
         let query = args["query"].as_str().context("missing 'query'")?;
         let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
 
-        // Pure keyword search via SQLite FTS5 — no embedding model needed.
+        // Compute query embedding outside the MemoryManager lock when available.
+        let model = {
+            let memory = match try_lock_memory(&self.memory) {
+                Ok(m) => m,
+                Err(busy_msg) => return Ok(busy_msg),
+            };
+            memory.embedding_model().cloned()
+        };
+        let query_embedding = model.as_ref().and_then(|m| m.embed_single(query).ok());
+
         let memory = match try_lock_memory(&self.memory) {
             Ok(m) => m,
             Err(busy_msg) => return Ok(busy_msg),
         };
-        let results = memory.archival().search_by_keyword(query, top_k)?;
+        let results = if top_k == 0 {
+            Vec::new()
+        } else if let Some(ref emb) = query_embedding {
+            let candidate_k = top_k.saturating_mul(3).max(15);
+            let vec_results = memory
+                .archival()
+                .search_by_vector(emb, query, candidate_k)
+                .unwrap_or_default();
+            let kw_results = memory
+                .archival()
+                .search_by_keyword(query, candidate_k)
+                .unwrap_or_default();
+
+            let mut by_id = std::collections::HashMap::new();
+            let mut vec_ids = Vec::with_capacity(vec_results.len());
+            for record in vec_results {
+                vec_ids.push(record.id.clone());
+                by_id.entry(record.id.clone()).or_insert(record);
+            }
+            let mut kw_ids = Vec::with_capacity(kw_results.len());
+            for record in kw_results {
+                kw_ids.push(record.id.clone());
+                by_id.entry(record.id.clone()).or_insert(record);
+            }
+
+            let fused = crate::memory::rrf::fuse_normalized(&[vec_ids, kw_ids], 60);
+            fused
+                .into_iter()
+                .take(top_k)
+                .filter_map(|(id, _)| by_id.remove(&id))
+                .collect()
+        } else {
+            memory.archival().search_by_keyword(query, top_k)?
+        };
 
         let items: Vec<Value> = results
             .iter()
@@ -178,5 +220,37 @@ impl Tool for ArchivalMemoryDeleteTool {
             "message": if deleted { "Record deleted" } else { "Record not found" }
         })
         .to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn archival_search_tool_works_with_and_without_embeddings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("archival.db");
+        let mm = Arc::new(Mutex::new(
+            MemoryManager::without_embedding(db.to_str().unwrap(), 2000, None).unwrap(),
+        ));
+        let insert = ArchivalMemoryInsertTool::new(mm.clone());
+        let search = ArchivalMemorySearchTool::new(mm);
+
+        insert
+            .execute(json!({ "content": "Rust workspace safety verification notes" }))
+            .await
+            .unwrap();
+        let out = search
+            .execute(json!({ "query": "workspace safety", "top_k": 5 }))
+            .await
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let results = parsed["results"].as_array().unwrap();
+        assert_eq!(results.len(), 1);
+        assert!(results[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("workspace safety"));
     }
 }

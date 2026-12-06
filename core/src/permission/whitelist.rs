@@ -44,10 +44,11 @@ impl WhitelistManager {
 
     /// Add a new whitelist entry.
     pub fn add(&mut self, entry: WhitelistEntry) {
-        // Avoid duplicates: replace existing match for same tool + same scope
+        // Avoid duplicates: replace existing match only when the full
+        // (pattern, scope) tuple matches so distinct commands like
+        // `shell("cargo check")` and `shell("cargo test")` coexist.
         self.entries.retain(|existing| {
-            !(existing.pattern.tool_pattern == entry.pattern.tool_pattern
-                && existing.scope == entry.scope)
+            !(patterns_equal(&existing.pattern, &entry.pattern) && existing.scope == entry.scope)
         });
         self.entries.push(entry);
     }
@@ -87,6 +88,7 @@ impl WhitelistManager {
             entry
                 .pattern
                 .matches_invocation(tool_name, command, paths, host, danger)
+                && super::shell_pattern_allows_safely(&entry.pattern, tool_name, command, danger)
         });
 
         if let Some(idx) = match_idx {
@@ -244,6 +246,17 @@ impl WhitelistManager {
     }
 }
 
+fn patterns_equal(
+    a: &super::types::ToolPermissionPattern,
+    b: &super::types::ToolPermissionPattern,
+) -> bool {
+    a.tool_pattern == b.tool_pattern
+        && a.commands == b.commands
+        && a.paths == b.paths
+        && a.hosts == b.hosts
+        && a.max_danger == b.max_danger
+}
+
 impl Default for WhitelistManager {
     fn default() -> Self {
         Self::new()
@@ -311,5 +324,28 @@ mod tests {
         let removed = wl.remove("grep");
         assert_eq!(removed, 1);
         assert!(wl.is_empty());
+    }
+
+    #[test]
+    fn test_add_preserves_distinct_shell_commands() {
+        let mut wl = WhitelistManager::new();
+        wl.add(WhitelistEntry::new(
+            ToolPermissionPattern::simple("shell").with_commands(vec!["cargo check".into()]),
+            ApprovalScope::Session,
+        ));
+        wl.add(WhitelistEntry::new(
+            ToolPermissionPattern::simple("shell").with_commands(vec!["cargo test".into()]),
+            ApprovalScope::Session,
+        ));
+        assert_eq!(wl.len(), 2, "distinct shell patterns must not overwrite each other");
+        assert!(wl.query("shell", Some("cargo check"), None, None).is_some());
+        assert!(wl.query("shell", Some("cargo test"), None, None).is_some());
+
+        // Adding the exact same pattern + scope deduplicates cleanly.
+        wl.add(WhitelistEntry::new(
+            ToolPermissionPattern::simple("shell").with_commands(vec!["cargo check".into()]),
+            ApprovalScope::Session,
+        ));
+        assert_eq!(wl.len(), 2);
     }
 }

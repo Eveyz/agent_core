@@ -15,7 +15,7 @@
 //! only a higher char cap; `Instruction` output is never touched.
 //!
 //! **Arguments** use a separate rule: content-bearing tools (`write_file`,
-//! `edit`) are never truncated — the args *are* the intent. Everything else
+//! `edit`, `repl`) are never truncated — the args *are* the intent. Everything else
 //! gets a structured JSON summary when over budget (not a raw placeholder).
 
 /// Semantic kind of a tool result, deciding how (if at all) it is truncated.
@@ -37,9 +37,9 @@ const INSTRUCTION_TOOLS: &[&str] = &["skill_load"];
 /// Tools whose results the model explicitly requested; bounded by L1 already.
 const ACTIVE_READ_TOOLS: &[&str] = &["read_file", "subagent", "subagents"];
 
-/// Tools whose arguments *are* the file content / edit payload. Truncating
-/// these args makes the model lose what it just wrote — never touch them.
-const CONTENT_BEARING_ARG_TOOLS: &[&str] = &["write_file", "edit"];
+/// Tools whose arguments *are* the file content / edit payload / REPL code cell.
+/// Truncating these args makes the model lose what it just wrote or executed — never touch them.
+const CONTENT_BEARING_ARG_TOOLS: &[&str] = &["write_file", "edit", "repl"];
 
 // ── Budgets (PLAN-0008 → PLAN-0016, Pi-aligned dual limit) ───────────
 //
@@ -283,7 +283,7 @@ pub fn is_content_bearing_args(tool_name: &str) -> bool {
 /// (content-bearing tools, or under budget).
 ///
 /// Strategy:
-/// - `write_file` / `edit` → never truncate
+/// - `write_file` / `edit` / `repl` → never truncate
 /// - valid JSON object → keep short fields; replace oversized string values
 ///   with `"[truncated N chars]"` so the skeleton stays valid JSON
 /// - otherwise → UTF-8-safe prefix + size marker (still a JSON string value
@@ -475,6 +475,18 @@ mod tests {
         assert!(args.len() > TOOL_ARG_MAX_CHARS);
         assert_eq!(truncate_args("write_file", &args), None);
         assert_eq!(truncate_args("edit", &args), None);
+    }
+
+    #[test]
+    fn repl_args_never_truncated() {
+        let code = "x = 1\n".repeat(2_000);
+        let args = serde_json::json!({
+            "language": "python",
+            "code": code,
+        })
+        .to_string();
+        assert!(args.len() > TOOL_ARG_MAX_CHARS);
+        assert_eq!(truncate_args("repl", &args), None);
     }
 
     #[test]

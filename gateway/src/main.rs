@@ -5,7 +5,6 @@ use agverse_gateway::{AgentStore, AppState, agents_dir, router};
 use anyhow::{Context, Result, bail};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -42,19 +41,20 @@ async fn main() -> Result<()> {
     let session_storage =
         agent_core::memory::storage::Storage::new(session_db.to_string_lossy().as_ref())
             .context("open session DB")?;
-    let session_manager = Arc::new(SessionManager::new(session_storage));
+    let session_manager = Arc::new(SessionManager::new(session_storage.clone()));
     let run_manager = RunManager::new(brain).with_session_manager(session_manager.clone());
 
     let agent_store = Arc::new(AgentStore::open(agents_dir())?);
 
-    let state = AppState {
-        run_manager: Arc::new(Mutex::new(run_manager)),
+    let state = AppState::new(
+        run_manager,
         session_manager,
         agent_store,
         api_key,
         api_key_name,
-        public_base_url: public_base_url.clone(),
-    };
+        public_base_url.clone(),
+        Some(session_storage),
+    );
 
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;

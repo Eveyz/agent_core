@@ -38,13 +38,18 @@ use crate::runtime::state::RunState;
 use crate::runtime::steering::{SteerAcceptError, SteeringController};
 use crate::session::SessionManager;
 use crate::types::{ImageAttachment, Message};
-use crate::worktree::WorktreeManager;
 
 /// Capacity for the event broadcast channel per Run.
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// Capacity for the command channel per Run.
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
+
+/// How long finished RunHandles without a newer session replacement stay queryable.
+const FINISHED_RUN_RETENTION: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// Hard cap on retained finished RunHandles so long-lived processes bound memory.
+const MAX_RETAINED_FINISHED_RUNS: usize = 32;
 
 /// Arguments for [`RunManager::create_run_from`].
 ///
@@ -106,6 +111,8 @@ pub struct RunHandle {
     join_handle: Option<JoinHandle<()>>,
     /// Shared state for querying (read-only, updated by the Run task).
     state: Arc<RwLock<RunState>>,
+    /// Timestamp when the Run reached a terminal state (set by the state mirror task).
+    completed_at: Arc<RwLock<Option<std::time::Instant>>>,
     /// Per-Run approval resolver — resolved directly by `approve_tool`
     /// to avoid actor deadlock (bypassing the command channel).
     pub(crate) approval_resolver: ApprovalResolver,
@@ -149,6 +156,11 @@ impl RunHandle {
         self.state().is_terminal()
     }
 
+    /// Instant when the Run reached a terminal state, if finished.
+    pub fn completed_at(&self) -> Option<std::time::Instant> {
+        *self.completed_at.read()
+    }
+
     /// Best-effort read-only snapshot of the Run's current context messages.
     /// Refreshed at turn boundaries; may be slightly stale during a turn.
     /// Used by side-channel `/btw` queries that must not touch the main Run.
@@ -182,6 +194,8 @@ pub struct RunManager {
     /// Optional session store. When set, create_run allocates a canonical
     /// prompt row and terminal events persist the transcript against it.
     session_manager: Option<Arc<SessionManager>>,
+    /// Most recently finished Run ID, used by DiffObserver when reflector is enabled.
+    last_completed_run_id: Arc<parking_lot::Mutex<Option<RunId>>>,
 }
 
 impl RunManager {
@@ -191,6 +205,7 @@ impl RunManager {
             brain: Arc::new(brain),
             runs: Mutex::new(HashMap::new()),
             session_manager: None,
+            last_completed_run_id: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -524,6 +539,7 @@ impl RunManager {
 
         // Shared state for external querying
         let shared_state = Arc::new(RwLock::new(RunState::Created));
+        let completed_at = Arc::new(RwLock::new(None::<std::time::Instant>));
 
         // Monotonic per-Run sequence counter. Shared with the Run so that
         // RunCreated (seq 0) and the Run's own events form one sequence.
@@ -594,6 +610,7 @@ impl RunManager {
         let writer_broadcast = event_tx.clone();
         let writer_cancel = cancel_token.clone();
         let writer_state = shared_state.clone();
+        let writer_completed_at = completed_at.clone();
         let writer_snapshot = context_snapshot.clone();
         let writer_model_window = model_window_snapshot.clone();
         let writer_model_id = checkpoint_model_id.clone();
@@ -619,6 +636,11 @@ impl RunManager {
                     tracing::error!(run_id = %writer_run_id, %error, "event writer failed; stopping publication");
                     writer_cancel.cancel();
                     *writer_state.write() = RunState::Failed;
+                    let mut done_at = writer_completed_at.write();
+                    if done_at.is_none() {
+                        *done_at = Some(std::time::Instant::now());
+                    }
+                    drop(done_at);
                     let _ = writer_broadcast.send(Envelope {
                         seq: next_seq,
                         event_id: uuid::Uuid::new_v4().to_string(),
@@ -712,14 +734,11 @@ impl RunManager {
 
         // Continuous Learning: Diff Observer
         // Before starting a new run, we check if the user modified files that the previous run touched.
-        if let Ok(runs) = crate::runtime::event_log::EventLog::list_runs(
-            crate::paths::get_runs_dir().to_string_lossy().as_ref(),
-        ) {
-            // Because the current run's log hasn't been written yet (the log task hasn't processed RunCreated),
-            // the last run in the directory is truly the "previous" run.
-            if let Some(prev_run_id) = runs.last() {
+        if self.brain.reflector.is_some() {
+            let prev_run_id = self.last_completed_run_id.lock().clone();
+            if let Some(prev_run_id) = prev_run_id {
                 let diffs =
-                    crate::reflector::diff_observer::DiffObserver::check_for_diffs(prev_run_id);
+                    crate::reflector::diff_observer::DiffObserver::check_for_diffs(&prev_run_id);
                 if !diffs.is_empty() {
                     tracing::info!(
                         diff_count = diffs.len(),
@@ -741,19 +760,32 @@ impl RunManager {
         // Spawn the Run's task
         let intent_for_run = intent;
         let state_clone = shared_state.clone();
+        let completed_at_clone = completed_at.clone();
         let event_tx_clone = event_tx.clone();
         let brain_for_reflect = self.brain.clone();
         let reflect_run_id = run_id.clone();
+        let last_completed_run_id = self.last_completed_run_id.clone();
         let join_handle = tokio::spawn(async move {
             // We need to update shared_state as the Run progresses.
             // The Run owns its state internally, so we use a wrapper that
             // mirrors state changes via events.
             let mut rx = event_tx_clone.subscribe();
             let state_task = tokio::spawn(async move {
-                while let Ok(ev) = rx.recv().await {
+                loop {
+                    let ev = match rx.recv().await {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
                     if let RunEvent::StateChanged { to, .. } = &ev.event {
                         let mut g = state_clone.write();
                         *g = *to;
+                        if to.is_terminal() {
+                            let mut done_at = completed_at_clone.write();
+                            if done_at.is_none() {
+                                *done_at = Some(std::time::Instant::now());
+                            }
+                        }
                     }
                     if matches!(
                         ev.event,
@@ -761,6 +793,10 @@ impl RunManager {
                             | RunEvent::RunCancelled { .. }
                             | RunEvent::RunFailed { .. }
                     ) {
+                        let mut done_at = completed_at_clone.write();
+                        if done_at.is_none() {
+                            *done_at = Some(std::time::Instant::now());
+                        }
                         break;
                     }
                 }
@@ -821,6 +857,8 @@ impl RunManager {
                     }
                 }
             }
+
+            *last_completed_run_id.lock() = Some(reflect_run_id);
         });
 
         // Store the handle
@@ -833,6 +871,7 @@ impl RunManager {
             producer_tx,
             join_handle: Some(join_handle),
             state: shared_state,
+            completed_at,
             approval_resolver,
             input_resolver,
             cancel_token,
@@ -842,7 +881,11 @@ impl RunManager {
             model_window_snapshot,
         };
 
-        self.runs.lock().await.insert(run_id.clone(), handle);
+        {
+            let mut runs = self.runs.lock().await;
+            prune_finished_handles(&mut runs, std::time::Instant::now());
+            runs.insert(run_id.clone(), handle);
+        }
 
         Ok(CreateRunResult { run_id, prompt_id })
     }
@@ -1047,23 +1090,6 @@ impl RunManager {
         EventLog::replay_since(&path, from_seq)
     }
 
-    /// Remove a git worktree by path. Called after a worktree-isolated
-    /// Run has been inspected and the caller is done with it.
-    pub fn cleanup_worktree(&self, repo_root: &str, worktree_path: &str) -> Result<()> {
-        let mut wt = WorktreeManager::new(std::path::PathBuf::from(repo_root));
-        // Find the worktree record by path
-        let target_id = wt
-            .list_all()
-            .iter()
-            .find(|r| r.path.to_string_lossy() == worktree_path)
-            .map(|r| r.id.clone());
-        if let Some(id) = target_id {
-            wt.remove(&id)?;
-            return Ok(());
-        }
-        anyhow::bail!("worktree not found: {worktree_path}")
-    }
-
     /// Switch the active model for future Runs.
     pub fn switch_model(&mut self, name: &str) -> Result<()> {
         let brain_mut = Arc::make_mut(&mut self.brain);
@@ -1075,6 +1101,69 @@ impl RunManager {
         let brain_mut = Arc::make_mut(&mut self.brain);
         brain_mut.update_config(config);
         Ok(())
+    }
+}
+
+/// Prune terminal `RunHandle`s from the in-memory tracking map so long-lived
+/// Desktop/Gateway processes never accumulate unbounded `context_snapshot`s.
+///
+/// Retains:
+/// - All non-terminal runs.
+/// - Up to the latest finished run per `session_id`, OR finished `< 5 mins` ago,
+///   capped at `MAX_RETAINED_FINISHED_RUNS` (32) finished runs total (newest first).
+fn prune_finished_handles(runs: &mut HashMap<RunId, RunHandle>, now: std::time::Instant) {
+    let mut latest_per_session: HashMap<String, (std::time::Instant, RunId)> = HashMap::new();
+    let mut finished: Vec<(RunId, Option<String>, std::time::Instant)> = Vec::new();
+
+    for (id, handle) in runs.iter() {
+        if !handle.is_done() {
+            continue;
+        }
+        let done_at = handle.completed_at().unwrap_or(now);
+        if let Some(ref sid) = handle.session_id {
+            match latest_per_session.get(sid) {
+                Some((prev_at, prev_id))
+                    if (*prev_at > done_at) || (*prev_at == done_at && prev_id > id) => {}
+                _ => {
+                    latest_per_session.insert(sid.clone(), (done_at, id.clone()));
+                }
+            }
+        }
+        finished.push((id.clone(), handle.session_id.clone(), done_at));
+    }
+
+    if finished.is_empty() {
+        return;
+    }
+
+    let mut eligible: Vec<(RunId, bool, std::time::Instant)> = Vec::new();
+    let mut drop_ids: Vec<RunId> = Vec::new();
+    for (id, sid, done_at) in finished {
+        let is_latest_for_session = sid
+            .as_ref()
+            .and_then(|s| latest_per_session.get(s))
+            .is_some_and(|(_, best_id)| best_id == &id);
+        let is_recent = now.saturating_duration_since(done_at) < FINISHED_RUN_RETENTION;
+        if is_latest_for_session || is_recent {
+            eligible.push((id, is_latest_for_session, done_at));
+        } else {
+            drop_ids.push(id);
+        }
+    }
+
+    if eligible.len() > MAX_RETAINED_FINISHED_RUNS {
+        eligible.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.0.cmp(&a.0))
+        });
+        for (id, _, _) in eligible.drain(MAX_RETAINED_FINISHED_RUNS..) {
+            drop_ids.push(id);
+        }
+    }
+
+    for id in drop_ids {
+        runs.remove(&id);
     }
 }
 
@@ -1753,5 +1842,213 @@ default = {{ model_id = "mock", max_context_tokens = 100000 }}
         manager.cancel_all().await;
         // After cancel_all, runs are still tracked (they transition to Cancelled)
         // but they should eventually be done.
+    }
+
+    #[tokio::test]
+    async fn reaps_completed_runs_under_repeated_create_run_completions() {
+        use crate::eval::mock_llm::{MockScript, MockStep, start_mock_server};
+
+        let mock = start_mock_server(MockScript {
+            steps: vec![MockStep::Text {
+                text: "done".into(),
+                cache_hit: 0,
+                cache_miss: 0,
+            }],
+        })
+        .await
+        .unwrap();
+
+        let mut cfg = test_config_with_base_url(&mock.base_url);
+        cfg.memory = Some(crate::config::MemoryConfig {
+            mode: "stateless".into(),
+            ..crate::config::MemoryConfig::default()
+        });
+        let brain = Brain::from_config(cfg).unwrap();
+        let manager = RunManager::new(brain);
+
+        let mut completed_ids = Vec::new();
+        for i in 0..40 {
+            let run_id = manager
+                .create_run(&format!("task {i}"), Some("sess-repeat".into()), vec![])
+                .await
+                .unwrap()
+                .run_id;
+            let mut events = manager.subscribe(&run_id).await.unwrap();
+            manager.command(&run_id, RunCommand::Start).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if matches!(
+                        events.recv().await.unwrap().event,
+                        RunEvent::RunCompleted { .. }
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("run should complete");
+
+            // Wait for state mirror task to mark RunHandle terminal + completed_at.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let runs = manager.runs.lock().await;
+                    let h = runs.get(&run_id).unwrap();
+                    if h.is_done() && h.completed_at().is_some() {
+                        break;
+                    }
+                    drop(runs);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("state mirror should record terminal state and completed_at");
+
+            completed_ids.push(run_id);
+        }
+
+        // Creating the 41st run must prune the 40 finished runs down to 32 (leaving 33 total).
+        let active_id = manager
+            .create_run("active", Some("sess-repeat".into()), vec![])
+            .await
+            .unwrap()
+            .run_id;
+
+        let tracked = manager.list_runs().await;
+        assert_eq!(tracked.len(), MAX_RETAINED_FINISHED_RUNS + 1);
+        assert!(tracked.contains(&active_id));
+        // The oldest 8 runs should have been reaped while the newest stay retained.
+        for old_id in &completed_ids[..8] {
+            assert!(
+                !tracked.contains(old_id),
+                "oldest finished run {old_id} should have been reaped"
+            );
+        }
+        assert!(tracked.contains(completed_ids.last().unwrap()));
+
+        let _ = manager.cancel_run(&active_id).await;
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn run_loop_guard_warns_at_3_and_breaks_at_6() {
+        use crate::eval::mock_llm::{MockScript, MockStep, MockToolCall, start_mock_server};
+
+        let steps = (0..7)
+            .map(|_| MockStep::ToolCalls {
+                tools: vec![MockToolCall {
+                    name: "shell".into(),
+                    arguments: serde_json::json!({ "command": "false" }),
+                }],
+                cache_hit: 0,
+                cache_miss: 0,
+            })
+            .collect();
+        let mock = start_mock_server(MockScript { steps }).await.unwrap();
+
+        let mut cfg = test_config_with_base_url(&mock.base_url);
+        cfg.permissions.mode = crate::permission::PermissionMode::Yolo;
+        cfg.memory = Some(crate::config::MemoryConfig {
+            mode: "stateless".into(),
+            ..crate::config::MemoryConfig::default()
+        });
+        let brain = Brain::from_config(cfg).unwrap();
+        let manager = RunManager::new(brain);
+
+        let run_id = manager
+            .create_run("loop test", None, vec![])
+            .await
+            .unwrap()
+            .run_id;
+        let mut events = manager.subscribe(&run_id).await.unwrap();
+        manager.command(&run_id, RunCommand::Start).await.unwrap();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await.unwrap().event {
+                    RunEvent::RunFailed { error } => break error,
+                    RunEvent::RunCompleted { final_text } => {
+                        panic!("expected RunFailed from LoopGuard, got RunCompleted({final_text})")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("run should fail via loop guard");
+
+        assert!(err.contains("Loop guard"));
+        assert_eq!(mock.call_count(), 6);
+        let snapshot = manager.context_snapshot_for_run(&run_id).await.unwrap();
+        assert!(
+            snapshot.iter().any(|m| {
+                m.role == crate::types::Role::System
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("Loop guard warning"))
+            }),
+            "expected LoopGuard warning system message in transcript"
+        );
+
+        mock.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reap_retains_non_terminal_and_latest_per_session_past_ttl() {
+        let brain = Brain::from_config(test_config()).unwrap();
+        let manager = RunManager::new(brain);
+
+        let active_id = manager
+            .create_run("still running", Some("sess-a".into()), vec![])
+            .await
+            .unwrap()
+            .run_id;
+        let old_a1 = manager
+            .create_run("a1", Some("sess-a".into()), vec![])
+            .await
+            .unwrap()
+            .run_id;
+        let old_a2 = manager
+            .create_run("a2", Some("sess-a".into()), vec![])
+            .await
+            .unwrap()
+            .run_id;
+        let old_none = manager
+            .create_run("no-sess", None, vec![])
+            .await
+            .unwrap()
+            .run_id;
+
+        let now = std::time::Instant::now();
+        let ten_mins_ago = now.checked_sub(std::time::Duration::from_secs(600)).unwrap();
+        let nine_mins_ago = now.checked_sub(std::time::Duration::from_secs(540)).unwrap();
+
+        let mut runs = manager.runs.lock().await;
+        for (id, ts) in [
+            (&old_a1, ten_mins_ago),
+            (&old_a2, nine_mins_ago),
+            (&old_none, ten_mins_ago),
+        ] {
+            let h = runs.get(id).unwrap();
+            *h.state.write() = RunState::Completed;
+            *h.completed_at.write() = Some(ts);
+        }
+
+        prune_finished_handles(&mut runs, now);
+
+        assert!(runs.contains_key(&active_id), "non-terminal run must stay");
+        assert!(
+            runs.contains_key(&old_a2),
+            "latest finished run for sess-a must stay past TTL"
+        );
+        assert!(
+            !runs.contains_key(&old_a1),
+            "superseded finished run for sess-a past TTL must be reaped"
+        );
+        assert!(
+            !runs.contains_key(&old_none),
+            "sessionless finished run past TTL must be reaped"
+        );
+        drop(runs);
+        let _ = manager.cancel_run(&active_id).await;
     }
 }

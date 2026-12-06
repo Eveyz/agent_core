@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    memory::{embedding::EmbeddingModel, storage::Storage},
+    memory::storage::Storage,
     mode::AgentMode,
     permission::PermissionConfig,
     runtime::{Brain, supervisor::ProcessSupervisor},
@@ -64,11 +64,17 @@ pub struct CustomAgentInvocation {
     pub orchestration_context: Option<String>,
     /// Durable swarm context; when present, native coordination tools are injected.
     pub swarm_context: Option<crate::SwarmToolContext>,
+    /// Native Channel collaboration tools (`handoff_to`, `pass_turn`, `update_room_board`).
+    pub channel_tool_context: Option<crate::ChannelToolContext>,
     /// When `context_mode` is `Projected`, these messages are the turn input.
     pub projected_messages: Option<Vec<crate::types::Message>>,
-    /// Runtime-owned Channel identity. Merged into the agent system prompt;
+    /// Runtime-owned static Channel identity. Merged into the agent system prompt;
     /// never passed through `Subagent::with_history()`.
     pub projected_system_context: Option<String>,
+    /// Dynamic per-turn Channel context (room board, run budget, recalled memory,
+    /// round progress, human interjections). Prepended to the turn's user input
+    /// so the system prompt prefix stays KV-Cache warm across turns.
+    pub projected_trailing_context: Option<String>,
 }
 
 /// Merge runtime-owned Channel identity into the agent system prompt.
@@ -213,8 +219,10 @@ impl CustomAgentRunner {
             record_history,
             orchestration_context,
             swarm_context,
+            channel_tool_context,
             projected_messages,
             projected_system_context,
+            projected_trailing_context,
         } = invocation;
 
         let restored_messages = match context_mode {
@@ -253,10 +261,15 @@ impl CustomAgentRunner {
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
         {
-            subagent_config.system_prompt.push_str("\n\n");
-            subagent_config
-                .system_prompt
-                .push_str(crate::COLLABORATION_CONTRACT);
+            let skip_work_contract = orchestration_context
+                .as_deref()
+                .is_some_and(|value| value.contains("You are a member of a shared group channel."));
+            if !skip_work_contract {
+                subagent_config.system_prompt.push_str("\n\n");
+                subagent_config
+                    .system_prompt
+                    .push_str(crate::COLLABORATION_CONTRACT);
+            }
         }
         merge_trusted_runtime_context(
             &mut subagent_config.system_prompt,
@@ -324,6 +337,18 @@ impl CustomAgentRunner {
         if let Some(swarm_context) = swarm_context {
             crate::register_swarm_tools(&mut registry, swarm_context);
         }
+        if let Some(channel_tool_context) = channel_tool_context {
+            crate::register_channel_tools(&mut registry, channel_tool_context);
+        }
+
+        let effective_input = match projected_trailing_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(trailing) => format!("<channel_turn_context>\n{trailing}\n</channel_turn_context>\n\n{input}"),
+            None => input.clone(),
+        };
 
         let memory = if agent.memory_enabled > 0 {
             Some(Arc::new(build_agent_memory_store(
@@ -370,7 +395,7 @@ impl CustomAgentRunner {
         let runtime_id = subagent.id().to_string();
         history_guard.set_runtime(runtime_id.clone(), subagent.transcript_file());
         let started = std::time::Instant::now();
-        let run_result = subagent.run_with_sender(&input, event_tx).await;
+        let run_result = subagent.run_with_sender(&effective_input, event_tx).await;
         let transcript_ref = subagent
             .transcript_path()
             .map(|path| path.display().to_string());
@@ -397,10 +422,7 @@ impl CustomAgentRunner {
             }
         };
 
-        if matches!(
-            context_mode,
-            CustomAgentContextMode::ResumeSession | CustomAgentContextMode::Projected
-        ) {
+        if context_mode == CustomAgentContextMode::ResumeSession {
             let mut messages = subagent.messages();
             if let Some(metadata) = input_metadata
                 && let Some(input_message) = messages
@@ -500,12 +522,8 @@ fn require_swarm_working_dir(working_dir: Option<&str>) -> Result<String> {
 }
 
 fn build_agent_memory_store(brain: &Brain, storage: Storage) -> AgentMemoryStore {
-    if let Some(ref memory) = brain.config.memory {
-        if cfg!(feature = "embeddings") && memory.embedding_enabled {
-            if let Ok(model) = EmbeddingModel::new(&memory.embedding_model) {
-                return AgentMemoryStore::new(storage, Arc::new(model));
-            }
-        }
+    if let Some(model) = brain.embedding_model() {
+        return AgentMemoryStore::new(storage, model);
     }
     AgentMemoryStore::without_embedding(storage)
 }

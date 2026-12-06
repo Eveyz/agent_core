@@ -15,6 +15,7 @@ pub struct OneshotArgs {
     pub workdir: Option<String>,
     pub config: Option<String>,
     pub dry_run: bool,
+    pub isolated: bool,
 }
 
 /// Run a single instruction and return a process exit code.
@@ -31,20 +32,34 @@ pub async fn run_oneshot(args: OneshotArgs) -> anyhow::Result<ExitCode> {
         tool_mode: ToolExecutionMode::Parallel,
         enable_hooks: false,
         dry_run: args.dry_run,
+        isolated: args.isolated,
     })
     .await?;
 
     eprintln!(
-        "One-shot: model={} permission={}{}",
+        "One-shot: model={} permission={}{}{}",
         state.run_manager.brain().current_model_name(),
         permission,
         if args.dry_run {
             " dry_run=true (tools vetoed)"
         } else {
             ""
-        }
+        },
+        if args.isolated { " isolated=true" } else { "" }
     );
 
+    let exit = run_oneshot_inner(&mut state, &args).await;
+    if let Err(e) = state.mcp_mgr.lock().await.shutdown_all().await {
+        eprintln!("MCP shutdown warning: {e}");
+    }
+    state.current_run_id = None;
+    exit
+}
+
+async fn run_oneshot_inner(
+    state: &mut crate::state::CliState,
+    args: &OneshotArgs,
+) -> anyhow::Result<ExitCode> {
     let workdir = args.workdir.clone();
     let created = if let Some(dir) = workdir {
         state
@@ -61,11 +76,6 @@ pub async fn run_oneshot(args: OneshotArgs) -> anyhow::Result<ExitCode> {
     let run_id = created.run_id;
     state.current_run_id = Some(run_id.clone());
 
-    if let Err(e) = state.run_manager.command(&run_id, RunCommand::Start).await {
-        eprintln!("Error starting run: {e}");
-        return Ok(ExitCode::from(1));
-    }
-
     let mut event_rx = match state.run_manager.subscribe(&run_id).await {
         Ok(rx) => rx,
         Err(e) => {
@@ -73,6 +83,11 @@ pub async fn run_oneshot(args: OneshotArgs) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(1));
         }
     };
+
+    if let Err(e) = state.run_manager.command(&run_id, RunCommand::Start).await {
+        eprintln!("Error starting run: {e}");
+        return Ok(ExitCode::from(1));
+    }
 
     let mut in_agent_text = false;
     let mut exit = ExitCode::SUCCESS;
@@ -94,8 +109,10 @@ pub async fn run_oneshot(args: OneshotArgs) -> anyhow::Result<ExitCode> {
                         let _ = io::stdout().flush();
                     }
                     MessageDelta::Thinking(t) => {
-                        eprint!("{t}");
-                        let _ = io::stderr().flush();
+                        if !args.isolated {
+                            eprint!("{t}");
+                            let _ = io::stderr().flush();
+                        }
                     }
                 },
                 RunEvent::ToolEnded { name, result, .. } => {
@@ -105,12 +122,24 @@ pub async fn run_oneshot(args: OneshotArgs) -> anyhow::Result<ExitCode> {
                 RunEvent::ApprovalRequired { prompt_id, .. } => {
                     let _ = state
                         .run_manager
-                        .command(
-                            &run_id,
-                            RunCommand::Approve {
-                                prompt_id,
-                                choice: ApprovalChoice::AllowOnce,
-                            },
+                        .resolve_approval(Some(&run_id), &prompt_id, ApprovalChoice::AllowOnce)
+                        .await;
+                }
+                RunEvent::InputRequested { prompt_id, .. } => {
+                    let mut answers = std::collections::HashMap::new();
+                    answers.insert(
+                        "non_interactive".to_string(),
+                        vec![
+                            "Non-interactive one-shot mode: no user input available; proceed autonomously using workspace tools."
+                                .to_string(),
+                        ],
+                    );
+                    let _ = state
+                        .run_manager
+                        .resolve_input(
+                            Some(&run_id),
+                            &prompt_id,
+                            agent_core::ClarificationAnswers { answers },
                         )
                         .await;
                 }
@@ -139,6 +168,5 @@ pub async fn run_oneshot(args: OneshotArgs) -> anyhow::Result<ExitCode> {
         }
     }
 
-    state.current_run_id = None;
     Ok(exit)
 }

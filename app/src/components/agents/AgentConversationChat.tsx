@@ -1,18 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
-import SettingsIcon from "lucide-react/dist/esm/icons/settings.mjs";
-import SendIcon from "lucide-react/dist/esm/icons/send.mjs";
-import LoaderIcon from "lucide-react/dist/esm/icons/loader.mjs";
-import MessageSquareIcon from "lucide-react/dist/esm/icons/message-square.mjs";
-import ZapIcon from "lucide-react/dist/esm/icons/zap.mjs";
-import AlertTriangleIcon from "lucide-react/dist/esm/icons/alert-triangle.mjs";
-import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
-import StopCircleIcon from "lucide-react/dist/esm/icons/circle-stop.mjs";
-import XIcon from "lucide-react/dist/esm/icons/x.mjs";
-import SparklesIcon from "lucide-react/dist/esm/icons/sparkles.mjs";
-import UsersIcon from "lucide-react/dist/esm/icons/users.mjs";
 import { useAppSelector } from "../../hooks/useAppDispatch";
 import type {
   AgentConversationApproval,
@@ -21,6 +9,7 @@ import type {
   AgentConversationView,
   AgentDef,
   AgentMessageEvent,
+  RoomBoard,
 } from "../../features/agents/types";
 import {
   insertAgentMentionToken,
@@ -32,34 +21,33 @@ import { channelDisplayTitle } from "./channelDisplayTitle";
 import {
   createLiveTurn,
   foldPassedTurns,
+  applyConcurrentOverlayEvent,
   applyOverlayEvent,
+  messageMetadata,
   parkedTurnsStillNeeded,
   groupChannelEntries,
   groupConversationItems,
-  liveTurnEntry,
-  messageMetadata,
-  overlayHidesTimelineTurn,
   placeOutboundReplyReceipts,
   shouldClearLiveTurn,
   trailingUserContent,
   type LiveConversationTurn,
 } from "./conversationTurns";
-import { AgentTurnFrame, ChannelEntryCard, PeerMessageCard, ReplyReceipt } from "./AgentConversationCards";
 import { useConfirmDialog } from "../ui/DialogManager";
 import { ChannelSettingsModal } from "../ui/ChannelSettingsModal";
 import { channelWaitLabel } from "./channelWaitReason";
 import { channelWorkStatus } from "./channelWorkStatus";
+import { ConversationHeader } from "./chat/ConversationHeader";
+import { RoomBoardBar } from "./chat/RoomBoardBar";
+import { ConversationTimeline } from "./chat/ConversationTimeline";
+import { ConversationComposer } from "./chat/ConversationComposer";
+import type { MentionOption } from "./chat/MentionPicker";
 import "./AgentConversationChat.css";
 
-interface AgentConversationChatProps {
+export interface AgentConversationChatProps {
   agent: AgentDef;
   channelId?: string;
   onOpenAgentSettings?: () => void;
 }
-
-type MentionOption =
-  | { kind: "all"; id: "all"; name: string; description: string }
-  | { kind: "agent"; id: string; agent: AgentDef; name: string; description: string };
 
 type AgentTaskEvent = Extract<AgentMessageEvent, { event_type: `task_${string}` }>;
 type AgentMessageReceivedEvent = Extract<AgentMessageEvent, { event_type: "message_received" }>;
@@ -79,10 +67,37 @@ function isMessageSentEvent(event: AgentMessageEvent): event is AgentMessageSent
   return event.event_type === "message_sent";
 }
 
+function channelViewSignature(view: AgentConversationView): string {
+  const run = view.active_run?.run;
+  const turns = view.active_run?.turns
+    ?.map((turn) => `${turn.id}:${turn.status}:${turn.agent_post_id ?? ""}`)
+    .join(",") ?? "";
+  return [
+    view.messaging.next_sequence,
+    view.session.messages.length,
+    view.entries?.length ?? 0,
+    run?.id ?? "",
+    run?.status ?? "",
+    run?.current_speaker ?? "",
+    turns,
+    view.wait_reason ?? "",
+    view.queued_runs?.length ?? 0,
+    view.pending_messages?.length ?? 0,
+  ].join("|");
+}
+
 function waitReasonIsWorking(reason?: string | null): boolean {
   return Boolean(
     reason &&
-      ["waiting_agent", "waiting_for_agent", "waiting_workspace", "waiting_approval", "waiting_input", "queued_behind_run", "queued"].includes(reason),
+      [
+        "waiting_agent",
+        "waiting_for_agent",
+        "waiting_workspace",
+        "waiting_approval",
+        "waiting_input",
+        "queued_behind_run",
+        "queued",
+      ].includes(reason),
   );
 }
 
@@ -94,6 +109,7 @@ export function AgentConversationChat({
   const agents = useAppSelector((state) => state.agents.agents);
   const activeProjectId = useAppSelector((state) => state.project.activeProjectId);
   const { confirm, dialogElement } = useConfirmDialog();
+
   const [view, setView] = useState<AgentConversationView | null>(null);
   const [input, setInput] = useState("");
   const [selectedMentions, setSelectedMentions] = useState<SelectedAgentMention[]>([]);
@@ -108,7 +124,9 @@ export function AgentConversationChat({
   const [error, setError] = useState<string | null>(null);
   const [liveTurn, setLiveTurn] = useState<LiveConversationTurn | null>(null);
   const [finishedLiveTurns, setFinishedLiveTurns] = useState<LiveConversationTurn[]>([]);
-  const historyRef = useRef<HTMLDivElement>(null);
+  const [parallelLiveTurns, setParallelLiveTurns] = useState<LiveConversationTurn[]>([]);
+  const [roomBoard, setRoomBoard] = useState<RoomBoard | null>(null);
+
   const conversationIdRef = useRef<string | null>(null);
   const loadGenerationRef = useRef(0);
   const liveStartedMessageCountRef = useRef(0);
@@ -116,18 +134,25 @@ export function AgentConversationChat({
   liveTurnRef.current = liveTurn;
   const finishedLiveTurnsRef = useRef<LiveConversationTurn[]>([]);
   finishedLiveTurnsRef.current = finishedLiveTurns;
+  const parallelLiveTurnsRef = useRef<LiveConversationTurn[]>([]);
+  parallelLiveTurnsRef.current = parallelLiveTurns;
+  const isParallelWaveRef = useRef(false);
   const overlayQueueRef = useRef<Array<{ agentId: string; turnId: string; event: unknown }>>([]);
   const pendingPostRef = useRef<{ key: string; text: string } | null>(null);
+  const refreshNowRef = useRef<(() => void) | null>(null);
 
+  // Mention parsing
   const mentionQuery = useMemo(() => {
     const match = input.match(/(?:^|\s)@([^\s]*)$/u);
     return match?.[1]?.toLowerCase() ?? null;
   }, [input]);
+
   const memberIds = useMemo(
     () => view?.channel?.members.map((member) => member.agent_id) ?? [agent.id],
     [agent.id, view?.channel?.members],
   );
   const memberCount = memberIds.length;
+
   const mentionOptions = useMemo((): MentionOption[] => {
     if (mentionQuery === null) return [];
     const selected = new Set(selectedMentions.map((mention) => mention.agent_id));
@@ -140,8 +165,9 @@ export function AgentConversationChat({
         description: "Everyone in this channel",
       });
     }
-    for (const candidate of agents) {
-      if (selected.has(candidate.id)) continue;
+    for (const agentId of memberIds) {
+      const candidate = agents.find((item) => item.id === agentId);
+      if (!candidate || selected.has(candidate.id)) continue;
       if (!candidate.name.toLowerCase().replace(/\s+/g, "_").startsWith(mentionQuery)) continue;
       options.push({
         kind: "agent",
@@ -150,20 +176,23 @@ export function AgentConversationChat({
         name: candidate.name,
         description: candidate.description || "Custom agent",
       });
-      if (options.length >= 7) break;
     }
     return options;
-  }, [agents, memberCount, mentionQuery, selectedMentions]);
+  }, [agents, memberCount, memberIds, mentionQuery, selectedMentions]);
+
   const mentionPickerOpen = mentionOptions.length > 0 && !mentionDismissed;
+
   useEffect(() => {
     setMentionIndex(0);
     setMentionDismissed(false);
   }, [mentionQuery]);
+
   useEffect(() => {
     setMentionIndex((current) =>
       mentionOptions.length === 0 ? 0 : Math.min(current, mentionOptions.length - 1),
     );
   }, [mentionOptions.length]);
+
   const agentsById = useMemo(
     () => new Map(agents.map((candidate) => [candidate.id, candidate])),
     [agents],
@@ -172,6 +201,7 @@ export function AgentConversationChat({
     () => new Map(agents.map((candidate) => [candidate.name, candidate])),
     [agents],
   );
+
   const persistedPeerMessageIds = useMemo(
     () =>
       new Set(
@@ -181,6 +211,7 @@ export function AgentConversationChat({
       ),
     [view?.session.messages],
   );
+
   const pendingInboundEvents = useMemo(
     () =>
       view?.messaging.events.filter(
@@ -191,15 +222,16 @@ export function AgentConversationChat({
       ) ?? [],
     [persistedPeerMessageIds, view?.messaging.events],
   );
+
   const outboundReplyEvents = useMemo(
     () =>
       view?.messaging.events.filter(
         (event): event is AgentMessageSentEvent =>
-          isMessageSentEvent(event) &&
-          event.payload.kind === "reply",
+          isMessageSentEvent(event) && event.payload.kind === "reply",
       ) ?? [],
     [view?.messaging.events],
   );
+
   const hasWorkingPeerTask = useMemo(() => {
     const seenTasks = new Set<string>();
     for (const event of [...(view?.messaging.events ?? [])].reverse()) {
@@ -209,20 +241,37 @@ export function AgentConversationChat({
     }
     return false;
   }, [view?.messaging.events]);
-  const agentIsWorking = sending
-    || hasWorkingPeerTask
-    || Boolean(liveTurn && !liveTurn.endTime)
-    || waitReasonIsWorking(view?.wait_reason);
+
+  const agentIsWorking =
+    sending ||
+    hasWorkingPeerTask ||
+    Boolean(liveTurn && !liveTurn.endTime) ||
+    waitReasonIsWorking(view?.wait_reason);
+
+  const runIsActive =
+    Boolean(
+      view?.active_run &&
+        ![
+          "completed",
+          "completed_with_errors",
+          "failed",
+          "cancelled",
+          "interrupted",
+        ].includes(view.active_run.run.status),
+    ) || (view?.queued_runs?.length ?? 0) > 0;
+
+  const runningSpeakersCount =
+    view?.active_run?.turns?.filter((turn) => turn.status === "running").length ?? 0;
+  isParallelWaveRef.current = runningSpeakersCount > 1;
+
+  const showStop = runIsActive || waitReasonIsWorking(view?.wait_reason) || agentIsWorking;
 
   const deliveryStatus = useCallback(
     (messageId?: string, completedLabel = "Completed") => {
       if (!messageId || !view) return null;
       const event = [...view.messaging.events]
         .reverse()
-        .find(
-          (candidate) =>
-            candidate.message_id === messageId && isTaskEvent(candidate),
-        );
+        .find((candidate) => candidate.message_id === messageId && isTaskEvent(candidate));
       if (!event || !isTaskEvent(event)) return null;
       if (event.event_type === "task_working") return "Working…";
       if (event.event_type === "task_completed") return completedLabel;
@@ -252,6 +301,15 @@ export function AgentConversationChat({
       conversationIdRef.current = result.conversation.id;
       setView(result);
       setPendingApprovals(result.approvals ?? []);
+      void invoke<RoomBoard>("get_channel_room_board", {
+        channelId: result.conversation.id,
+      })
+        .then((board) => {
+          if (generation === loadGenerationRef.current && board) {
+            setRoomBoard(board);
+          }
+        })
+        .catch(() => undefined);
       window.dispatchEvent(new Event("agent-conversations-changed"));
     } catch (reason) {
       if (generation !== loadGenerationRef.current) return;
@@ -272,6 +330,8 @@ export function AgentConversationChat({
     setResolvingApprovals({});
     setLiveTurn(null);
     setFinishedLiveTurns([]);
+    setParallelLiveTurns([]);
+    setRoomBoard(null);
     liveStartedMessageCountRef.current = 0;
     conversationIdRef.current = null;
     void loadConversation();
@@ -280,6 +340,7 @@ export function AgentConversationChat({
     };
   }, [loadConversation]);
 
+  // Approval events
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let mounted = true;
@@ -289,10 +350,12 @@ export function AgentConversationChat({
         if (event.payload.event_type === "resolved") {
           return current.filter((approval) => approval.prompt_id !== event.payload.prompt_id);
         }
-        return event.payload.event_type === "required" ? [
-          ...current.filter((approval) => approval.prompt_id !== event.payload.prompt_id),
-          event.payload,
-        ] : current;
+        return event.payload.event_type === "required"
+          ? [
+              ...current.filter((approval) => approval.prompt_id !== event.payload.prompt_id),
+              event.payload,
+            ]
+          : current;
       });
     }).then((dispose) => {
       if (mounted) unlisten = dispose;
@@ -304,47 +367,102 @@ export function AgentConversationChat({
     };
   }, []);
 
+  // Live overlay events (coalesced per animation frame outside tests to avoid
+  // per-token React re-renders, and immediately triggers refresh on run-level updates)
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let mounted = true;
-    void listen<{
-      conversation_id: string;
-      agent_id: string;
-      turn_id: string;
-      event: unknown;
-    }>("agent-conversation-event", (event) => {
-      if (!mounted || event.payload.conversation_id !== conversationIdRef.current) return;
-      const incoming = {
-        agentId: event.payload.agent_id,
-        turnId: event.payload.turn_id,
-        event: event.payload.event,
+    let pendingBatch: Array<{ agentId: string; turnId: string; event: unknown }> = [];
+    let rafId: number | null = null;
+
+    const flushBatch = () => {
+      rafId = null;
+      if (!mounted || pendingBatch.length === 0) return;
+      const batch = pendingBatch;
+      pendingBatch = [];
+      if (isParallelWaveRef.current) {
+        let nextParallel = parallelLiveTurnsRef.current;
+        for (const incoming of batch) {
+          nextParallel = applyConcurrentOverlayEvent(nextParallel, incoming);
+        }
+        parallelLiveTurnsRef.current = nextParallel;
+        setParallelLiveTurns(nextParallel);
+        return;
+      }
+      let state = {
+        live: liveTurnRef.current,
+        parked: finishedLiveTurnsRef.current,
+        queued: overlayQueueRef.current,
       };
-      const current = liveTurnRef.current;
-      const reduced = applyOverlayEvent(
-        { live: current, parked: finishedLiveTurnsRef.current, queued: overlayQueueRef.current },
-        incoming,
-      );
-      overlayQueueRef.current = reduced.queued;
-      finishedLiveTurnsRef.current = reduced.parked;
-      liveTurnRef.current = reduced.live;
-      setFinishedLiveTurns(reduced.parked);
-      setLiveTurn(reduced.live);
+      const prevLive = state.live;
+      const prevParked = state.parked;
+      for (const incoming of batch) {
+        state = applyOverlayEvent(state, incoming);
+      }
+      overlayQueueRef.current = state.queued;
+      finishedLiveTurnsRef.current = state.parked;
+      liveTurnRef.current = state.live;
+      if (state.parked !== prevParked) {
+        setFinishedLiveTurns(state.parked);
+      }
+      if (state.live !== prevLive) {
+        setLiveTurn(state.live);
+      }
+    };
+
+    const scheduleFlush = () => {
+      if (import.meta.env.VITEST || typeof requestAnimationFrame !== "function") {
+        flushBatch();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(flushBatch);
+    };
+
+    void listen<{
+      conversation_id?: string;
+      channel_id?: string;
+      agent_id?: string;
+      turn_id?: string;
+      event?: unknown;
+      run_updated?: boolean;
+    }>("agent-conversation-event", (event) => {
+      if (!mounted) return;
+      const targetId = event.payload.conversation_id ?? event.payload.channel_id;
+      if (!targetId || targetId !== conversationIdRef.current) return;
+      if (event.payload.run_updated || !event.payload.event) {
+        flushBatch();
+        refreshNowRef.current?.();
+        window.dispatchEvent(new Event("agent-conversations-changed"));
+        return;
+      }
+      pendingBatch.push({
+        agentId: event.payload.agent_id ?? "",
+        turnId: event.payload.turn_id ?? "",
+        event: event.payload.event,
+      });
+      scheduleFlush();
     }).then((dispose) => {
       if (mounted) unlisten = dispose;
       else dispose();
     });
     return () => {
       mounted = false;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      pendingBatch = [];
       unlisten?.();
     };
   }, []);
 
+  // Smart polling: poll only when a run is active or agent is working; plus focus & event refresh
   useEffect(() => {
     if (!view) return;
     let cancelled = false;
     let refreshing = false;
+
     const refresh = async () => {
-      if (refreshing) return;
+      if (refreshing || cancelled) return;
       refreshing = true;
       try {
         const openId = channelId ?? conversationIdRef.current ?? view.conversation.id;
@@ -354,31 +472,46 @@ export function AgentConversationChat({
         if (cancelled) return;
         conversationIdRef.current = result.conversation.id;
         setPendingApprovals(result.approvals ?? []);
+        void invoke<RoomBoard>("get_channel_room_board", {
+          channelId: result.conversation.id,
+        })
+          .then((board) => {
+            if (!cancelled && board) setRoomBoard(board);
+          })
+          .catch(() => undefined);
         setView((current) => {
-          if (
-            current &&
-            current.messaging.next_sequence === result.messaging.next_sequence &&
-            current.session.messages.length === result.session.messages.length &&
-            (current.entries?.length ?? 0) === (result.entries?.length ?? 0)
-          ) {
+          if (current && channelViewSignature(current) === channelViewSignature(result)) {
             return current;
           }
           window.dispatchEvent(new Event("agent-conversations-changed"));
           return result;
         });
       } catch {
-        // Sending remains durable even if a transient refresh fails. The next
-        // poll (or reopening the conversation) reconstructs the latest view.
+        // Suppress transient network/IPC errors during polling
       } finally {
         refreshing = false;
       }
     };
-    const timer = window.setInterval(() => void refresh(), 1500);
+
+    refreshNowRef.current = () => void refresh();
+
+    const handleFocus = () => {
+      void refresh();
+    };
+    window.addEventListener("focus", handleFocus);
+
+    let timer: number | undefined;
+    if (runIsActive || agentIsWorking) {
+      timer = window.setInterval(() => void refresh(), 1500);
+    }
+
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      refreshNowRef.current = null;
+      window.removeEventListener("focus", handleFocus);
+      if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [channelId, view?.conversation.id]);
+  }, [agentIsWorking, channelId, runIsActive, view?.conversation.id]);
 
   useEffect(() => {
     if ((sending || hasWorkingPeerTask) && !liveTurn) {
@@ -386,10 +519,6 @@ export function AgentConversationChat({
       setLiveTurn(createLiveTurn("pending"));
     }
   }, [hasWorkingPeerTask, liveTurn, sending, view?.session.messages.length]);
-
-  useEffect(() => {
-    historyRef.current?.scrollTo({ top: historyRef.current.scrollHeight, behavior: "smooth" });
-  }, [liveTurn, sending, view?.pending_messages?.length, view?.session.messages.length]);
 
   const insertMention = useCallback((option: MentionOption) => {
     if (option.kind === "all") {
@@ -420,19 +549,18 @@ export function AgentConversationChat({
     setInput((current) => current.replace(mentioned.token, "").replace(/\s{2,}/g, " ").trimStart());
   }, []);
 
-  const runIsActive = Boolean(
-    view?.active_run && !["completed", "completed_with_errors", "failed", "cancelled", "interrupted"].includes(view.active_run.run.status),
-  ) || (view?.queued_runs?.length ?? 0) > 0;
-  const showStop = runIsActive || waitReasonIsWorking(view?.wait_reason) || agentIsWorking;
-
   useEffect(() => {
+    if (!runIsActive && !sending && parallelLiveTurns.length > 0) {
+      parallelLiveTurnsRef.current = [];
+      setParallelLiveTurns([]);
+    }
     if (sending || !shouldClearLiveTurn({ liveTurn, runActive: runIsActive })) return;
     overlayQueueRef.current = [];
     finishedLiveTurnsRef.current = [];
     liveTurnRef.current = null;
     setLiveTurn(null);
     setFinishedLiveTurns([]);
-  }, [liveTurn, runIsActive, sending]);
+  }, [liveTurn, parallelLiveTurns.length, runIsActive, sending]);
 
   const conversationItems = useMemo(
     () =>
@@ -441,10 +569,12 @@ export function AgentConversationChat({
         : groupConversationItems(view?.session.messages ?? []),
     [view?.entries, view?.session.messages],
   );
+
   const trailingUser = useMemo(
     () => trailingUserContent(conversationItems),
     [conversationItems],
   );
+
   const trailingUserKey = useMemo(() => {
     for (let index = conversationItems.length - 1; index >= 0; index -= 1) {
       const item = conversationItems[index];
@@ -454,21 +584,26 @@ export function AgentConversationChat({
     }
     return null;
   }, [conversationItems]);
-  const showPendingUser =
-    Boolean(pendingUserMessage) && pendingUserMessage !== trailingUser;
+
+  const showPendingUser = Boolean(pendingUserMessage) && pendingUserMessage !== trailingUser;
+
   const extraPendingMessages = (view?.pending_messages ?? []).filter((message) => {
     if (showPendingUser && message.content === pendingUserMessage) return false;
     return message.content !== trailingUser;
   });
+
   const placedReplies = useMemo(
     () => placeOutboundReplyReceipts(conversationItems, outboundReplyEvents),
     [conversationItems, outboundReplyEvents],
   );
+
   const showLiveTurn = liveTurn != null;
+
   const visibleFinishedLiveTurns = useMemo(
     () => parkedTurnsStillNeeded(finishedLiveTurns, conversationItems),
     [finishedLiveTurns, conversationItems],
   );
+
   const liveReplyReceipts = showLiveTurn ? placedReplies.leftover : [];
   const historyLeftoverReceipts = showLiveTurn ? [] : placedReplies.leftover;
 
@@ -480,7 +615,8 @@ export function AgentConversationChat({
     for (const mentioned of mentions) {
       if (members && !members.some((member) => member.agent_id === mentioned.agent_id)) {
         const name =
-          agents.find((candidate) => candidate.id === mentioned.agent_id)?.name ?? mentioned.agent_id;
+          agents.find((candidate) => candidate.id === mentioned.agent_id)?.name ??
+          mentioned.agent_id;
         const joined = await confirm({
           title: `Add ${name}?`,
           message: `Add ${name} to this channel? They will see this history, then this message will run.`,
@@ -527,30 +663,30 @@ export function AgentConversationChat({
     }
   }, [agents, confirm, input, loadConversation, memberIds, selectedMentions, sending, view]);
 
-  const respondToApproval = useCallback(async (
-    approval: AgentConversationApprovalRequired,
-    choice: string,
-  ) => {
-    const approvalKey = `${approval.turn_id}:${approval.prompt_id}`;
-    setResolvingApprovals((current) => ({ ...current, [approvalKey]: choice }));
-    try {
-      await invoke("approve_agent_conversation_tool", {
-        turnId: approval.turn_id,
-        promptId: approval.prompt_id,
-        choice,
-      });
-      setPendingApprovals((current) =>
-        current.filter((candidate) => candidate.prompt_id !== approval.prompt_id),
-      );
-    } catch (reason) {
-      setResolvingApprovals((current) => {
-        const next = { ...current };
-        delete next[approvalKey];
-        return next;
-      });
-      setError(String(reason));
-    }
-  }, []);
+  const respondToApproval = useCallback(
+    async (approval: AgentConversationApprovalRequired, choice: string) => {
+      const approvalKey = `${approval.turn_id}:${approval.prompt_id}`;
+      setResolvingApprovals((current) => ({ ...current, [approvalKey]: choice }));
+      try {
+        await invoke("approve_agent_conversation_tool", {
+          turnId: approval.turn_id,
+          promptId: approval.prompt_id,
+          choice,
+        });
+        setPendingApprovals((current) =>
+          current.filter((candidate) => candidate.prompt_id !== approval.prompt_id),
+        );
+      } catch (reason) {
+        setResolvingApprovals((current) => {
+          const next = { ...current };
+          delete next[approvalKey];
+          return next;
+        });
+        setError(String(reason));
+      }
+    },
+    [],
+  );
 
   const stopRun = useCallback(async () => {
     if (!view) return;
@@ -567,7 +703,9 @@ export function AgentConversationChat({
 
   const retryInterrupted = useCallback(async () => {
     const run = view?.active_run;
-    const turn = run?.turns.find((item) => item.status === "interrupted" || item.status === "failed");
+    const turn = run?.turns.find(
+      (item) => item.status === "interrupted" || item.status === "failed",
+    );
     if (!view || !run || !turn) return;
     try {
       await invoke("retry_channel_turn", {
@@ -621,436 +759,140 @@ export function AgentConversationChat({
     pendingUserMessage || sending ? view?.wait_reason ?? "waiting_for_agent" : view?.wait_reason,
     pendingApprovals.length,
   );
+
   const headerTitle =
-    (view?.channel
-      ? channelDisplayTitle(view.channel, agentsById)
-      : "") || agent.name;
+    (view?.channel ? channelDisplayTitle(view.channel, agentsById) : "") || agent.name;
+
   const currentSpeakerId = view?.active_run?.run.current_speaker || undefined;
-  const currentSpeaker = currentSpeakerId
-    ? agentsById.get(currentSpeakerId)?.name
-    : undefined;
+  const currentSpeaker = currentSpeakerId ? agentsById.get(currentSpeakerId)?.name : undefined;
+
   const workStatus = channelWorkStatus(
     view?.active_run?.turns ?? [],
     (id) => agentsById.get(id)?.name || id,
     currentSpeakerId,
   );
+
   const headerStatus =
     waitLabel && waitLabel !== "Waiting for agent"
       ? waitLabel
-      : workStatus
-        ?? waitLabel
-        ?? (currentSpeaker ? `${currentSpeaker} is speaking` : agentIsWorking ? "Working" : "Ready");
-  const headerMeta = memberCount > 1
-    ? `${memberCount} members`
-    : (agent.model || "Default model");
+      : workStatus ??
+        waitLabel ??
+        (currentSpeaker ? `${currentSpeaker} is speaking` : agentIsWorking ? "Working" : "Ready");
+
+  const headerMeta =
+    memberCount > 1 ? `${memberCount} members` : agent.model || "Default model";
+
   const queueDepth = view?.queued_runs?.length ?? 0;
   const passFold = foldPassedTurns(view?.active_run?.turns ?? []);
   const runOutcome = view?.active_run?.outcome;
-  const hasHistory =
-    (view?.entries?.length ?? 0) > 0 || (view?.session.messages.length ?? 0) > 0;
-  const speakerName = (agentId?: string) =>
-    (agentId && agentsById.get(agentId)?.name) || agent.name;
-  const speakerColor = (agentId?: string) =>
-    (agentId && agentsById.get(agentId)?.color) || agent.color;
+  const hasHistory = (view?.entries?.length ?? 0) > 0 || (view?.session.messages.length ?? 0) > 0;
 
-  useEffect(() => {
-    const node = historyRef.current;
-    if (!node || !view?.entries?.length || !document.hasFocus()) return;
-    const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
-    if (!atBottom) return;
-    const sequence = Math.max(...view.entries.map((entry) => entry.sequence));
-    void invoke("mark_channel_read", {
-      channelId: view.conversation.id,
-      sequence,
-    }).catch(() => undefined);
-  }, [view?.conversation.id, view?.entries]);
+  const handleMarkRead = useCallback(
+    (sequence: number) => {
+      if (!view) return;
+      void invoke("mark_channel_read", {
+        channelId: view.conversation.id,
+        sequence,
+      }).catch(() => undefined);
+    },
+    [view],
+  );
+
+  const maxEntrySequence = useMemo(() => {
+    if (!view?.entries?.length) return undefined;
+    return Math.max(...view.entries.map((entry) => entry.sequence));
+  }, [view?.entries]);
+
+  const handleOpenSettings = useCallback(() => {
+    if (memberCount > 1 && view?.channel) {
+      setSettingsOpen(true);
+    } else if (onOpenAgentSettings) {
+      onOpenAgentSettings();
+    }
+  }, [memberCount, onOpenAgentSettings, view?.channel]);
 
   return (
     <div
       className="agent-conversation"
       style={{ "--current-agent-color": agent.color || "var(--accent)" } as React.CSSProperties}
     >
-      <header className="agent-conversation-header">
-        <div className="agent-conversation-identity">
-          <span className={`agent-conversation-avatar${agentIsWorking ? " working" : ""}`}>
-            <BotIcon size={18} />
-            <span className={`agent-presence-dot${agentIsWorking ? " working" : ""}`} />
-          </span>
-          <span>
-            <strong>{headerTitle}</strong>
-            <small>
-              <span className={`agent-contact-status${agentIsWorking || waitLabel ? " working" : ""}`}>
-                {headerStatus}
-              </span>
-              <span aria-hidden="true"> · </span>
-              {headerMeta}
-            </small>
-          </span>
-        </div>
-        <div className="agent-conversation-header-actions">
-          {memberCount > 1 && view?.channel ? (
-            <button
-              className="agent-conversation-settings"
-              onClick={() => setSettingsOpen(true)}
-              title="Channel settings"
-            >
-              <SettingsIcon size={16} />
-              <span>Settings</span>
-            </button>
-          ) : onOpenAgentSettings ? (
-            <button
-              className="agent-conversation-settings"
-              onClick={onOpenAgentSettings}
-              title={`Configure ${agent.name}`}
-            >
-              <SettingsIcon size={16} />
-              <span>Settings</span>
-            </button>
-          ) : null}
-        </div>
-      </header>
+      <ConversationHeader
+        title={headerTitle}
+        status={headerStatus}
+        meta={headerMeta}
+        agentIsWorking={agentIsWorking}
+        waitLabel={waitLabel}
+        agentName={agent.name}
+        memberCount={memberCount}
+        hasChannel={Boolean(view?.channel)}
+        onOpenSettings={handleOpenSettings}
+      />
 
-      <div className="agent-conversation-history" ref={historyRef}>
-        {loading && (
-          <div className="agent-conversation-state">
-            <LoaderIcon className="animate-spin" size={18} /> Opening {agent.name}…
-          </div>
-        )}
-        {!loading && !hasHistory && !(view?.pending_messages?.length) && !pendingUserMessage && (
-          <div className="agent-conversation-empty">
-            <span className="agent-conversation-empty-avatar">
-              <BotIcon size={26} />
-              <span />
-            </span>
-            <h2>{memberCount > 1 ? headerTitle : `Message ${agent.name}`}</h2>
-            <p>
-              {memberCount > 1
-                ? "Talk to the room. Anyone who has something useful to add can reply. Use @ if you want a specific person."
-                : "Work directly with this agent. Use @ to bring someone else into this channel."}
-            </p>
-            <div className="agent-starter-grid">
-              <button onClick={() => setInput("What can we do from here?")}>
-                <SparklesIcon size={14} /> What can we do?
-              </button>
-              <button onClick={() => setInput("Investigate the current task and report what you find.")}>
-                <MessageSquareIcon size={14} /> Start an investigation
-              </button>
-            </div>
-          </div>
-        )}
-        {conversationItems.map((item) => {
-          if (overlayHidesTimelineTurn(item, liveTurn, view?.active_run?.run.id)) {
-            return null;
-          }
-          if (item.type === "peer") {
-            const metadata = messageMetadata(item.message);
-            const status = deliveryStatus(metadata?.message_id, "Processed");
-            const sender = metadata?.from_agent_id ? agentsById.get(metadata.from_agent_id) : undefined;
-            return (
-              <PeerMessageCard
-                key={item.key}
-                senderName={metadata?.from_display_name || sender?.name || "Agent"}
-                senderColor={sender?.color}
-                content={metadata?.display_content || item.message.content}
-                kind={metadata?.direction === "inbound_reply" ? "reply" : "message"}
-                priority={Boolean(metadata?.priority)}
-                status={status}
-              />
-            );
-          }
-          if (item.type === "user") {
-            const metadata = messageMetadata(item.message);
-            const status = metadata?.direction === "outbound_request"
-              ? deliveryStatus(metadata.message_id, "Replied")
-              : null;
-            const waitingHere =
-              item.key === trailingUserKey &&
-              !showPendingUser &&
-              extraPendingMessages.length === 0 &&
-              !showLiveTurn &&
-              Boolean(waitLabel);
-            return (
-              <div className="agent-conversation-user-group" key={item.key}>
-                <div className="message-row user-row">
-                  <div className="user-msg">{item.message.content}</div>
-                </div>
-                {metadata?.direction === "outbound_request" && (
-                  <div className={`agent-delivery-card${status?.startsWith("Failed") || status?.startsWith("Needs") ? " error" : ""}`}>
-                    {metadata.priority ? <ZapIcon size={12} /> : <CheckCircleIcon size={12} />}
-                    <span>{metadata.priority ? "Priority messaged" : "Messaged"} {metadata.to_display_name}</span>
-                    {status && <span>· {status}</span>}
-                  </div>
-                )}
-                {waitingHere && (
-                  <div className="agent-pending-message-status">
-                    <LoaderIcon className="animate-spin" size={12} /> {waitLabel}
-                  </div>
-                )}
-              </div>
-            );
-          }
-          if (item.type === "system") {
-            return (
-              <div className="agent-channel-system" key={item.key}>
-                {item.text}
-              </div>
-            );
-          }
-          if (item.type === "card") {
-            return (
-              <ChannelEntryCard
-                key={item.key}
-                kind={item.kind}
-                title={item.title}
-                body={item.body}
-              />
-            );
-          }
-          if (item.type === "pass_fold") {
-            return (
-              <div className="agent-channel-system" key={item.key}>
-                {item.count} passed
-              </div>
-            );
-          }
-          const receipts = placedReplies.byTurnKey.get(item.key) ?? [];
-          return (
-            <div key={item.key} className="agent-turn-with-receipts">
-              <AgentTurnFrame
-                name={speakerName(item.agentId)}
-                working={false}
-                color={speakerColor(item.agentId)}
-                error={item.error}
-                entry={item.entry}
-              />
-              {receipts.map((event) => (
-                <ReplyReceipt
-                  key={`reply-${event.message_id ?? event.payload.to}`}
-                  fromName={agent.name}
-                  toName={event.payload.to}
-                  status={deliveryStatus(event.message_id, "Delivered")}
-                />
-              ))}
-            </div>
-          );
-        })}
-        {historyLeftoverReceipts.map((event) => (
-          <ReplyReceipt
-            key={`reply-leftover-${event.message_id ?? event.payload.to}`}
-            fromName={agent.name}
-            toName={event.payload.to}
-            status={deliveryStatus(event.message_id, "Delivered")}
-          />
-        ))}
-        {showPendingUser && pendingUserMessage && (
-          <div className="agent-conversation-user-group pending" data-testid="pending-user-message">
-            <div className="message-row user-row">
-              <div className="user-msg">{pendingUserMessage}</div>
-            </div>
-            <div className="agent-pending-message-status">
-              <LoaderIcon className="animate-spin" size={12} /> {waitLabel || "Waiting for agent"}
-            </div>
-          </div>
-        )}
-        {extraPendingMessages.map((message) => (
-            <div
-              className="agent-conversation-user-group pending"
-              data-testid="pending-user-message"
-              key={message.turn_id}
-            >
-              <div className="message-row user-row">
-                <div className="user-msg">{message.content}</div>
-              </div>
-              <div className="agent-pending-message-status">
-                <LoaderIcon className="animate-spin" size={12} /> {waitLabel || "Waiting for agent"}
-              </div>
-            </div>
-          ))}
-        {pendingInboundEvents.map((event) => {
-          const status = deliveryStatus(event.message_id, "Processed");
-          const sender = event.payload.from ? agentsByName.get(event.payload.from) : undefined;
-          return (
-            <PeerMessageCard
-              key={`pending-${event.message_id}`}
-              senderName={event.payload.from || "Agent"}
-              senderColor={sender?.color}
-              content={event.payload.display_content || "Message received"}
-              kind={event.payload.kind === "reply" ? "reply" : "message"}
-              priority={Boolean(event.payload.priority)}
-              status={status || "Waiting for agent"}
-              pending
-            />
-          );
-        })}
-        {visibleFinishedLiveTurns.map((turn) => (
-          <div key={`finished-${turn.turnId}`} className="agent-turn-with-receipts">
-            <AgentTurnFrame
-              name={speakerName(turn.agentId)}
-              working={false}
-              color={speakerColor(turn.agentId)}
-              entry={liveTurnEntry(turn)}
-            />
-          </div>
-        ))}
-        {showLiveTurn && liveTurn && (
-          <div className="agent-turn-with-receipts">
-            <AgentTurnFrame
-              name={speakerName(liveTurn.agentId)}
-              working={!liveTurn.endTime}
-              color={speakerColor(liveTurn.agentId)}
-              entry={liveTurnEntry(liveTurn)}
-            />
-            {liveReplyReceipts.map((event) => (
-              <ReplyReceipt
-                key={`reply-live-${event.message_id ?? event.payload.to}`}
-                fromName={agent.name}
-                toName={event.payload.to}
-                status={deliveryStatus(event.message_id, "Delivered")}
-              />
-            ))}
-          </div>
-        )}
-        {pendingApprovals.map((approval) => {
-          const approvalKey = `${approval.turn_id}:${approval.prompt_id}`;
-          const resolvingChoice = resolvingApprovals[approvalKey];
-          return (
-          <div className="agent-approval-card" key={approvalKey} aria-busy={Boolean(resolvingChoice)}>
-            <div className="agent-approval-header">
-              <strong>Approval Required: {approval.tool_name || "tool"}</strong>
-              {approval.danger_level && (
-                <span className={`danger-badge danger-${approval.danger_level}`}>
-                  {approval.danger_level}
-                </span>
-              )}
-            </div>
-            <p>{approval.explanation || `${agent.name} wants to use a tool.`}</p>
-            <pre>{typeof approval.tool_input === "string"
-              ? approval.tool_input
-              : JSON.stringify(approval.tool_input ?? {}, null, 2)}</pre>
-            <div className="agent-approval-actions">
-              <button className="btn-deny" disabled={Boolean(resolvingChoice)} aria-pressed={resolvingChoice === "deny"} onClick={() => void respondToApproval(approval, "deny")}>Deny Once</button>
-              <button className="btn-allow" disabled={Boolean(resolvingChoice)} aria-pressed={resolvingChoice === "allow_once"} onClick={() => void respondToApproval(approval, "allow_once")}>Allow Once</button>
-              <button className="btn-allow" disabled={Boolean(resolvingChoice)} aria-pressed={resolvingChoice === "allow_session"} onClick={() => void respondToApproval(approval, "allow_session")}>Allow for this run</button>
-            </div>
-            {resolvingChoice && <small className="agent-approval-resolving">Applying your choice…</small>}
-          </div>
-          );
-        })}
-        {passFold && (
-          <div className="agent-channel-system">{passFold.count} passed</div>
-        )}
-        {runOutcome && (runOutcome.successful_post_ids.length > 0 || runOutcome.failed_agents.length > 0) && (
-          <div className="agent-channel-system">
-            {runOutcome.successful_post_ids.length} replies
-            {runOutcome.passed_agents.length ? ` · ${runOutcome.passed_agents.length} passed` : ""}
-            {runOutcome.failed_agents.length ? ` · ${runOutcome.failed_agents.length} failed` : ""}
-          </div>
-        )}
-        {(view?.queued_runs ?? []).map((queued) => (
-          <div className="agent-channel-system" key={queued.run_id}>
-            Queued #{queued.queue_position + 1}
-            {queued.speaker_plan_snapshot?.agent_ids?.length
-              ? ` · ${queued.speaker_plan_snapshot.agent_ids.length} speakers`
-              : ""}
-          </div>
-        ))}
-        {view?.wait_reason === "run_failed" && (
-          <div className="agent-channel-system">
-            <button type="button" className="agent-retry-turn" onClick={() => void retryInterrupted()}>
-              Retry interrupted turn
-            </button>
-          </div>
-        )}
-      </div>
+      <RoomBoardBar board={roomBoard} />
 
-      <div className="agent-conversation-composer">
-        {error && <div className="agent-conversation-error"><AlertTriangleIcon size={13} /> {error}</div>}
-        <div className="agent-conversation-input-wrap">
-          {mentionPickerOpen && (
-            <div className="agent-conversation-mentions" role="listbox" aria-label="Mention">
-              <div className="agent-mentions-heading">Mention</div>
-              {mentionOptions.map((option, index) => (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="option"
-                  aria-selected={index === mentionIndex}
-                  className={index === mentionIndex ? "selected" : undefined}
-                  onMouseEnter={() => setMentionIndex(index)}
-                  onClick={() => insertMention(option)}
-                >
-                  {option.kind === "all" ? (
-                    <span className="agent-mention-avatar"><UsersIcon size={13} /></span>
-                  ) : (
-                    <span
-                      className="agent-mention-avatar"
-                      style={{ "--mention-color": option.agent.color || "var(--accent)" } as React.CSSProperties}
-                    ><BotIcon size={13} /></span>
-                  )}
-                  <span>{option.name}</span>
-                  <small>{option.description}</small>
-                </button>
-              ))}
-            </div>
-          )}
-          {selectedMentions.length > 0 && (
-            <div className="agent-selected-mentions">
-              {selectedMentions.map((mention) => {
-                const mentionedAgent = agentsById.get(mention.agent_id);
-                return (
-                  <span key={mention.agent_id}>
-                    <BotIcon size={11} /> {mentionedAgent?.name || mention.token.slice(1)}
-                    <button onClick={() => removeMention(mention)} aria-label={`Remove ${mentionedAgent?.name || mention.token}`}>
-                      <XIcon size={11} />
-                    </button>
-                  </span>
-                );
-              })}
-            </div>
-          )}
-          <textarea
-            value={input}
-            onChange={(event) => setInput(event.target.value)}
-            onKeyDown={onKeyDown}
-            placeholder={
-              memberCount > 1
-                ? "Message the channel… @all or @name"
-                : `Message ${agent.name}… Use @ to bring someone in`
-            }
-            rows={2}
-            disabled={loading}
-          />
-          <div className="agent-composer-footer">
-            <span>
-              Enter to send · Shift + Enter for new line
-              {queueDepth > 0 ? ` · ${queueDepth} queued` : ""}
-            </span>
-            <div className="agent-composer-actions">
-              {showStop && (
-                <button
-                  className="agent-conversation-send stop"
-                  onClick={() => void stopRun()}
-                  disabled={loading}
-                  aria-label="Stop run"
-                  type="button"
-                >
-                  <StopCircleIcon size={15} />
-                </button>
-              )}
-              <button
-                className="agent-conversation-send"
-                onClick={() => void send()}
-                disabled={!input.trim() || loading}
-                aria-label="Send message"
-                type="button"
-              >
-                {sending
-                  ? <LoaderIcon className="animate-spin" size={15} />
-                  : <SendIcon size={15} />}
-              </button>
-            </div>
-          </div>
-        </div>
+      <ConversationTimeline
+        loading={loading}
+        hasHistory={hasHistory}
+        agentName={agent.name}
+        agentColor={agent.color}
+        headerTitle={headerTitle}
+        memberCount={memberCount}
+        conversationItems={conversationItems}
+        liveTurn={liveTurn}
+        parallelLiveTurns={parallelLiveTurns}
+        activeRunId={view?.active_run?.run.id}
+        agentsById={agentsById}
+        agentsByName={agentsByName}
+        trailingUserKey={trailingUserKey}
+        showPendingUser={showPendingUser}
+        pendingUserMessage={pendingUserMessage}
+        extraPendingMessages={extraPendingMessages}
+        waitLabel={waitLabel}
+        placedReplies={placedReplies}
+        historyLeftoverReceipts={historyLeftoverReceipts}
+        liveReplyReceipts={liveReplyReceipts}
+        visibleFinishedLiveTurns={visibleFinishedLiveTurns}
+        pendingInboundEvents={pendingInboundEvents}
+        pendingApprovals={pendingApprovals}
+        resolvingApprovals={resolvingApprovals}
+        passFold={passFold}
+        runOutcome={runOutcome}
+        queuedRuns={view?.queued_runs ?? []}
+        waitReason={view?.wait_reason}
+        deliveryStatus={deliveryStatus}
+        onSetInput={setInput}
+        onRespondApproval={respondToApproval}
+        onRetryInterrupted={() => void retryInterrupted()}
+        onMarkRead={handleMarkRead}
+        maxEntrySequence={maxEntrySequence}
+      />
+
+      <ConversationComposer
+        input={input}
+        onChangeInput={setInput}
+        onKeyDown={onKeyDown}
+        placeholder={
+          memberCount > 1
+            ? "Message the channel… @all or @name"
+            : `Message ${agent.name}… Use @ to bring someone in`
+        }
+        disabled={loading}
+        sending={sending}
+        showStop={showStop}
+        queueDepth={queueDepth}
+        error={error}
+        selectedMentions={selectedMentions}
+        agentsById={agentsById}
+        onRemoveMention={removeMention}
+        mentionPickerOpen={mentionPickerOpen}
+        mentionOptions={mentionOptions}
+        mentionIndex={mentionIndex}
+        onSelectMentionIndex={setMentionIndex}
+        onInsertMention={insertMention}
+        onSend={() => void send()}
+        onStop={() => void stopRun()}
+      />
+
       {view?.channel && (
         <ChannelSettingsModal
           isOpen={settingsOpen}
@@ -1064,7 +906,6 @@ export function AgentConversationChat({
         />
       )}
       {dialogElement}
-      </div>
     </div>
   );
 }

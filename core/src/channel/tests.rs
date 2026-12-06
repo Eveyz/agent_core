@@ -3,9 +3,10 @@ use crate::memory::storage::Storage;
 use crate::types::Role;
 
 use super::{
-    ChannelEntryType, ChannelRunMode, ChannelStore, CreateChannel, MembershipRole, TurnOutcome,
-    USER_AUTHOR, group_room_orchestration, is_silent_reply, parse_turn_outcome, project,
-    resolved_title, speaker_plan, store::list_artifacts_under, store::resolve_workspace_child,
+    ChannelEntryType, ChannelRunMode, ChannelStore, CreateChannel, MemberProfile, MembershipRole,
+    TurnOutcome, USER_AUTHOR, group_room_orchestration, is_silent_reply, mentioned_member_ids,
+    parse_turn_outcome, project, resolve_responders, resolved_title, speaker_plan,
+    store::list_artifacts_under, store::resolve_workspace_child, strip_outcome_from_messages,
     text_addresses_all, visible_turn_text,
 };
 
@@ -263,7 +264,7 @@ fn unaddressed_team_with_a_reviewer_runs_work_then_review() {
 }
 
 #[test]
-fn mentions_address_only_those_members_and_require_a_reply() {
+fn mentions_invite_those_members_who_may_pass() {
     let (_directory, store) = store_with_agents();
     let channel = store
         .create(CreateChannel {
@@ -275,7 +276,8 @@ fn mentions_address_only_those_members_and_require_a_reply() {
         .expect("team");
     let plan = speaker_plan(&channel, &["reviewer".into()]).expect("plan");
     assert_eq!(plan.agent_ids, ["reviewer"]);
-    assert!(!plan.optional_reply);
+    assert!(plan.optional_reply);
+    assert_eq!(plan.mode, ChannelRunMode::Discussion);
 }
 
 #[test]
@@ -330,6 +332,8 @@ fn silent_replies_are_detected_even_when_fenced() {
     assert!(is_silent_reply("NO_REPLY"));
     assert!(is_silent_reply("  no_reply  "));
     assert!(is_silent_reply("```\nNO_REPLY\n```"));
+    assert!(is_silent_reply("(pass)"));
+    assert!(is_silent_reply("pass"));
     assert!(!is_silent_reply("I can help with that."));
     assert_eq!(
         parse_turn_outcome("looks good\nVERIFIED"),
@@ -348,11 +352,26 @@ fn silent_replies_are_detected_even_when_fenced() {
         Some("I'm the debugger on this team.")
     );
     assert_eq!(visible_turn_text("NO_REPLY"), None);
+    assert_eq!(visible_turn_text("(pass)"), None);
     assert_eq!(visible_turn_text("```\nNO_REPLY\n```"), None);
     assert_eq!(visible_turn_text("VERIFIED"), None);
+    assert_eq!(visible_turn_text("NO_RESPONSE"), None);
+    assert!(is_silent_reply("NO_RESPONSE"));
     assert_eq!(
         visible_turn_text("Created pandas_demo.py\nCOMPLETED").as_deref(),
         Some("Created pandas_demo.py")
+    );
+    assert_eq!(
+        visible_turn_text("NO_REPLY\nI have nothing to add.").as_deref(),
+        Some("I have nothing to add.")
+    );
+    assert_eq!(
+        visible_turn_text("min should be 25\nCHANGES_REQUESTED").as_deref(),
+        Some("min should be 25")
+    );
+    assert_eq!(
+        visible_turn_text("pandas_demo.py was not found\nBLOCKED").as_deref(),
+        Some("pandas_demo.py was not found")
     );
 }
 
@@ -364,8 +383,66 @@ fn group_room_prompt_asks_unaddressed_members_to_stay_quiet() {
         &["Coder".into(), "Reviewer".into()],
         true,
     );
-    assert!(prompt.contains("NO_REPLY"));
+    assert!(prompt.contains("(pass)"));
     assert!(prompt.contains("not to you specifically"));
+    assert!(prompt.contains("@Coder"));
+    assert!(prompt.contains("@Reviewer"));
+    assert!(prompt.contains("write @TheirName"));
+}
+
+#[test]
+fn mentioned_member_ids_match_at_tokens_to_current_members() {
+    let members = vec![
+        MemberProfile::from_id("coder"),
+        MemberProfile::from_id("reviewer"),
+    ];
+    assert_eq!(
+        mentioned_member_ids("@reviewer please review", &members),
+        vec!["reviewer".to_string()]
+    );
+    assert_eq!(
+        mentioned_member_ids("@Reviewer, take a look.", &members),
+        vec!["reviewer".to_string()]
+    );
+    assert_eq!(mentioned_member_ids("@all go", &members).len(), 2);
+    assert!(mentioned_member_ids("coder already asked", &members).is_empty());
+}
+
+#[test]
+fn resolve_responders_invites_the_room_until_someone_is_named() {
+    let members = vec![
+        MemberProfile::from_id("coder"),
+        MemberProfile::from_id("reviewer"),
+    ];
+    assert_eq!(
+        resolve_responders(&members, &["hello team".into()]),
+        vec!["coder".to_string(), "reviewer".to_string()]
+    );
+    assert_eq!(
+        resolve_responders(
+            &members,
+            &["hello team".into(), "@reviewer please look".into()]
+        ),
+        vec!["reviewer".to_string()]
+    );
+    assert_eq!(
+        resolve_responders(&members, &["@all let's go".into()]).len(),
+        2
+    );
+}
+
+#[test]
+fn trailing_outcome_token_is_stripped_from_the_last_assistant_message() {
+    let mut messages = vec![
+        crate::types::Message::assistant("checking files\nNO_REPLY"),
+        crate::types::Message::assistant("I'll wait for a decision.\nCOMPLETED"),
+    ];
+    strip_outcome_from_messages(&mut messages);
+    assert_eq!(messages[0].content.as_deref(), Some("checking files"));
+    assert_eq!(
+        messages[1].content.as_deref(),
+        Some("I'll wait for a decision.")
+    );
 }
 
 #[test]
@@ -433,4 +510,187 @@ fn list_artifacts_under_returns_relative_file_paths() {
             .any(|artifact| artifact.relative_path == "pandas_demo.py"),
         "{artifacts:?}"
     );
+}
+
+#[test]
+fn parse_turn_outcome_strips_markdown_and_punctuation_on_final_line() {
+    assert_eq!(
+        parse_turn_outcome("all checks pass\n**VERIFIED.**"),
+        TurnOutcome::Verified
+    );
+    assert_eq!(parse_turn_outcome("_NO_REPLY_:"), TurnOutcome::Silent);
+    assert_eq!(
+        parse_turn_outcome("done\n`COMPLETED`!"),
+        TurnOutcome::Completed
+    );
+    assert_eq!(
+        parse_turn_outcome("needs fix\n**CHANGES_REQUESTED**."),
+        TurnOutcome::ChangesRequested
+    );
+    assert_eq!(
+        parse_turn_outcome("missing dependency\n_BLOCKED_!"),
+        TurnOutcome::Blocked
+    );
+}
+
+#[test]
+fn non_git_workspace_collect_artifacts_skips_heavy_build_dirs() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::write(root.join("report.md"), "# hi\n").unwrap();
+    for dir in [
+        "node_modules/pkg",
+        "target/debug",
+        "dist",
+        "build",
+        ".venv/lib",
+        "__pycache__",
+    ] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("ignored.txt"), "x").unwrap();
+    }
+    let artifacts = list_artifacts_under(root).unwrap();
+    let paths: Vec<_> = artifacts.iter().map(|a| a.relative_path.as_str()).collect();
+    assert_eq!(paths, vec!["report.md"]);
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git command");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn git_worktree_clean_has_zero_artifacts_and_apply_back_syncs_committed_changes() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let repo = directory.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "test@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test User"]);
+
+    for i in 0..20 {
+        std::fs::write(repo.join(format!("file_{i:02}.txt")), format!("initial {i}\n")).unwrap();
+    }
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial 20 files"]);
+    let head = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let storage =
+        Storage::new(directory.path().join("test.db").to_str().expect("path")).expect("storage");
+    crate::agent_registry::create(
+        &storage,
+        &AgentDef {
+            id: "coder".into(),
+            name: "Coder".into(),
+            ..AgentDef::default()
+        },
+    )
+    .expect("agent");
+    let now = chrono::Utc::now().to_rfc3339();
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO projects (id, name, path, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            rusqlite::params!["proj-1", "Test Repo", repo.to_string_lossy(), now],
+        )
+        .unwrap();
+
+    let channels_root = directory.path().join("channels");
+    let store = ChannelStore::with_channels_dir(storage, &channels_root);
+    let channel = store.create_direct("coder", "proj-1").expect("channel");
+
+    let recorded_base =
+        std::fs::read_to_string(channels_root.join(&channel.id).join(".agverse-base-commit"))
+            .expect("base commit file");
+    assert_eq!(recorded_base.trim(), head);
+
+    // Clean worktree with 20 unmodified repo files MUST report 0 artifacts.
+    assert!(store.list_artifacts(&channel.id).unwrap().is_empty());
+    assert_eq!(
+        store.apply_back(&channel.id).unwrap(),
+        "No workspace changes to apply."
+    );
+
+    // Modify, add, rename, and delete files, then COMMIT inside the channel worktree.
+    let worktree = channels_root.join(&channel.id).join("workspace");
+    std::fs::write(worktree.join("file_01.txt"), "modified in channel\n").unwrap();
+    std::fs::write(worktree.join("added.txt"), "brand new\n").unwrap();
+    run_git(&worktree, &["mv", "file_02.txt", "renamed_02.txt"]);
+    run_git(&worktree, &["rm", "file_03.txt"]);
+    run_git(&worktree, &["add", "."]);
+    run_git(&worktree, &["commit", "-m", "channel edits"]);
+
+    let artifacts = store.list_artifacts(&channel.id).unwrap();
+    let artifact_paths: Vec<_> = artifacts.iter().map(|a| a.relative_path.as_str()).collect();
+    assert_eq!(
+        artifact_paths,
+        vec!["added.txt", "file_01.txt", "renamed_02.txt"]
+    );
+
+    let msg = store.apply_back(&channel.id).unwrap();
+    assert!(msg.contains("path(s)"), "unexpected message: {msg}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("file_01.txt")).unwrap(),
+        "modified in channel\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("added.txt")).unwrap(),
+        "brand new\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.join("renamed_02.txt")).unwrap(),
+        "initial 2\n"
+    );
+    assert!(!repo.join("file_02.txt").exists());
+    assert!(!repo.join("file_03.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(repo.join("file_00.txt")).unwrap(),
+        "initial 0\n"
+    );
+
+    // Deleting channel cleans worktree, channel/<short_id> branch, dir, and DB rows.
+    let short_id = &channel.id[..8];
+    store.delete(&channel.id).unwrap();
+    assert!(!channels_root.join(&channel.id).exists());
+    let branch_exists = std::process::Command::new("git")
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/channel/{short_id}"),
+        ])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success();
+    assert!(!branch_exists, "channel branch should be deleted");
+    assert!(store.get(&channel.id).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_pointing_outside_workspace_are_rejected() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let workspace = directory.path().join("workspace");
+    let outside = directory.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), "top secret").unwrap();
+
+    std::os::unix::fs::symlink(outside.join("secret.txt"), workspace.join("escape.txt")).unwrap();
+    assert!(resolve_workspace_child(&workspace, "escape.txt").is_err());
+
+    std::os::unix::fs::symlink(&outside, workspace.join("escape_dir")).unwrap();
+    assert!(resolve_workspace_child(&workspace, "escape_dir/secret.txt").is_err());
 }

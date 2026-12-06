@@ -71,11 +71,11 @@ export function AgentsPage() {
               <div className="agent-swarm-home-mark">
                 <BotIcon size={25} />
               </div>
-              <span className="agent-swarm-home-eyebrow">Directory</span>
-              <h1>Agents are members, not rooms.</h1>
+              <span className="agent-swarm-home-eyebrow">Agent Directory</span>
+              <h1>Meet your AI team.</h1>
               <p>
-                Create a persona here. Chat lives in Recents: click an agent to open its latest
-                Direct, or create a Channel to work with several agents together.
+                Create and configure custom AI personas with specialized skills and memory.
+                Click an agent to open its Direct chat, or create a Channel to collaborate with several agents together.
               </p>
               <button className="agent-swarm-create" onClick={() => setNewAgentOpen(true)}>
                 <PlusIcon size={15} /> Create agent

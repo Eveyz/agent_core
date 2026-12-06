@@ -196,9 +196,11 @@ impl ContextSegment {
         stability: Stability,
     ) -> Self {
         let trust = match name {
-            "identity" | "principles" | "skill_catalog" | "loaded_skills" => {
-                ContextTrust::Instruction
-            }
+            "identity"
+            | "principles"
+            | "project_instructions"
+            | "skill_catalog"
+            | "loaded_skills" => ContextTrust::Instruction,
             "active_memory" => ContextTrust::UserDerived,
             _ => ContextTrust::Runtime,
         };
@@ -294,10 +296,17 @@ pub struct ContextEngine {
     /// When the elapsed time exceeds the provider's idle TTL (e.g.
     /// DeepSeek ~5 min), the next request will be a cold miss.
     last_turn_timestamp: Option<std::time::Instant>,
+
+    /// Estimated token count of serialized JSON tool definitions sent on the wire.
+    tool_definitions_tokens: usize,
+    /// Fingerprint of the last tool definitions used to compute `tool_definitions_tokens`.
+    tool_definitions_fingerprint: Option<u64>,
+    /// EMA calibration ratio between provider-reported prompt tokens and local estimates.
+    token_calibration_ratio: f64,
 }
 
 impl ContextEngine {
-    /// Create a new ContextEngine with default 7-segment setup.
+    /// Create a new ContextEngine with default 9-segment setup.
     pub fn new(system_prompt: &str, max_tokens: usize) -> Self {
         let mut engine = Self {
             segments: HashMap::new(),
@@ -309,12 +318,15 @@ impl ContextEngine {
             stable_segment_names: Vec::new(),
             compressor: Compressor::new(),
             last_turn_timestamp: None,
+            tool_definitions_tokens: 0,
+            tool_definitions_fingerprint: None,
+            token_calibration_ratio: 1.0,
         };
         engine.init_segments(system_prompt);
         engine
     }
 
-    /// Initialize the 8 standard segments.
+    /// Initialize the 9 standard segments.
     fn init_segments(&mut self, base_identity: &str) {
         // Segment 1: IDENTITY — who the agent is
         let mut identity = ContextSegment::new(
@@ -341,21 +353,24 @@ impl ContextEngine {
         self.stable_segment_names.push("principles".to_string());
         self.segments.insert("principles".to_string(), principles);
 
-        // Segment 3: ENVIRONMENT — OS, CWD, git, time
-        let env = ContextSegment::new(
-            "environment",
-            "Environment",
+        // Segment 3: PROJECT INSTRUCTIONS — repo-local AGENTS.md / agverse.md / global rules
+        // Placed in the frozen Stable prefix so KV cache stays warm across turns.
+        let project_instructions = ContextSegment::new(
+            "project_instructions",
+            "Project Instructions",
             2,
-            200,
-            RefreshPolicy::PerTurn,
-            Stability::SemiStable,
+            3_500,
+            RefreshPolicy::OnEvent,
+            Stability::Stable,
         );
-        self.segments.insert("environment".to_string(), env);
+        self.stable_segment_names
+            .push("project_instructions".to_string());
+        self.segments
+            .insert("project_instructions".to_string(), project_instructions);
 
-        // Segment 4: TOOL CATALOG — available tools
-        // Stable: tool list doesn't change within a session, so it stays
-        // in the frozen system prompt for maximum cache hits.
-        let tools = ContextSegment::new(
+        // Segment 4: TOOL CATALOG — disabled by default because structured `tools`
+        // JSON schemas are already sent on the wire; kept for backward-compat APIs.
+        let mut tools = ContextSegment::new(
             "tool_catalog",
             "Tool Catalog",
             3,
@@ -363,56 +378,66 @@ impl ContextEngine {
             RefreshPolicy::OnRegister,
             Stability::Stable,
         );
-        self.stable_segment_names.push("tool_catalog".to_string());
+        tools.enabled = false;
         self.segments.insert("tool_catalog".to_string(), tools);
 
-        // Segment 5: ACTIVE MEMORY — core memory + recall results
+        // Segment 5: ENVIRONMENT — OS, CWD, git, date
+        let env = ContextSegment::new(
+            "environment",
+            "Environment",
+            4,
+            200,
+            RefreshPolicy::PerTurn,
+            Stability::SemiStable,
+        );
+        self.segments.insert("environment".to_string(), env);
+
+        // Segment 6: ACTIVE MEMORY — core memory + cross-project catalog + recall results
         let memory = ContextSegment::new(
             "active_memory",
             "Active Memory",
-            4,
-            600,
+            5,
+            1_800,
             RefreshPolicy::PerTurn,
             Stability::Dynamic,
         );
         self.segments.insert("active_memory".to_string(), memory);
 
-        // Segment 6: LOADED SKILLS — instructions are high priority, but still
+        // Segment 7: EXECUTION PLAN — todo + task board
+        let plan = ContextSegment::new(
+            "execution_plan",
+            "Execution Plan",
+            6,
+            300,
+            RefreshPolicy::PerTurn,
+            Stability::Dynamic,
+        );
+        self.segments.insert("execution_plan".to_string(), plan);
+
+        // Segment 8: LOADED SKILLS — instructions are high priority, but still
         // bounded so a large/malicious skill cannot consume the whole model window.
         let skill_budget = ((self.max_tokens as f64 * 0.08) as usize).clamp(2_000, 16_000);
         let skills = ContextSegment::new(
             "loaded_skills",
             "Loaded Skills",
-            6,
+            7,
             skill_budget,
             RefreshPolicy::PerTurn,
             Stability::Dynamic,
         );
         self.segments.insert("loaded_skills".to_string(), skills);
 
-        // Compact discovery index is isolated from active instructions so a
-        // large catalog cannot truncate the body of an activated skill.
+        // Segment 9: SKILL CATALOG — compact discovery index isolated from active instructions.
         let skill_catalog = ContextSegment::new(
             "skill_catalog",
             "Skill Catalog",
-            7,
+            8,
             1_000,
             RefreshPolicy::PerTurn,
             Stability::Dynamic,
         );
         self.segments
             .insert("skill_catalog".to_string(), skill_catalog);
-
-        // EXECUTION PLAN — todo + task board
-        let plan = ContextSegment::new(
-            "execution_plan",
-            "Execution Plan",
-            5,
-            300,
-            RefreshPolicy::PerTurn,
-            Stability::Dynamic,
-        );
-        self.segments.insert("execution_plan".to_string(), plan);
     }
 
     // ── Segment setters ─────────────────────────────────────────────
@@ -427,6 +452,17 @@ impl ContextEngine {
     /// Set the PRINCIPLES segment (rules, permissions, conventions).
     pub fn set_principles(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("principles") {
+            seg.set_content(text);
+        }
+    }
+
+    /// Set the PROJECT INSTRUCTIONS segment (`AGENTS.md`, `agverse.md`, `agverse.local.md`,
+    /// and global/default rules). No-op when unchanged to keep the stable prefix cacheable.
+    pub fn set_project_instructions(&mut self, text: &str) {
+        if let Some(seg) = self.segments.get_mut("project_instructions") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
         }
     }
@@ -512,7 +548,12 @@ impl ContextEngine {
         let hard_cap = 10_000usize.min(self.max_tokens.saturating_sub(2_500).max(512));
         let critical_tokens: usize = segments
             .iter()
-            .filter(|seg| matches!(seg.name.as_str(), "identity" | "principles"))
+            .filter(|seg| {
+                matches!(
+                    seg.name.as_str(),
+                    "identity" | "principles" | "project_instructions"
+                )
+            })
             .map(|seg| seg.token_estimate())
             .sum();
         let prefix_budget = self
@@ -797,14 +838,62 @@ impl ContextEngine {
         result
     }
 
-    pub fn current_token_count(&self) -> usize {
+    /// Set the serialized JSON token overhead for active tool definitions.
+    /// Caches by fingerprint so unchanged tool schemas skip re-tokenization.
+    pub fn set_tool_definitions_tokens(&mut self, tools: &[crate::types::ToolDefinition]) {
+        use std::hash::{Hash, Hasher};
+
+        if tools.is_empty() {
+            self.tool_definitions_tokens = 0;
+            self.tool_definitions_fingerprint = None;
+            return;
+        }
+        let serialized = match serde_json::to_string(tools) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        serialized.hash(&mut hasher);
+        let fp = hasher.finish();
+        if self.tool_definitions_fingerprint == Some(fp) {
+            return;
+        }
+        self.tool_definitions_tokens = rough_token_count(&serialized);
+        self.tool_definitions_fingerprint = Some(fp);
+    }
+
+    /// Calibrate token estimates from provider-reported prompt token usage using
+    /// an exponential moving average clamped to `[0.8, 1.6]`.
+    pub fn calibrate_from_provider_usage(&mut self, actual_prompt_tokens: u64) {
+        if actual_prompt_tokens == 0 {
+            return;
+        }
+        let est = self.uncalibrated_token_count();
+        if est <= 256 {
+            return;
+        }
+        let observed = actual_prompt_tokens as f64 / est as f64;
+        self.token_calibration_ratio =
+            (0.7 * self.token_calibration_ratio + 0.3 * observed).clamp(0.8, 1.6);
+    }
+
+    fn uncalibrated_token_count(&self) -> usize {
         let system_tokens = rough_token_count(&self.assemble_system_prompt());
         let injection_tokens = rough_token_count(&self.assemble_context_injection());
-        let mut total = system_tokens + injection_tokens;
+        let mut total = system_tokens + injection_tokens + self.tool_definitions_tokens;
         for msg in &self.messages {
             total += message_token_count(msg);
         }
         total
+    }
+
+    pub fn current_token_count(&self) -> usize {
+        let est = self.uncalibrated_token_count();
+        if (self.token_calibration_ratio - 1.0).abs() < f64::EPSILON {
+            est
+        } else {
+            ((est as f64) * self.token_calibration_ratio).round() as usize
+        }
     }
 
     /// Token budget for this engine (model context window).
@@ -822,8 +911,8 @@ impl ContextEngine {
         };
 
         let system_tokens = seg("identity") + seg("principles");
-        let tools_tokens = seg("tool_catalog");
-        let rules_tokens = seg("active_memory");
+        let tools_tokens = seg("tool_catalog") + self.tool_definitions_tokens;
+        let rules_tokens = seg("project_instructions") + seg("active_memory");
         let skills_tokens = seg("loaded_skills") + seg("skill_catalog");
         let plan_tokens = seg("execution_plan");
         let env_tokens = seg("environment");
@@ -872,16 +961,22 @@ impl ContextEngine {
 
         let system_tokens = rough_token_count(&self.assemble_system_prompt());
         let injection_tokens = rough_token_count(&self.assemble_context_injection());
+        let fixed_tokens = system_tokens + injection_tokens + self.tool_definitions_tokens;
         let max_tokens = self.max_tokens;
+        let ratio = self.token_calibration_ratio;
 
         let result = self.compressor.run_pipeline(
             &mut self.messages,
             |msgs| {
-                let mut total = system_tokens + injection_tokens;
+                let mut total = fixed_tokens;
                 for msg in msgs {
                     total += message_token_count(msg);
                 }
-                total
+                if (ratio - 1.0).abs() < f64::EPSILON {
+                    total
+                } else {
+                    ((total as f64) * ratio).round() as usize
+                }
             },
             max_tokens,
         );
@@ -900,6 +995,13 @@ impl ContextEngine {
     pub fn prepare_summary(&self, num_turns: usize) -> Option<SummarizeRequest> {
         self.compressor
             .prepare_summary_compact(&self.messages, num_turns)
+    }
+
+    /// Prepare a budget-based summary request covering roughly `target_fraction`
+    /// of conversation tokens (works in both multi-turn and single-turn ReAct mode).
+    pub fn prepare_summary_by_budget(&self, target_fraction: f64) -> Option<SummarizeRequest> {
+        self.compressor
+            .prepare_summary_by_budget(&self.messages, target_fraction, message_token_count)
     }
 
     /// Apply a summary returned by the LLM (Stage 4).
@@ -974,38 +1076,154 @@ impl ContextEngine {
         }
     }
 
-    /// Micro-compact: summarize old messages, keeping recent N.
+    /// Micro-compact: atomic-group-safe fallback summarization keeping recent messages.
+    ///
+    /// - Preserves `messages[0]` (`Role::User`) in single-user-turn ReAct mode,
+    ///   inserting `Assistant(COMPACT_STEPS_ACK)` + `User(summary)` before the kept
+    ///   atomic groups.
+    /// - Never splits an `Assistant(tool_calls) <-> Tool` group.
+    /// - Inserts a `Role::User` summary in multi-turn mode (with `Assistant` ack
+    ///   if the kept suffix begins on `Role::User`).
     pub fn micro_compact(&mut self, keep_recent: usize) -> Option<String> {
-        if self.messages.len() <= keep_recent {
+        use crate::compressor::{
+            COMPACT_STEPS_ACK, COMPACT_TURNS_ACK, find_rolling_summary, is_compact_ack_message,
+            is_real_user_message, is_rolling_summary_message, partition_atomic_groups,
+            summary_prefix_end,
+        };
+        use crate::types::Role;
+
+        if self.messages.is_empty() || self.messages.len() <= keep_recent {
             return None;
         }
 
-        let split_point = self.messages.len() - keep_recent;
-        let old_messages: Vec<&Message> = self.messages[..split_point].iter().collect();
+        let real_users: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| is_real_user_message(m).then_some(i))
+            .collect();
 
-        let mut summary_parts = Vec::new();
-        for msg in &old_messages {
-            if let Some(ref content) = msg.content {
-                let preview = if content.len() > 200 {
-                    let end = content.floor_char_boundary(200);
-                    format!("{}...", &content[..end])
-                } else {
-                    content.clone()
-                };
-                summary_parts.push(format!("[{}]: {}", msg.role, preview));
+        let target_keep = keep_recent.max(1);
+        let prior_summary = find_rolling_summary(&self.messages);
+
+        let build_summary_text = |slice: &[Message], prior: Option<&crate::compressor::TurnSummary>| {
+            let mut summary_parts = Vec::new();
+            if let Some(p) = prior {
+                let ctx = p.to_context_string();
+                if !ctx.trim().is_empty() {
+                    summary_parts.push(ctx);
+                }
             }
+            let mut count = 0usize;
+            for msg in slice {
+                if is_compact_ack_message(msg) || is_rolling_summary_message(msg) {
+                    continue;
+                }
+                count += 1;
+                if let Some(ref content) = msg.content {
+                    let preview = if content.len() > 200 {
+                        let end = content.floor_char_boundary(200);
+                        format!("{}...", &content[..end])
+                    } else {
+                        content.clone()
+                    };
+                    summary_parts.push(format!("[{}]: {}", msg.role, preview));
+                }
+            }
+            format!(
+                "[Context summary of {} earlier messages]\n{}",
+                count.max(slice.len()),
+                summary_parts.join("\n")
+            )
+        };
+
+        if real_users.len() == 1 {
+            let user_idx = real_users[0];
+            let body_start = if user_idx == 0 {
+                summary_prefix_end(&self.messages).max(1)
+            } else {
+                user_idx + 1
+            };
+            if body_start >= self.messages.len() {
+                return None;
+            }
+            let groups = partition_atomic_groups(&self.messages[body_start..]);
+            if groups.len() <= 1 {
+                return None;
+            }
+            let mut kept_msgs = 0usize;
+            let mut split_group = groups.len();
+            for idx in (1..groups.len()).rev() {
+                kept_msgs += groups[idx].end - groups[idx].start;
+                split_group = idx;
+                if kept_msgs >= target_keep {
+                    break;
+                }
+            }
+            while split_group < groups.len()
+                && self.messages[body_start + groups[split_group].start].role == Role::Tool
+            {
+                split_group += 1;
+            }
+            if split_group == 0 || split_group >= groups.len() {
+                return None;
+            }
+
+            let split_idx = body_start + groups[split_group].start;
+            let summary = build_summary_text(
+                &self.messages[body_start..split_idx],
+                prior_summary.as_ref(),
+            );
+            let user_msg = self.messages[user_idx].clone();
+            let mut kept: Vec<Message> = self.messages[split_idx..].to_vec();
+            self.messages.clear();
+            self.messages.push(user_msg);
+            self.messages.push(Message::assistant(COMPACT_STEPS_ACK));
+            self.messages.push(Message::user(&summary));
+            self.messages.append(&mut kept);
+            return Some(summary);
         }
 
-        let summary = format!(
-            "[Context summary of {} earlier messages]\n{}",
-            old_messages.len(),
-            summary_parts.join("\n")
-        );
+        let body_start = summary_prefix_end(&self.messages);
+        if body_start >= self.messages.len() {
+            return None;
+        }
+        let groups = partition_atomic_groups(&self.messages[body_start..]);
+        if groups.len() <= 1 {
+            return None;
+        }
+        let mut kept_msgs = 0usize;
+        let mut split_group = groups.len();
+        for idx in (1..groups.len()).rev() {
+            kept_msgs += groups[idx].end - groups[idx].start;
+            split_group = idx;
+            if kept_msgs >= target_keep {
+                break;
+            }
+        }
+        while split_group < groups.len()
+            && self.messages[body_start + groups[split_group].start].role == Role::Tool
+        {
+            split_group += 1;
+        }
+        if split_group == 0 || split_group >= groups.len() {
+            return None;
+        }
 
-        self.messages.drain(..split_point);
-        // Summaries contain user/tool previews and must not be promoted into
-        // trusted System instructions.
-        self.messages.insert(0, Message::assistant(&summary));
+        let split_idx = body_start + groups[split_group].start;
+        let summary = build_summary_text(
+            &self.messages[body_start..split_idx],
+            prior_summary.as_ref(),
+        );
+        self.messages.drain(..split_idx);
+        self.messages.insert(0, Message::user(&summary));
+        if self
+            .messages
+            .get(1)
+            .is_some_and(|m| m.role == Role::User)
+        {
+            self.messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+        }
 
         Some(summary)
     }
@@ -1047,79 +1265,84 @@ impl ContextEngine {
     /// A leading `[RollingSummary]` / legacy `[Compressed turns…]` message is
     /// preserved (PLAN-0016) so file/decision memory survives the drop.
     pub fn chunked_drop(&mut self, keep_recent: usize) -> usize {
+        use crate::compressor::{
+            COMPACT_TURNS_ACK, is_real_user_message, is_rolling_summary_message,
+            summary_prefix_end,
+        };
+        use crate::types::Role;
+
         let original_len = self.messages.len();
         if original_len <= keep_recent {
             return 0;
         }
         let max_split_idx = original_len - keep_recent;
+        let summary_end = summary_prefix_end(&self.messages);
 
-        let preserve_summary = self
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .is_some_and(|c| {
-                c.starts_with(crate::compressor::ROLLING_SUMMARY_PREFIX)
-                    || c.starts_with("[Compressed turns")
-            });
-        let start = if preserve_summary { 1 } else { 0 };
-        if max_split_idx <= start {
-            return 0;
-        }
-
-        // Preferred: cut at the last User message at or before max_split_idx
-        // so entire conversation turns remain intact.
-        let drop_end = (start..=max_split_idx)
+        let drop_end = (summary_end..=max_split_idx)
             .rev()
-            .find(|&i| self.messages[i].role == crate::types::Role::User);
+            .find(|&i| is_real_user_message(&self.messages[i]));
 
         let Some(drop_end) = drop_end else {
             return 0;
         };
 
-        if drop_end > start {
-            self.messages.drain(start..drop_end);
+        if summary_end == 3 && drop_end >= 3 {
+            // Transitioning from single-turn `[User(task1), Assistant(ack), User(summary)]`
+            // to multi-turn by dropping `task1` up to `drop_end`. Preserve summary at front.
+            let mut summary_msg = self.messages[2].clone();
+            summary_msg.role = Role::User;
+            self.messages.drain(..drop_end);
+            self.messages.insert(0, summary_msg);
+            if self.messages.get(1).is_some_and(|m| m.role == Role::User) {
+                self.messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+            }
+        } else if drop_end > summary_end {
+            self.messages.drain(summary_end..drop_end);
+            if summary_end == 1
+                && self.messages.first().is_some_and(is_rolling_summary_message)
+                && self.messages.get(1).is_some_and(|m| m.role == Role::User)
+            {
+                // Ensure leading summary stays User and alternates before next User turn.
+                self.messages[0].role = Role::User;
+                self.messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+            }
         } else {
             return 0;
         }
 
-        let mut removed = drop_end - start;
-
-        // Defensive: never let the kept region begin with a dangling Tool
-        // message (guards against upstream compaction/summary producing a
-        // structure where a tool result lost its owning assistant). Skip a
-        // leading RollingSummary when checking.
-        let tool_check_idx = if self
-            .messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .is_some_and(|c| {
-                c.starts_with(crate::compressor::ROLLING_SUMMARY_PREFIX)
-                    || c.starts_with("[Compressed turns")
-            }) {
-            1
-        } else {
-            0
-        };
+        // Defensive: never let the kept region begin with a dangling Tool message.
+        let tool_check_idx = summary_prefix_end(&self.messages);
         while self
             .messages
             .get(tool_check_idx)
-            .map_or(false, |m| m.role == crate::types::Role::Tool)
+            .is_some_and(|m| m.role == Role::Tool)
         {
             self.messages.remove(tool_check_idx);
-            removed += 1;
         }
 
-        removed
+        original_len.saturating_sub(self.messages.len())
     }
 
     /// Drop whole old turns at the boundary whose resulting token count is
-    /// closest to `target_tokens`. The target is advisory: cuts happen only at
-    /// real User boundaries and at least `min_keep_recent` messages remain.
+    /// closest to `target_tokens`.
+    ///
+    /// - In multi-user-turn mode, cuts at real `User` boundaries keeping at least
+    ///   `min_keep_recent` messages.
+    /// - In single-user-turn ReAct mode (no second `Role::User` boundary in the
+    ///   droppable range), preserves `messages[0]` (and any existing rolling summary
+    ///   pair) and drops older atomic tool groups, keeping at least
+    ///   `min_keep_recent.max(1)` recent atomic tool groups.
     pub fn chunked_drop_to_target(
         &mut self,
         target_tokens: usize,
         min_keep_recent: usize,
     ) -> usize {
+        use crate::compressor::{
+            COMPACT_STEPS_ACK, find_rolling_summary, is_real_user_message,
+            partition_atomic_groups, summary_prefix_end,
+        };
+        use crate::types::Role;
+
         let current = self.current_token_count();
         if current <= target_tokens || self.messages.len() <= min_keep_recent {
             return 0;
@@ -1128,41 +1351,102 @@ impl ContextEngine {
         let message_tokens: Vec<usize> = self.messages.iter().map(message_token_count).collect();
         let conversation_tokens: usize = message_tokens.iter().sum();
         let non_conversation_tokens = current.saturating_sub(conversation_tokens);
-        let preserve_summary = self
-            .messages
-            .first()
-            .and_then(|message| message.content.as_deref())
-            .is_some_and(|content| {
-                content.starts_with(crate::compressor::ROLLING_SUMMARY_PREFIX)
-                    || content.starts_with("[Compressed turns")
-            });
-        let start = usize::from(preserve_summary);
+        let summary_end = summary_prefix_end(&self.messages);
         let max_split_idx = self.messages.len().saturating_sub(min_keep_recent);
-        if max_split_idx <= start {
-            return 0;
-        }
 
         let mut suffix_tokens = vec![0usize; self.messages.len() + 1];
         for index in (0..self.messages.len()).rev() {
             suffix_tokens[index] = suffix_tokens[index + 1] + message_tokens[index];
         }
-        let preserved_tokens = if preserve_summary {
-            message_tokens[0]
+        let preserved_summary_tokens: usize = message_tokens[..summary_end].iter().sum();
+
+        if max_split_idx > summary_end || (summary_end == 3 && max_split_idx >= 3) {
+            let drop_end = (1..=max_split_idx)
+                .filter(|&index| {
+                    is_real_user_message(&self.messages[index])
+                        && (index > summary_end || (summary_end == 3 && index >= 3))
+                })
+                .min_by_key(|&index| {
+                    let resulting_tokens = non_conversation_tokens
+                        + preserved_summary_tokens
+                        + suffix_tokens[index];
+                    resulting_tokens.abs_diff(target_tokens)
+                });
+
+            if let Some(index) = drop_end {
+                let removed = self.chunked_drop(self.messages.len() - index);
+                if removed > 0 {
+                    return removed;
+                }
+            }
+        }
+
+        // Single-user-turn ReAct fallback: preserve the sole real User task and
+        // drop older atomic tool groups after it (and after any rolling summary pair).
+        let real_users: Vec<usize> = self
+            .messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| is_real_user_message(m).then_some(i))
+            .collect();
+        if real_users.len() != 1 {
+            return 0;
+        }
+
+        let user_idx = real_users[0];
+        let body_start = if user_idx == 0 {
+            summary_end.max(1)
         } else {
-            0
+            user_idx + 1
+        };
+        if body_start >= self.messages.len() {
+            return 0;
+        }
+
+        let groups = partition_atomic_groups(&self.messages[body_start..]);
+        let keep_groups = min_keep_recent.max(1);
+        if groups.len() <= keep_groups {
+            return 0;
+        }
+        let max_drop_group = groups.len() - keep_groups;
+        let preserved_prefix_tokens = if user_idx == 0 {
+            message_tokens[..body_start].iter().sum::<usize>()
+        } else {
+            message_tokens[user_idx] + message_tokens[..user_idx].iter().sum::<usize>()
         };
 
-        let drop_end = ((start + 1)..=max_split_idx)
-            .filter(|&index| self.messages[index].role == crate::types::Role::User)
-            .min_by_key(|&index| {
+        let best_group = (1..=max_drop_group)
+            .filter(|&k| self.messages[body_start + groups[k].start].role != Role::Tool)
+            .min_by_key(|&k| {
+                let cut_idx = body_start + groups[k].start;
                 let resulting_tokens =
-                    non_conversation_tokens + preserved_tokens + suffix_tokens[index];
+                    non_conversation_tokens + preserved_prefix_tokens + suffix_tokens[cut_idx];
                 resulting_tokens.abs_diff(target_tokens)
             });
 
-        drop_end
-            .map(|index| self.chunked_drop(self.messages.len() - index))
-            .unwrap_or(0)
+        let Some(k) = best_group else {
+            return 0;
+        };
+        let cut_idx = body_start + groups[k].start;
+        let original_len = self.messages.len();
+
+        if user_idx == 0 {
+            self.messages.drain(body_start..cut_idx);
+        } else {
+            let prior = find_rolling_summary(&self.messages[..user_idx]);
+            let user_msg = self.messages[user_idx].clone();
+            let mut kept: Vec<Message> = self.messages[cut_idx..].to_vec();
+            self.messages.clear();
+            self.messages.push(user_msg);
+            if let Some(summary) = prior {
+                self.messages.push(Message::assistant(COMPACT_STEPS_ACK));
+                self.messages
+                    .push(Message::user(&summary.to_message_content()));
+            }
+            self.messages.append(&mut kept);
+        }
+
+        original_len.saturating_sub(self.messages.len())
     }
 
     pub fn should_auto_compact(&self) -> bool {
@@ -1210,8 +1494,8 @@ impl ContextEngine {
 
         let now = chrono::Local::now();
         parts.push(format!(
-            "Current Time: {}",
-            now.format("%Y-%m-%d %H:%M:%S %Z")
+            "Current Date: {}",
+            now.format("%Y-%m-%d (%Z)")
         ));
 
         parts.join(" | ")
@@ -1249,15 +1533,18 @@ pub type Context = ContextEngine;
 
 // ── Token utilities ──────────────────────────────────────────────────
 
-/// Accurate token count using tiktoken BPE tokenizer (o200k_base).
-/// Falls back to chars/4 estimate if the tokenizer fails to initialize.
-pub fn rough_token_count(text: &str) -> usize {
+fn shared_bpe() -> Option<&'static tiktoken_rs::CoreBPE> {
     use std::sync::OnceLock;
     use tiktoken_rs::o200k_base;
 
     static BPE: OnceLock<Option<tiktoken_rs::CoreBPE>> = OnceLock::new();
-    let bpe = BPE.get_or_init(|| o200k_base().ok());
-    match bpe {
+    BPE.get_or_init(|| o200k_base().ok()).as_ref()
+}
+
+/// Accurate token count using tiktoken BPE tokenizer (o200k_base).
+/// Falls back to chars/4 estimate if the tokenizer fails to initialize.
+pub fn rough_token_count(text: &str) -> usize {
+    match shared_bpe() {
         Some(b) => b.encode_with_special_tokens(text).len(),
         None => {
             let chars = text.chars().count();
@@ -1285,6 +1572,10 @@ fn message_token_count(msg: &Message) -> usize {
 
     if let Some(ref name) = msg.name {
         count += rough_token_count(name);
+    }
+
+    if let Some(ref images) = msg.images {
+        count += images.len() * 1_000;
     }
 
     // Thinking / reasoning occupies context on the wire.
@@ -1342,45 +1633,59 @@ fn truncate_segment_content(name: &str, text: &str, max_tokens: usize) -> String
 }
 
 fn prefix_to_token_budget(text: &str, max_tokens: usize) -> String {
-    if max_tokens == 0 || rough_token_count(text) <= max_tokens {
+    if max_tokens == 0 || text.is_empty() {
         return text.to_string();
     }
-
-    let char_count = text.chars().count();
-    let mut lo = 0usize;
-    let mut hi = char_count;
-
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let preview: String = text.chars().take(mid).collect();
-        if rough_token_count(&preview) <= max_tokens {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+    if let Some(bpe) = shared_bpe() {
+        let tokens = bpe.encode_with_special_tokens(text);
+        if tokens.len() <= max_tokens {
+            return text.to_string();
+        }
+        // Walk back up to 3 tokens (4 attempts total) if the cut lands inside
+        // a multi-byte UTF-8 sequence.
+        for back in 0..=3 {
+            let end = max_tokens.saturating_sub(back);
+            if end == 0 {
+                return String::new();
+            }
+            if let Ok(decoded) = bpe.decode(&tokens[..end]) {
+                return decoded;
+            }
         }
     }
-
-    text.chars().take(lo).collect()
+    if rough_token_count(text) <= max_tokens {
+        return text.to_string();
+    }
+    text.chars().take(max_tokens.saturating_mul(3)).collect()
 }
 
 fn suffix_to_token_budget(text: &str, max_tokens: usize) -> String {
-    if max_tokens == 0 || rough_token_count(text) <= max_tokens {
+    if max_tokens == 0 || text.is_empty() {
         return text.to_string();
     }
-
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let count = (lo + hi + 1) / 2;
-        let candidate: String = chars[chars.len() - count..].iter().collect();
-        if rough_token_count(&candidate) <= max_tokens {
-            lo = count;
-        } else {
-            hi = count - 1;
+    if let Some(bpe) = shared_bpe() {
+        let tokens = bpe.encode_with_special_tokens(text);
+        if tokens.len() <= max_tokens {
+            return text.to_string();
+        }
+        let base_start = tokens.len() - max_tokens;
+        // Walk forward up to 3 tokens if the start lands inside a multi-byte UTF-8 char.
+        for skip in 0..=3 {
+            let start = base_start + skip;
+            if start >= tokens.len() {
+                return String::new();
+            }
+            if let Ok(decoded) = bpe.decode(&tokens[start..]) {
+                return decoded;
+            }
         }
     }
-    chars[chars.len() - lo..].iter().collect()
+    if rough_token_count(text) <= max_tokens {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let keep = max_tokens.saturating_mul(3).min(chars.len());
+    chars[chars.len() - keep..].iter().collect()
 }
 
 fn truncate_head_tail_to_token_budget(text: &str, max_tokens: usize) -> String {
@@ -1410,9 +1715,10 @@ mod tests {
     #[test]
     fn test_eight_segments_created() {
         let engine = ContextEngine::new("test identity", 128000);
-        assert_eq!(engine.segments.len(), 8);
+        assert_eq!(engine.segments.len(), 9);
         assert!(engine.segments.contains_key("identity"));
         assert!(engine.segments.contains_key("principles"));
+        assert!(engine.segments.contains_key("project_instructions"));
         assert!(engine.segments.contains_key("environment"));
         assert!(engine.segments.contains_key("tool_catalog"));
         assert!(engine.segments.contains_key("active_memory"));
@@ -1434,7 +1740,15 @@ mod tests {
     fn test_usage_snapshot_aggregates_segments() {
         let mut engine = ContextEngine::new("I am Bot", 200_000);
         engine.set_principles("Be safe.");
-        engine.set_tool_catalog("read_file — Read a file");
+        engine.set_project_instructions("Always verify tests.");
+        engine.set_tool_definitions_tokens(&[crate::types::ToolDefinition {
+            tool_type: "function".to_string(),
+            function: crate::types::FunctionSchema {
+                name: "read_file".to_string(),
+                description: "Read a file from disk".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        }]);
         engine.set_active_memory("rule: always test");
         engine.add(Message::user("hello world"));
 
@@ -1585,16 +1899,19 @@ mod tests {
     fn test_assemble_system_prompt() {
         let mut engine = ContextEngine::new("I am a helper.", 128000);
         engine.set_principles("Always be honest.");
+        engine.set_project_instructions("Always run cargo test.");
         engine.set_environment("CWD: /tmp | OS: Linux");
         engine.set_tool_catalog("  • read_file — reads a file");
         engine.set_active_memory("User prefers Rust.");
         engine.set_execution_plan("Todo: [ ] fix bug");
 
-        // Frozen system prompt: only Stable segments (identity, principles, tool_catalog)
+        // Frozen system prompt: Stable segments (identity, principles, project_instructions);
+        // tool_catalog is disabled by default because structured tools JSON is sent on wire.
         let prompt = engine.assemble_system_prompt();
         assert!(prompt.contains("I am a helper"));
         assert!(prompt.contains("Always be honest"));
-        assert!(prompt.contains("read_file"));
+        assert!(prompt.contains("Always run cargo test"));
+        assert!(!prompt.contains("read_file"));
         // Dynamic segments should NOT be in the frozen system prompt
         assert!(!prompt.contains("/tmp"));
         assert!(!prompt.contains("User prefers Rust"));
@@ -1849,6 +2166,8 @@ mod tests {
             ContextEngine::build_environment_string(Some("/home/user/project"), None, Some("main"));
         assert!(env.contains("/home/user/project"));
         assert!(env.contains("main"));
+        assert!(env.contains("Current Date:"));
+        assert!(!env.contains("Current Time:"));
         // Windows or Linux should appear
         assert!(env.contains("Windows") || env.contains("Linux") || env.contains("macOS"));
     }
@@ -1924,7 +2243,10 @@ mod tests {
         }
         let summary = engine.micro_compact(3);
         assert!(summary.is_some());
-        assert!(engine.len() <= 4); // summary msg + 3 kept
+        assert!(engine.len() <= 5); // summary + ack + 3 kept
+        assert!(crate::compressor::is_valid_message_topology(
+            engine.raw_messages()
+        ));
         assert!(summary.unwrap().contains("Context summary"));
     }
 
@@ -2265,12 +2587,12 @@ mod tests {
     }
 
     #[test]
-    fn test_stable_prefix_fingerprint_changes_on_catalog() {
+    fn test_stable_prefix_fingerprint_changes_on_project_instructions() {
         let mut engine = ContextEngine::new("I am Bot", 128000);
-        engine.set_tool_catalog("toolA");
+        engine.set_project_instructions("rule A");
         let fp1 = engine.stable_prefix_fingerprint();
 
-        engine.set_tool_catalog("toolA\ntoolB");
+        engine.set_project_instructions("rule A\nrule B");
         let fp2 = engine.stable_prefix_fingerprint();
         assert_ne!(
             fp1, fp2,
@@ -2281,21 +2603,21 @@ mod tests {
     #[test]
     fn test_verify_prefix_stability_detects_drift() {
         let mut engine = ContextEngine::new("I am Bot", 128000);
-        engine.set_tool_catalog("toolA");
+        engine.set_project_instructions("rule A");
         let fp = engine.stable_prefix_fingerprint();
 
         // Same state → no drift
         assert!(engine.verify_prefix_stability(&fp).is_ok());
 
         // Different state → drift detected
-        engine.set_tool_catalog("toolB");
+        engine.set_project_instructions("rule B");
         assert!(engine.verify_prefix_stability(&fp).is_err());
     }
 
     #[test]
     fn test_cache_hint_cacheable_prefix_gt_stable_prefix() {
         let mut engine = ContextEngine::new("I am Bot", 128000);
-        engine.set_tool_catalog("toolA");
+        engine.set_project_instructions("rule A");
         engine.add(Message::user("hello"));
         engine.add(Message::assistant("hi there"));
 
@@ -2305,5 +2627,152 @@ mod tests {
             hint.cacheable_prefix_tokens > hint.stable_prefix_tokens,
             "cacheable_prefix (system+history) must be larger than stable_prefix (segments only)"
         );
+    }
+
+    #[test]
+    fn forty_step_single_user_react_compaction_preserves_task_and_topology() {
+        use crate::compressor::is_valid_message_topology;
+        use crate::types::{FunctionCall, ToolCall};
+
+        let mut engine = ContextEngine::new("identity", 64_000);
+        let original_task = "Refactor the compiler pipeline end-to-end across 40 steps";
+        engine.add(Message::user(original_task));
+
+        let mut full_transcript = vec![Message::user(original_task)];
+        for i in 0..40 {
+            let id = format!("call_{i}");
+            let a = Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: id.clone(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "exec".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            );
+            let t = Message::tool(id, format!("step-{i} {}", "output ".repeat(80)), Some("exec".into()));
+            full_transcript.push(a.clone());
+            full_transcript.push(t.clone());
+            engine.add(a);
+            engine.add(t);
+        }
+
+        let full_len = full_transcript.len();
+        let before = engine.current_token_count();
+        let removed = engine.chunked_drop_to_target(before / 4, 6);
+        assert!(removed > 0, "chunked_drop_to_target must drop older tool groups in single-turn ReAct");
+        assert!(engine.current_token_count() < before);
+        assert_eq!(engine.raw_messages()[0].role, Role::User);
+        assert_eq!(
+            engine.raw_messages()[0].content.as_deref(),
+            Some(original_task)
+        );
+        assert!(is_valid_message_topology(engine.raw_messages()));
+        assert_eq!(full_transcript.len(), full_len);
+
+        // Also verify atomic-group-safe micro_compact fallback on single-turn ReAct
+        let mut engine2 = ContextEngine::new("identity", 64_000);
+        for m in &full_transcript {
+            engine2.add(m.clone());
+        }
+        let micro = engine2.micro_compact(6);
+        assert!(micro.is_some());
+        assert_eq!(engine2.raw_messages()[0].role, Role::User);
+        assert_eq!(
+            engine2.raw_messages()[0].content.as_deref(),
+            Some(original_task)
+        );
+        assert!(is_valid_message_topology(engine2.raw_messages()));
+        assert_eq!(full_transcript.len(), full_len);
+    }
+
+    #[test]
+    fn project_instructions_preserves_full_agents_md_without_600_token_middle_truncation() {
+        let mut engine = ContextEngine::new("I am Bot", 128_000);
+        let middle_sentinel = "UNIQUE_MIDDLE_RULE_DO_NOT_DROP";
+        let agents_md = format!(
+            "# Project Rules\n{}\n{}\n{}\n",
+            "Section A convention line.\n".repeat(120),
+            middle_sentinel,
+            "Section B test checklist line.\n".repeat(120)
+        );
+        // > 600 tokens (~1,400 tokens), well within project_instructions 3,500-token budget
+        assert!(rough_token_count(&agents_md) > 600);
+        assert!(rough_token_count(&agents_md) < 3_500);
+
+        engine.set_project_instructions(&agents_md);
+        let system_prompt = engine.assemble_system_prompt();
+        assert!(system_prompt.contains(middle_sentinel));
+        assert!(!system_prompt.contains("middle truncated"));
+    }
+
+    #[test]
+    fn current_token_count_includes_tool_definitions_images_and_calibration() {
+        use crate::types::{FunctionSchema, ImageAttachment, ToolDefinition};
+
+        let mut engine = ContextEngine::new("Bot", 128_000);
+        let base = engine.current_token_count();
+
+        let tools = vec![ToolDefinition {
+            tool_type: "function".into(),
+            function: FunctionSchema {
+                name: "exec".into(),
+                description: "Execute a shell command in the workspace".repeat(10),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": { "cmd": { "type": "string" } }
+                }),
+            },
+        }];
+        engine.set_tool_definitions_tokens(&tools);
+        let with_tools = engine.current_token_count();
+        assert!(with_tools > base);
+
+        let img_msg = Message::user("inspect screenshot").with_images(vec![
+            ImageAttachment {
+                path: "/tmp/a.png".into(),
+                mime_type: "image/png".into(),
+                sha256: None,
+                url: None,
+            },
+            ImageAttachment {
+                path: "/tmp/b.png".into(),
+                mime_type: "image/png".into(),
+                sha256: None,
+                url: None,
+            },
+        ]);
+        engine.add(img_msg);
+        let with_images = engine.current_token_count();
+        assert!(with_images >= with_tools + 2_000);
+
+        // Calibration ignored when uncalibrated estimate <= 256 or actual == 0
+        let mut small = ContextEngine::new("Bot", 128_000);
+        small.calibrate_from_provider_usage(500);
+        assert!((small.token_calibration_ratio - 1.0).abs() < f64::EPSILON);
+
+        // Calibration updates EMA and clamps within [0.8, 1.6]
+        let uncal = engine.current_token_count();
+        assert!(uncal > 256);
+        engine.calibrate_from_provider_usage((uncal as u64) * 3);
+        // 0.7 * 1.0 + 0.3 * 3.0 = 1.6 (clamped)
+        assert!((engine.token_calibration_ratio - 1.6).abs() < 1e-6);
+        assert!(engine.current_token_count() > uncal);
+    }
+
+    #[test]
+    fn bpe_prefix_and_suffix_truncation_handles_utf8_boundaries() {
+        let text = "Hello 世界 🚀 — testing multi-byte UTF-8 boundaries! ".repeat(40);
+        let prefix = prefix_to_token_budget(&text, 25);
+        assert!(!prefix.is_empty());
+        assert!(rough_token_count(&prefix) <= 25);
+        assert!(text.starts_with(&prefix));
+
+        let suffix = suffix_to_token_budget(&text, 25);
+        assert!(!suffix.is_empty());
+        assert!(rough_token_count(&suffix) <= 25);
+        assert!(text.ends_with(&suffix));
     }
 }

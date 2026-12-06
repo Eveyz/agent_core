@@ -125,7 +125,10 @@ fn projected_system_context_reaches_provider() {
     assert!(prompt.contains("debugger"));
     assert!(prompt.contains("Share the workspace. Verify before claiming success."));
     assert!(prompt.contains("/tmp/channels/pandas-lab/workspace"));
-    assert!(prompt.contains(&run.goal));
+    assert!(
+        projected.trailing_turn_context.contains(&run.goal),
+        "dynamic run goal belongs in trailing_turn_context for KV-cache stability"
+    );
     assert!(prompt.contains("Follow the assignment for this turn"));
     assert!(
         !assembled
@@ -284,9 +287,12 @@ fn valid_coder_result_allows_debugger_to_pass() {
             status: "completed".into(),
         }],
         &["pandas_demo.py".into()],
+        &["Coder".into(), "Debugger".into()],
     );
     assert!(orchestration.contains("NO_REPLY"));
     assert!(orchestration.contains("Do not redo the original task"));
+    assert!(orchestration.contains("@Coder"));
+    assert!(orchestration.contains("@Debugger"));
 }
 
 #[test]
@@ -324,7 +330,17 @@ fn artifact_paths_are_attached_to_next_turn() {
     )
     .to_projected_input();
     assert_eq!(projected.artifacts, ["pandas_demo.py"]);
-    assert!(projected.trusted_system_context.contains("pandas_demo.py"));
+    assert!(
+        projected.trailing_turn_context.contains("pandas_demo.py"),
+        "artifacts should live in dynamic trailing context to protect system KV-cache: {}",
+        projected.trailing_turn_context
+    );
+    assert!(
+        !projected.trusted_system_context.contains("messages,")
+            && !projected.trusted_system_context.contains("pandas_demo.py"),
+        "static system context must stay free of volatile turn budgets/artifacts: {}",
+        projected.trusted_system_context
+    );
 }
 
 #[test]

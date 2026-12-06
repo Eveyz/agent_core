@@ -22,8 +22,41 @@ pub fn build_provider_body(
     reasoning_effort: Option<&str>,
     supports_images: bool,
 ) -> Value {
+    build_provider_body_with_base_url(
+        api_mode,
+        None,
+        model_id,
+        messages,
+        tools,
+        stream,
+        temperature,
+        max_tokens,
+        thinking_enabled,
+        reasoning_effort,
+        supports_images,
+    )
+}
+
+/// Build the JSON body for the resolved API mode, optionally scoped to `base_url`
+/// so provider-specific quirks (such as DeepSeek `reasoning_content` vs strict
+/// OpenAI/Gemini ChatCompletions) can be applied accurately.
+#[allow(clippy::too_many_arguments)]
+pub fn build_provider_body_with_base_url(
+    api_mode: ApiMode,
+    base_url: Option<&str>,
+    model_id: &str,
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    stream: bool,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    thinking_enabled: bool,
+    reasoning_effort: Option<&str>,
+    supports_images: bool,
+) -> Value {
     match api_mode {
-        ApiMode::ChatCompletions => build_chat_completions_body(
+        ApiMode::ChatCompletions => build_chat_completions_body_with_base_url(
+            base_url,
             model_id,
             messages,
             tools,
@@ -114,6 +147,7 @@ pub fn endpoint_for(api_mode: ApiMode, base_url: &str) -> String {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn build_chat_completions_body(
     model_id: &str,
     messages: &[Message],
@@ -123,11 +157,52 @@ fn build_chat_completions_body(
     max_tokens: Option<u32>,
     supports_images: bool,
 ) -> Value {
-    let api_messages = if supports_images && messages.iter().any(message_has_images) {
+    build_chat_completions_body_with_base_url(
+        None,
+        model_id,
+        messages,
+        tools,
+        stream,
+        temperature,
+        max_tokens,
+        supports_images,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_chat_completions_body_with_base_url(
+    base_url: Option<&str>,
+    model_id: &str,
+    messages: &[Message],
+    tools: &[ToolDefinition],
+    stream: bool,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    supports_images: bool,
+) -> Value {
+    let emit_reasoning_content = should_emit_reasoning_content(base_url, model_id);
+    let last_user_idx = messages.iter().rposition(|m| m.role == Role::User);
+    let has_images = supports_images && messages.iter().any(message_has_images);
+    let has_active_reasoning_tools = emit_reasoning_content
+        && last_user_idx.is_some_and(|u| {
+            messages.iter().enumerate().any(|(idx, msg)| {
+                idx > u
+                    && msg.role == Role::Assistant
+                    && msg.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+                    && active_reasoning_text(msg).is_some()
+            })
+        });
+
+    let api_messages = if has_images || has_active_reasoning_tools {
         Value::Array(
             messages
                 .iter()
-                .map(|msg| chat_completions_message_value(msg, true))
+                .enumerate()
+                .map(|(idx, msg)| {
+                    let include_reasoning = emit_reasoning_content
+                        && last_user_idx.is_some_and(|u| idx > u);
+                    chat_completions_message_value(msg, has_images, include_reasoning)
+                })
                 .collect(),
         )
     } else {
@@ -158,11 +233,46 @@ fn build_chat_completions_body(
     body
 }
 
+fn should_emit_reasoning_content(base_url: Option<&str>, model_id: &str) -> bool {
+    if let Some(url) = base_url {
+        let u = url.to_lowercase();
+        if u.contains("api.openai.com") || u.contains("generativelanguage.googleapis.com") {
+            return false;
+        }
+    }
+    let m = model_id.to_lowercase();
+    if base_url.is_none() && (m.starts_with("gpt-") || m.starts_with("gemini-")) {
+        return false;
+    }
+    true
+}
+
+fn active_reasoning_text(msg: &Message) -> Option<String> {
+    if let Some(text) = msg
+        .reasoning
+        .as_ref()
+        .and_then(|r| r.text.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(text.to_string());
+    }
+    msg.content
+        .as_deref()
+        .and_then(extract_think_tag)
+        .map(|(think, _)| think.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn message_has_images(msg: &Message) -> bool {
     msg.images.as_ref().is_some_and(|images| !images.is_empty())
 }
 
-fn chat_completions_message_value(msg: &Message, include_images: bool) -> Value {
+fn chat_completions_message_value(
+    msg: &Message,
+    include_images: bool,
+    include_reasoning_content: bool,
+) -> Value {
     let mut value = json!({
         "role": msg.role.to_string(),
     });
@@ -176,12 +286,28 @@ fn chat_completions_message_value(msg: &Message, include_images: bool) -> Value 
         value["name"] = json!(name);
     }
 
+    let has_tool_calls = msg.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+    if include_reasoning_content
+        && msg.role == Role::Assistant
+        && has_tool_calls
+        && let Some(reasoning_text) = active_reasoning_text(msg)
+    {
+        value["reasoning_content"] = json!(reasoning_text);
+        let visible = msg
+            .content
+            .as_deref()
+            .map(crate::hygiene::strip_thinking_in_content)
+            .unwrap_or_default();
+        value["content"] = json!(visible);
+        return value;
+    }
+
     if include_images && msg.role == Role::User && message_has_images(msg) {
         value["content"] = user_content_chat_completions(msg);
     } else if let Some(content) = msg.content.as_deref() {
         value["content"] = json!(content);
     } else {
-        value["content"] = Value::Null;
+        value["content"] = json!("");
     }
     value
 }
@@ -425,7 +551,65 @@ fn build_responses_body(
     body
 }
 
-/// Anthropic Messages API: system separate; thinking+signature blocks round-tripped.
+fn anthropic_blocks_from_content(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(arr) => arr,
+        Value::String(s) if !s.is_empty() => vec![json!({
+            "type": "text",
+            "text": s,
+        })],
+        _ => Vec::new(),
+    }
+}
+
+fn push_anthropic_user_blocks(api_messages: &mut Vec<Value>, new_blocks: Vec<Value>) {
+    if new_blocks.is_empty() {
+        return;
+    }
+    if let Some(last) = api_messages.last_mut()
+        && last.get("role").and_then(|r| r.as_str()) == Some("user")
+    {
+        let existing = last.get_mut("content").map(Value::take).unwrap_or(Value::Null);
+        let mut merged = anthropic_blocks_from_content(existing);
+        merged.extend(new_blocks);
+        last["content"] = Value::Array(merged);
+    } else {
+        api_messages.push(json!({
+            "role": "user",
+            "content": new_blocks,
+        }));
+    }
+}
+
+fn push_anthropic_assistant_blocks(api_messages: &mut Vec<Value>, new_blocks: Vec<Value>) {
+    if new_blocks.is_empty() {
+        return;
+    }
+    if api_messages.is_empty() {
+        api_messages.push(json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": "Continue." }],
+        }));
+    }
+    if let Some(last) = api_messages.last_mut()
+        && last.get("role").and_then(|r| r.as_str()) == Some("assistant")
+    {
+        let existing = last.get_mut("content").map(Value::take).unwrap_or(Value::Null);
+        let mut merged = anthropic_blocks_from_content(existing);
+        merged.extend(new_blocks);
+        last["content"] = Value::Array(merged);
+    } else {
+        api_messages.push(json!({
+            "role": "assistant",
+            "content": new_blocks,
+        }));
+    }
+}
+
+/// Anthropic Messages API: leading system separate; non-leading system, tool
+/// results, and adjacent roles normalized to strict alternating user/assistant;
+/// signed thinking+signature blocks round-tripped verbatim.
+#[allow(clippy::too_many_arguments)]
 fn build_anthropic_messages_body(
     model_id: &str,
     messages: &[Message],
@@ -439,45 +623,65 @@ fn build_anthropic_messages_body(
     let include_images = supports_images;
     let mut system_parts: Vec<String> = Vec::new();
     let mut api_messages: Vec<Value> = Vec::new();
+    let mut seen_non_system = false;
 
     for msg in messages {
         match msg.role {
             Role::System => {
-                if let Some(c) = msg.content.as_deref() {
-                    if !c.is_empty() {
+                if let Some(c) = msg.content.as_deref()
+                    && !c.is_empty()
+                {
+                    if !seen_non_system {
                         system_parts.push(c.to_string());
+                    } else {
+                        // Volatile non-leading system content (e.g. trailing
+                        // <context_injection>) stays out of static body["system"]
+                        // so prompt caching isn't invalidated every turn.
+                        push_anthropic_user_blocks(
+                            &mut api_messages,
+                            vec![json!({
+                                "type": "text",
+                                "text": c,
+                            })],
+                        );
                     }
                 }
             }
             Role::User => {
+                seen_non_system = true;
                 if message_has_images(msg) || msg.content.as_ref().is_some_and(|c| !c.is_empty()) {
-                    api_messages.push(json!({
-                        "role": "user",
-                        "content": user_content_anthropic(msg, include_images),
-                    }));
+                    let content = user_content_anthropic(msg, include_images);
+                    if api_messages
+                        .last()
+                        .and_then(|m| m.get("role").and_then(|r| r.as_str()))
+                        == Some("user")
+                    {
+                        push_anthropic_user_blocks(
+                            &mut api_messages,
+                            anthropic_blocks_from_content(content),
+                        );
+                    } else {
+                        api_messages.push(json!({
+                            "role": "user",
+                            "content": content,
+                        }));
+                    }
                 }
             }
             Role::Assistant => {
+                seen_non_system = true;
                 let mut blocks: Vec<Value> = Vec::new();
-                if let Some(ref reasoning) = msg.reasoning {
-                    if reasoning.has_opaque_blob() || reasoning.text.is_some() {
-                        let mut block = json!({
-                            "type": "thinking",
-                            "thinking": reasoning.text.as_deref().unwrap_or(""),
-                        });
-                        if let Some(ref sig) = reasoning.signature {
-                            block["signature"] = json!(sig);
-                        }
-                        blocks.push(block);
-                    }
-                } else if let Some(content) = msg.content.as_deref() {
-                    // Compat: extract <think> into a thinking block without signature.
-                    if let Some((think, _)) = extract_think_tag(content) {
-                        blocks.push(json!({
-                            "type": "thinking",
-                            "thinking": think,
-                        }));
-                    }
+                if let Some(ref reasoning) = msg.reasoning
+                    && let Some(ref sig) = reasoning.signature
+                    && !sig.is_empty()
+                    && let Some(ref text) = reasoning.text
+                    && !text.is_empty()
+                {
+                    blocks.push(json!({
+                        "type": "thinking",
+                        "thinking": text,
+                        "signature": sig,
+                    }));
                 }
                 if let Some(content) = msg.content.as_deref() {
                     let visible = crate::hygiene::strip_thinking_in_content(content);
@@ -500,43 +704,47 @@ fn build_anthropic_messages_body(
                         }));
                     }
                 }
-                if !blocks.is_empty() {
-                    api_messages.push(json!({
-                        "role": "assistant",
-                        "content": blocks,
-                    }));
-                }
+                push_anthropic_assistant_blocks(&mut api_messages, blocks);
             }
             Role::Tool => {
-                api_messages.push(json!({
-                    "role": "user",
-                    "content": [{
+                seen_non_system = true;
+                push_anthropic_user_blocks(
+                    &mut api_messages,
+                    vec![json!({
                         "type": "tool_result",
                         "tool_use_id": msg.tool_call_id.as_deref().unwrap_or(""),
                         "content": msg.content.as_deref().unwrap_or(""),
-                    }],
-                }));
+                    })],
+                );
             }
         }
     }
 
+    let effective_max_tokens = if thinking_enabled {
+        max_tokens.unwrap_or(16_384).max(12_000)
+    } else {
+        max_tokens.unwrap_or(8_192)
+    };
+
     let mut body = json!({
         "model": model_id,
         "messages": api_messages,
-        "max_tokens": max_tokens.unwrap_or(8192),
+        "max_tokens": effective_max_tokens,
         "stream": stream,
     });
     if !system_parts.is_empty() {
         body["system"] = json!(system_parts.join("\n\n"));
     }
-    if let Some(temp) = temperature {
-        body["temperature"] = json!(temp);
-    }
     if thinking_enabled {
+        let budget = 10_000
+            .min(effective_max_tokens.saturating_sub(2_048))
+            .max(1_024);
         body["thinking"] = json!({
             "type": "enabled",
-            "budget_tokens": 10000,
+            "budget_tokens": budget,
         });
+    } else if let Some(temp) = temperature {
+        body["temperature"] = json!(temp);
     }
     if !tools.is_empty() {
         let mapped: Vec<Value> = tools
@@ -809,5 +1017,180 @@ mod tests {
             anthropic["tool_choice"],
             json!({ "type": "tool", "name": "run_mentioned_agents" })
         );
+    }
+
+    #[test]
+    fn anthropic_body_isolates_trailing_context_injection_and_coalesces_roles() {
+        let mut assistant_with_unsigned_think = Message::assistant_with_tools(
+            "<think>internal</think>\nCalling tools",
+            vec![
+                ToolCall {
+                    id: "tc_1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                },
+                ToolCall {
+                    id: "tc_2".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"b.rs"}"#.into(),
+                    },
+                },
+            ],
+        );
+        // Simulate a reasoning object lacking a signature (e.g. from another model).
+        assistant_with_unsigned_think.reasoning = Some(ReasoningState::from_text("unsigned"));
+
+        let msgs = vec![
+            Message::system("Static identity"),
+            Message::system("Static principles"),
+            Message::user("Read a.rs and b.rs"),
+            assistant_with_unsigned_think,
+            Message::tool("tc_1".into(), "contents a".into(), Some("read_file".into())),
+            Message::tool("tc_2".into(), "contents b".into(), Some("read_file".into())),
+            Message::system("<context_injection>\nCurrent Time: 12:00:00\n</context_injection>"),
+        ];
+
+        let body = build_anthropic_messages_body(
+            "claude-sonnet-4",
+            &msgs,
+            &[],
+            true,
+            Some(0.7),
+            Some(8_192),
+            true,
+            false,
+        );
+
+        // Only leading System messages go into top-level body["system"].
+        assert_eq!(
+            body["system"].as_str(),
+            Some("Static identity\n\nStatic principles")
+        );
+
+        // Thinking enabled enforces max_tokens > budget_tokens and omits temperature.
+        let max_tokens = body["max_tokens"].as_u64().unwrap();
+        let budget = body["thinking"]["budget_tokens"].as_u64().unwrap();
+        assert!(max_tokens > budget, "max={max_tokens} budget={budget}");
+        assert!(body.get("temperature").is_none());
+
+        let api_msgs = body["messages"].as_array().unwrap();
+        // user("Read..."), assistant(text + 2 tool_use), user(2 tool_result + context_injection)
+        assert_eq!(api_msgs.len(), 3);
+        assert_eq!(api_msgs[0]["role"], "user");
+        assert_eq!(api_msgs[1]["role"], "assistant");
+        assert_eq!(api_msgs[2]["role"], "user");
+
+        // Unsigned <think> / reasoning without signature is stripped, never emitted as thinking block.
+        let asst_blocks = api_msgs[1]["content"].as_array().unwrap();
+        assert!(
+            asst_blocks
+                .iter()
+                .all(|b| b["type"].as_str() != Some("thinking"))
+        );
+        assert_eq!(asst_blocks[0]["type"], "text");
+        assert_eq!(asst_blocks[0]["text"], "Calling tools");
+
+        // Both tool_results and trailing <context_injection> are coalesced into one user message.
+        let final_user_blocks = api_msgs[2]["content"].as_array().unwrap();
+        assert_eq!(final_user_blocks.len(), 3);
+        assert_eq!(final_user_blocks[0]["type"], "tool_result");
+        assert_eq!(final_user_blocks[0]["tool_use_id"], "tc_1");
+        assert_eq!(final_user_blocks[1]["type"], "tool_result");
+        assert_eq!(final_user_blocks[1]["tool_use_id"], "tc_2");
+        assert_eq!(final_user_blocks[2]["type"], "text");
+        assert!(
+            final_user_blocks[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<context_injection>")
+        );
+    }
+
+    #[test]
+    fn anthropic_body_guards_leading_assistant_adjacent_assistants_and_trailing_injection() {
+        let msgs = vec![
+            Message::assistant("First assistant"),
+            Message::assistant("Second assistant"),
+            Message::system("<context_injection>\ndynamic\n</context_injection>"),
+        ];
+        let body = build_anthropic_messages_body(
+            "claude-sonnet-4",
+            &msgs,
+            &[],
+            false,
+            Some(0.2),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(body["temperature"], 0.2);
+        let api_msgs = body["messages"].as_array().unwrap();
+        // Prepended minimal user -> merged assistant -> trailing user (<context_injection>)
+        assert_eq!(api_msgs.len(), 3);
+        assert_eq!(api_msgs[0]["role"], "user");
+        assert_eq!(api_msgs[1]["role"], "assistant");
+        assert_eq!(api_msgs[1]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(api_msgs[2]["role"], "user");
+        assert!(
+            api_msgs[2]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<context_injection>")
+        );
+    }
+
+    #[test]
+    fn deepseek_chat_completions_emits_reasoning_content_for_active_tool_calls() {
+        let mut assistant = Message::assistant_with_tools(
+            "<think>check Cargo.toml first</think>\n",
+            vec![ToolCall {
+                id: "call_1".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                },
+            }],
+        );
+        assistant.reasoning = Some(ReasoningState::from_text("check Cargo.toml first"));
+
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("inspect repo"),
+            assistant,
+            Message::tool("call_1".into(), "[package]".into(), Some("read_file".into())),
+        ];
+
+        let body = build_chat_completions_body_with_base_url(
+            Some("https://api.deepseek.com/v1"),
+            "deepseek-reasoner",
+            &msgs,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        let asst_msg = &body["messages"][2];
+        assert_eq!(asst_msg["reasoning_content"], "check Cargo.toml first");
+        assert_eq!(asst_msg["content"], "");
+
+        // Strict OpenAI endpoint must not receive DeepSeek's reasoning_content field.
+        let openai_body = build_chat_completions_body_with_base_url(
+            Some("https://api.openai.com/v1"),
+            "gpt-4o",
+            &msgs,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        assert!(openai_body["messages"][2].get("reasoning_content").is_none());
     }
 }

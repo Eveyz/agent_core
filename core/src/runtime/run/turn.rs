@@ -10,7 +10,7 @@ use crate::runtime::agent_loop::{
     CollectedStream, LoopPolicy, ModelCall, StreamCallbacks, StreamPartial,
 };
 use crate::runtime::event::{CacheStatus, Envelope, RunEvent};
-use crate::runtime::guard::EventGuard;
+use crate::runtime::guard::{EventGuard, LoopAction, LoopGuard};
 use crate::runtime::tool_orchestrator::ToolOrchestrator;
 use crate::types::{Message, MessageDelta};
 
@@ -137,6 +137,8 @@ impl Run {
         if cache_usage.total() > 0 {
             self.cache_metrics
                 .record(cache_usage.hit_tokens, cache_usage.miss_tokens);
+            self.context
+                .calibrate_from_provider_usage(cache_usage.total());
             self.emit(RunEvent::CacheInfo {
                 hit_tokens: cache_usage.hit_tokens,
                 miss_tokens: cache_usage.miss_tokens,
@@ -188,35 +190,45 @@ impl Run {
             self.emit(RunEvent::TurnEnded { index: turn_index });
             self.hook_registry.lock().fire_turn_end(turn_index);
 
-            // Store in memory
-            let mut reflected_session_id = self.session_id.clone();
-            if let Some(ref mem) = self.brain.memory {
-                if self.brain.memory_mode() != crate::config::MemoryMode::Stateless {
+            // Store in memory off the async Tokio worker thread (embedding
+            // inference + SQLite/index I/O).
+            if let Some(ref mem) = self.brain.memory
+                && self.brain.memory_mode() != crate::config::MemoryMode::Stateless
+            {
+                let mem = mem.clone();
+                let assistant_text = text.clone();
+                let session_id = self.session_id.clone();
+                let reflection_daemon = self.brain.reflection_daemon.clone();
+                let _memory_write = tokio::task::spawn_blocking(move || {
                     // Compute the embedding OUTSIDE the memory lock so other
                     // memory operations are not blocked for the 10-50ms the
                     // embedding model takes. The lock is then only held for
                     // the lightweight I/O + index update.
                     let model = { mem.lock().embedding_model().cloned() };
-                    let embedding =
-                        model.map(|model| model.embed_single(&text).unwrap_or_default());
+                    let embedding = model
+                        .map(|model| model.embed_single(&assistant_text).unwrap_or_default());
                     let m = mem.lock();
                     let memory_session_id =
-                        self.session_id.as_deref().unwrap_or_else(|| m.session_id());
-                    reflected_session_id = Some(memory_session_id.to_string());
-                    let _ = m.store_conversation_for_session_precomputed(
+                        session_id.as_deref().unwrap_or_else(|| m.session_id());
+                    let stored = m.store_conversation_for_session_precomputed(
                         memory_session_id,
                         "assistant",
-                        &text,
+                        &assistant_text,
                         embedding.as_deref(),
                     );
-                }
-            }
+                    let reflected_session_id = memory_session_id.to_string();
+                    drop(m);
 
-            // Feed to reflection daemon (non-blocking, Deep mode only)
-            if let Some(ref daemon) = self.brain.reflection_daemon {
-                if let Some(session_id) = reflected_session_id.as_deref() {
-                    daemon.notify_session(session_id);
-                }
+                    if stored.is_ok()
+                        && let Some(daemon) = reflection_daemon
+                    {
+                        daemon.notify_session(&reflected_session_id);
+                    }
+                });
+            } else if let Some(ref daemon) = self.brain.reflection_daemon
+                && let Some(session_id) = self.session_id.as_deref()
+            {
+                daemon.notify_session(session_id);
             }
 
             // Consolidate memory in background (non-blocking, best-effort).
@@ -490,6 +502,25 @@ impl Run {
         if required_tool_succeeded {
             self.required_tool = None;
         }
+        if !saw_abort {
+            match LoopGuard::evaluate_transcript_turn(&self.full_transcript, tool_calls.len()) {
+                LoopAction::Continue => {}
+                LoopAction::Warn(nudge) => {
+                    tracing::warn!(turn = turn_index, "LoopGuard warning triggered");
+                    self.append_conversation(Message::system(&nudge));
+                }
+                LoopAction::Break(reason) => {
+                    tracing::error!(turn = turn_index, %reason, "LoopGuard break triggered");
+                    self.save_session_snapshot();
+                    for g in tool_guards.iter_mut() {
+                        g.complete();
+                    }
+                    self.emit(RunEvent::TurnEnded { index: turn_index });
+                    self.hook_registry.lock().fire_turn_end(turn_index);
+                    return Err(RunError::Failed(reason));
+                }
+            }
+        }
         self.save_session_snapshot();
 
         // Sync execution phase from todos after tool batch.
@@ -762,8 +793,16 @@ impl Run {
         let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
 
+        let needs_snapshot_file = self.session_snapshot_path.is_some();
+        let needs_checkpoint = self.session_manager.is_some() && self.session_id.is_some();
+        if !needs_snapshot_file && !needs_checkpoint {
+            return;
+        }
+
+        let shared_transcript = Arc::new(self.full_transcript().to_vec());
+
         if let Some(path) = self.session_snapshot_path.clone() {
-            let messages = crate::session::messages_for_snapshot(self.full_transcript());
+            let messages = shared_transcript.clone();
             let gen_for_file = gen_arc.clone();
             let lock_for_file = snapshot_lock.clone();
             self.join_set.spawn(async move {
@@ -790,19 +829,22 @@ impl Run {
             });
         }
 
-        self.queue_model_window_checkpoint(generation);
+        self.queue_model_window_checkpoint(generation, shared_transcript);
     }
 
     /// Persist the live model window under the same generation/lock as the
     /// crash snapshot so idle usage and the next Run see an up-to-date window.
-    fn queue_model_window_checkpoint(&mut self, generation: u64) {
+    fn queue_model_window_checkpoint(
+        &mut self,
+        generation: u64,
+        full_transcript: Arc<Vec<Message>>,
+    ) {
         let (Some(session_manager), Some(session_id)) =
             (self.session_manager.clone(), self.session_id.clone())
         else {
             return;
         };
         let model_id = self.client.model.model_id.clone();
-        let full_transcript = self.full_transcript.clone();
         let model_window = self.context.raw_messages().to_vec();
         let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
@@ -850,7 +892,8 @@ fn write_snapshot_if_current(
     if current_generation.load(Ordering::Relaxed) != generation {
         return Ok(());
     }
-    let json = serde_json::to_string(messages)
+    let snapshot_messages = crate::session::messages_for_snapshot(messages);
+    let json = serde_json::to_string(&snapshot_messages)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     if current_generation.load(Ordering::Relaxed) != generation {
         return Ok(());

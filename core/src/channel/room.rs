@@ -15,8 +15,11 @@ use crate::memory::storage::Storage;
 use crate::types::Message;
 
 use super::coordinate::MemberProfile;
-use super::projection::{ProjectedTurnInput, causal_entries, project};
-use super::speakers::speaker_plan_classified;
+use super::projection::{ProjectedTurnInput, causal_entries, project_enriched};
+use super::speakers::{
+    DISCUSSION_MAX_ROUNDS, mentioned_member_ids, order_round_speakers, resolve_responders,
+    speaker_plan_classified_with_history, strip_outcome_from_messages, visible_turn_text,
+};
 use super::store::{
     ChannelStore, EXECUTING_STATUSES, append_entry_tx, load_channel, touch_channel,
 };
@@ -220,6 +223,9 @@ pub struct AgentTurnLedger {
     pub completed_at: Option<String>,
     pub agent_post_id: Option<String>,
     pub error: String,
+    /// Optional explicit delegated task from `handoff_to(target_agent, task, artifacts)`.
+    #[serde(default)]
+    pub objective: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -384,6 +390,22 @@ impl ChannelRoom {
         }
     }
 
+    pub fn with_channels_dir(
+        storage: Storage,
+        executor: Arc<dyn RoomExecutor>,
+        channels_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            store: ChannelStore::with_channels_dir(storage.clone(), channels_dir),
+            storage,
+            executor,
+            clock: Arc::new(SystemClock),
+            live: Arc::new(Mutex::new(HashMap::new())),
+            cancellations: Arc::new(Mutex::new(HashMap::new())),
+            classifier: None,
+        }
+    }
+
     pub fn with_intent_classifier(mut self, classifier: Arc<dyn IntentClassifier>) -> Self {
         self.classifier = Some(classifier);
         self
@@ -525,19 +547,9 @@ impl ChannelRoom {
 
     pub fn snapshot_window(&self, channel_id: &str, limit: usize) -> Result<RoomSnapshot> {
         let channel = self.store.get(channel_id)?;
-        let all = self.store.entries(channel_id)?;
-        let next_before_sequence = if all.len() > limit {
-            Some(all[all.len() - limit].sequence)
-        } else {
-            None
-        };
+        let (entries, next_before_sequence) = self.store.entries_window(channel_id, limit)?;
         let last_read = last_read_sequence(&self.storage, channel_id)?;
-        let unread_count = unread_from(&all, last_read);
-        let entries = if all.len() > limit {
-            all[all.len() - limit..].to_vec()
-        } else {
-            all
-        };
+        let unread_count = self.store.unread_count(channel_id, last_read)?;
         let active = self
             .store
             .active_run(channel_id)?
@@ -570,12 +582,7 @@ impl ChannelRoom {
     }
 
     pub fn observe(&self, channel_id: &str, cursor: ObserveCursor) -> Result<RoomDelta> {
-        let entries = self
-            .store
-            .entries(channel_id)?
-            .into_iter()
-            .filter(|entry| entry.sequence > cursor.entry_sequence)
-            .collect::<Vec<_>>();
+        let entries = self.store.entries_after(channel_id, cursor.entry_sequence)?;
         let live = self.live.lock();
         let state = live.get(channel_id);
         let overlay_revision = state.map(|s| s.revision).unwrap_or(0);
@@ -614,34 +621,205 @@ impl ChannelRoom {
     }
 
     pub fn project_run(&self, run_id: &str, agent_id: &str) -> Result<ProjectedTurnInput> {
+        self.project_run_with_access(run_id, agent_id, "rw")
+    }
+
+    pub fn project_run_with_access(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        workspace_access: &str,
+    ) -> Result<ProjectedTurnInput> {
         let run = self.store.run(run_id)?;
         let channel = self.store.get(&run.channel_id)?;
         let request = self
             .store
-            .entries(&run.channel_id)?
-            .into_iter()
-            .find(|entry| entry.id == run.request_entry_id)
+            .entry_by_id(&run.request_entry_id)?
             .with_context(|| format!("request entry '{}' missing", run.request_entry_id))?;
         let completed_prior = completed_prior_run_ids(&self.storage, &run)?;
         let all = self.store.entries(&run.channel_id)?;
         let timeline = causal_entries(&all, &request, &run.id, &completed_prior);
-        let workspace = crate::paths::channel_workspace_dir(&channel.id)
+        let workspace = self
+            .store
+            .resolved_workspace_dir(&channel.id)
+            .unwrap_or_else(|_| self.store.channel_workspace_dir(&channel.id))
             .to_string_lossy()
             .into_owned();
+        let profiles: Vec<MemberProfile> = channel
+            .members
+            .iter()
+            .map(|member| {
+                crate::agent_registry::get(&self.storage, &member.agent_id)
+                    .map(|agent| MemberProfile::from_def(&agent))
+                    .unwrap_or_else(|_| MemberProfile::from_id(&member.agent_id))
+            })
+            .collect();
+        let board = self.store.load_room_board(&channel.id).unwrap_or_default();
+        let memory = recall_agent_channel_memory(&self.storage, agent_id, &request.text());
+        // Mid-run human interjections: surface queued UserPosts submitted after this
+        // run started so active teammates can steer without waiting blindly.
+        let interjections = if run.status.is_executing() {
+            pending_interjection_texts(&all, request.sequence)
+        } else {
+            Vec::new()
+        };
         let mut channel = channel;
         channel.title = super::resolved_title(&channel, &self.storage);
-        Ok(project(
+        Ok(project_enriched(
             &channel,
             &run,
             agent_id,
             &timeline,
             &request.text(),
             None,
-            Vec::new(),
+            memory,
             &workspace,
-            "rw",
+            workspace_access,
+            &profiles,
+            board,
+            interjections,
         )
         .to_projected_input())
+    }
+
+    /// Structured handoff from `handoff_to(target_agent, task, artifacts)`:
+    /// appends a visible `DelegationCard` and queues a turn with the explicit task objective.
+    pub fn enqueue_handoff_turn(
+        &self,
+        run_id: &str,
+        from_agent_id: &str,
+        to_agent_id: &str,
+        task: &str,
+        artifacts: &[String],
+    ) -> Result<bool> {
+        let run = self.store.run(run_id)?;
+        if !run.status.is_executing() {
+            bail!("run '{run_id}' is not executing");
+        }
+        let channel = self.store.get(&run.channel_id)?;
+        if channel.member(to_agent_id).is_none() {
+            bail!("agent '{to_agent_id}' is not a member of this channel");
+        }
+        let _ = self.store.append_entry(
+            &run.channel_id,
+            Some(run_id),
+            ChannelEntryType::DelegationCard,
+            from_agent_id,
+            serde_json::json!({
+                "from_agent_id": from_agent_id,
+                "to_agent_id": to_agent_id,
+                "text": task,
+                "artifacts": artifacts,
+            }),
+        )?;
+        enqueue_turn_with_objective(&self.storage, &run, to_agent_id, true, task)
+    }
+
+    /// Claim the next batch of turns ready to execute for `run_id`.
+    ///
+    /// - If any turn is already `Running`, returns all currently `Running` turns.
+    /// - Otherwise inspects `Queued` turns in ordinal order:
+    ///   - If the head queued turn is read-only (`is_read_only`), claims up to
+    ///     `MAX_PARALLEL_SPEAKERS` consecutive distinct read-only agents so they
+    ///     run in **true parallel**!
+    ///   - If the head queued turn is write-capable, claims only that single turn
+    ///     so writers never race on workspace files.
+    pub fn claim_next_turn_batch(
+        &self,
+        run_id: &str,
+        is_read_only: impl Fn(&str) -> bool,
+    ) -> Result<Vec<AgentTurnLedger>> {
+        const MAX_PARALLEL_SPEAKERS: usize = 3;
+        let run = self.store.run(run_id)?;
+        let plan = speaker_plan_of(&run);
+        let allow_skip_writer = plan.mode == super::ChannelRunMode::Discussion;
+        let turns = load_turns(&self.storage, run_id)?;
+        let already_running: Vec<AgentTurnLedger> = turns
+            .iter()
+            .filter(|turn| turn.status == AgentTurnStatus::Running)
+            .cloned()
+            .collect();
+        if !already_running.is_empty() {
+            // If the active running turn(s) are read-only, pull in additional queued
+            // read-only distinct agents up to MAX_PARALLEL_SPEAKERS. In Discussion mode,
+            // independent read-only speakers may run concurrently even if a write-capable
+            // speaker appears earlier in membership sort order.
+            let mut batch = already_running;
+            if batch.iter().all(|t| is_read_only(&t.agent_id))
+                && batch.len() < MAX_PARALLEL_SPEAKERS
+            {
+                let now = self.clock.now_rfc3339();
+                let mut seen: HashSet<String> =
+                    batch.iter().map(|t| t.agent_id.clone()).collect();
+                for turn in turns
+                    .into_iter()
+                    .filter(|t| t.status == AgentTurnStatus::Queued)
+                {
+                    if batch.len() >= MAX_PARALLEL_SPEAKERS {
+                        break;
+                    }
+                    if !is_read_only(&turn.agent_id) {
+                        if allow_skip_writer {
+                            continue;
+                        }
+                        break;
+                    }
+                    if !seen.insert(turn.agent_id.clone()) {
+                        continue;
+                    }
+                    mark_turn_running(&self.storage, &turn.id, &now)?;
+                    let mut claimed = turn;
+                    claimed.status = AgentTurnStatus::Running;
+                    claimed.started_at = Some(now.clone());
+                    batch.push(claimed);
+                }
+            }
+            return Ok(batch);
+        }
+
+        let queued: Vec<AgentTurnLedger> = turns
+            .into_iter()
+            .filter(|turn| turn.status == AgentTurnStatus::Queued)
+            .collect();
+        let Some(first) = queued.first().cloned() else {
+            return Ok(Vec::new());
+        };
+        let now = self.clock.now_rfc3339();
+        let mut batch = Vec::new();
+        if !is_read_only(&first.agent_id) {
+            set_current_speaker(&self.storage, run_id, &first.agent_id, &now)?;
+            mark_turn_running(&self.storage, &first.id, &now)?;
+            let mut claimed = first;
+            claimed.status = AgentTurnStatus::Running;
+            claimed.started_at = Some(now);
+            batch.push(claimed);
+            return Ok(batch);
+        }
+
+        let mut seen = HashSet::new();
+        for turn in queued {
+            if batch.len() >= MAX_PARALLEL_SPEAKERS {
+                break;
+            }
+            if !is_read_only(&turn.agent_id) {
+                if allow_skip_writer {
+                    continue;
+                }
+                break;
+            }
+            if !seen.insert(turn.agent_id.clone()) {
+                continue;
+            }
+            mark_turn_running(&self.storage, &turn.id, &now)?;
+            let mut claimed = turn;
+            claimed.status = AgentTurnStatus::Running;
+            claimed.started_at = Some(now.clone());
+            batch.push(claimed);
+        }
+        if let Some(head) = batch.first() {
+            set_current_speaker(&self.storage, run_id, &head.agent_id, &now)?;
+        }
+        Ok(batch)
     }
 
     pub fn turns(&self, run_id: &str) -> Result<Vec<AgentTurnLedger>> {
@@ -688,6 +866,7 @@ impl ChannelRoom {
             "",
             &now,
         )?;
+        self.clear_live_agent(channel_id, agent_id);
         Ok(())
     }
 
@@ -705,6 +884,7 @@ impl ChannelRoom {
         let now = self.clock.now_rfc3339();
         match output {
             SpeakerOutput::Reply { text, messages } => {
+                let (text, messages, mention_text) = visible_speaker_output(text, messages);
                 self.record_speaker_post(
                     run_id,
                     &run.channel_id,
@@ -714,6 +894,7 @@ impl ChannelRoom {
                     true,
                     &messages,
                 )?;
+                self.enqueue_mentioned_speakers(&run, agent_id, &mention_text)?;
             }
             SpeakerOutput::Pass => {
                 update_turn(
@@ -725,8 +906,10 @@ impl ChannelRoom {
                     "",
                     &now,
                 )?;
+                self.clear_live_agent(&run.channel_id, agent_id);
             }
             SpeakerOutput::ChangesRequested { text, messages } => {
+                let (text, messages, mention_text) = visible_speaker_output(text, messages);
                 self.record_speaker_post(
                     run_id,
                     &run.channel_id,
@@ -737,8 +920,10 @@ impl ChannelRoom {
                     &messages,
                 )?;
                 enqueue_rework(&self.storage, &run)?;
+                self.enqueue_mentioned_speakers(&run, agent_id, &mention_text)?;
             }
             SpeakerOutput::Blocked { text, messages } => {
+                let (text, messages, mention_text) = visible_speaker_output(text, messages);
                 self.record_speaker_post(
                     run_id,
                     &run.channel_id,
@@ -749,6 +934,7 @@ impl ChannelRoom {
                     &messages,
                 )?;
                 enqueue_rework(&self.storage, &run)?;
+                self.enqueue_mentioned_speakers(&run, agent_id, &mention_text)?;
             }
             SpeakerOutput::Fail { error } => {
                 let error = super::user_facing_run_error(&error);
@@ -772,21 +958,116 @@ impl ChannelRoom {
                 let turns = load_turns(&self.storage, run_id)?;
                 let status = terminal_from_turns(&turns);
                 let outcome = outcome_from_turns(&turns);
+                self.clear_live_channel(&run.channel_id);
                 return persist_terminal(&self.store, run_id, status, &outcome, &now);
             }
+        }
+        // If other speakers in a parallel wave are still executing, wait for them
+        // before advancing to queued turns or finalizing the run.
+        let remaining_running = load_turns(&self.storage, run_id)?
+            .into_iter()
+            .any(|turn| turn.status == AgentTurnStatus::Running);
+        if remaining_running {
+            return Ok(self.store.run(run_id)?);
         }
         if let Some(next) = next_queued_turn(&self.storage, run_id)? {
             set_current_speaker(&self.storage, run_id, &next.agent_id, &now)?;
             mark_turn_running(&self.storage, &next.id, &now)?;
             Ok(self.store.run(run_id)?)
+        } else if self.continue_discussion_round(&run)? {
+            let now = self.clock.now_rfc3339();
+            if let Some(next) = next_queued_turn(&self.storage, run_id)? {
+                set_current_speaker(&self.storage, run_id, &next.agent_id, &now)?;
+                mark_turn_running(&self.storage, &next.id, &now)?;
+            }
+            Ok(self.store.run(run_id)?)
         } else {
             let turns = load_turns(&self.storage, run_id)?;
             let status = terminal_from_turns(&turns);
             let outcome = outcome_from_turns(&turns);
+            self.clear_live_channel(&run.channel_id);
             let finished = persist_terminal(&self.store, run_id, status, &outcome, &now)?;
             self.promote_next_queued(&run.channel_id)?;
             Ok(finished)
         }
+    }
+
+    fn enqueue_mentioned_speakers(
+        &self,
+        run: &ChannelRun,
+        speaker_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        let channel = self.store.get(&run.channel_id)?;
+        let members: Vec<MemberProfile> = channel
+            .members
+            .iter()
+            .map(|member| {
+                crate::agent_registry::get(&self.storage, &member.agent_id)
+                    .map(|agent| MemberProfile::from_def(&agent))
+                    .unwrap_or_else(|_| MemberProfile::from_id(&member.agent_id))
+            })
+            .collect();
+        let plan = speaker_plan_of(run);
+        let required = plan.mode != super::ChannelRunMode::Discussion;
+        for agent_id in mentioned_member_ids(text, &members) {
+            if agent_id == speaker_id {
+                continue;
+            }
+            enqueue_turn(&self.storage, run, &agent_id, required)?;
+        }
+        Ok(())
+    }
+
+    fn continue_discussion_round(&self, run: &ChannelRun) -> Result<bool> {
+        let mut plan = speaker_plan_of(run);
+        if plan.mode != super::ChannelRunMode::Discussion {
+            return Ok(false);
+        }
+        if plan.rounds_completed + 1 >= DISCUSSION_MAX_ROUNDS {
+            return Ok(false);
+        }
+        let turns = load_turns(&self.storage, &run.id)?;
+        let wave = turns
+            .iter()
+            .filter(|turn| turn.ordinal >= plan.wave_start_ordinal)
+            .collect::<Vec<_>>();
+        if wave.is_empty()
+            || !wave
+                .iter()
+                .any(|turn| turn.status == AgentTurnStatus::Completed)
+        {
+            return Ok(false);
+        }
+        let channel = self.store.get(&run.channel_id)?;
+        let members: Vec<MemberProfile> = channel
+            .members
+            .iter()
+            .map(|member| {
+                crate::agent_registry::get(&self.storage, &member.agent_id)
+                    .map(|agent| MemberProfile::from_def(&agent))
+                    .unwrap_or_else(|_| MemberProfile::from_id(&member.agent_id))
+            })
+            .collect();
+        let texts = self.store.texts_since_last_user(&run.channel_id)?;
+        let responders = order_round_speakers(
+            &resolve_responders(&members, &texts),
+            plan.rounds_completed + 1,
+        );
+        let next_ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(-1) + 1;
+        plan.rounds_completed += 1;
+        plan.wave_start_ordinal = next_ordinal;
+        let mut enqueued = 0u32;
+        for agent_id in responders {
+            if enqueue_turn(&self.storage, run, &agent_id, false)? {
+                enqueued += 1;
+            }
+        }
+        if enqueued == 0 {
+            return Ok(false);
+        }
+        save_speaker_plan(&self.storage, &run.id, &plan)?;
+        Ok(true)
     }
 
     pub fn recover_interrupted(&self) -> Result<Vec<String>> {
@@ -825,9 +1106,33 @@ impl ChannelRoom {
             channel_ids.insert(channel_id);
         }
         for channel_id in channel_ids {
+            self.clear_live_channel(&channel_id);
             self.promote_next_queued(&channel_id)?;
         }
         Ok(ids)
+    }
+
+    fn clear_live_agent(&self, channel_id: &str, agent_id: &str) {
+        let mut live = self.live.lock();
+        let Some(state) = live.get_mut(channel_id) else {
+            return;
+        };
+        let before = state.turns.len();
+        state.turns.retain(|turn| turn.agent_id != agent_id);
+        if state.turns.len() != before {
+            state.revision = state.revision.saturating_add(1);
+        }
+    }
+
+    fn clear_live_channel(&self, channel_id: &str) {
+        let mut live = self.live.lock();
+        let Some(state) = live.get_mut(channel_id) else {
+            return;
+        };
+        if !state.turns.is_empty() {
+            state.turns.clear();
+            state.revision = state.revision.saturating_add(1);
+        }
     }
 
     pub fn set_live_turn(&self, channel_id: &str, turn: LiveTurn) {
@@ -983,12 +1288,31 @@ impl ChannelRoom {
                 profiles.push(MemberProfile::from_id(&member.agent_id));
             }
         }
-        let plan = speaker_plan_classified(
+        let recent_history: Vec<(String, String)> = self
+            .store
+            .recent_dialogue_snippets(&channel_id, 6)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(author, snippet)| {
+                let speaker = if author == USER_AUTHOR {
+                    "Human".to_string()
+                } else {
+                    profiles
+                        .iter()
+                        .find(|p| p.agent_id == author)
+                        .map(|p| p.name.clone())
+                        .unwrap_or(author)
+                };
+                (speaker, snippet)
+            })
+            .collect();
+        let plan = speaker_plan_classified_with_history(
             &channel,
             &mention_ids,
             &text,
             &profiles,
             self.classifier.as_deref(),
+            &recent_history,
         )?;
         let mut db = self.storage.conn();
         let tx = db.transaction()?;
@@ -1083,6 +1407,7 @@ impl ChannelRoom {
         let now = self.clock.now_rfc3339();
         if run.status == ChannelRunStatus::Queued {
             cancel_remaining_turns(&self.storage, &run.id, &now)?;
+            self.clear_live_channel(channel_id);
             let finished = persist_terminal(
                 &self.store,
                 &run.id,
@@ -1096,6 +1421,7 @@ impl ChannelRoom {
             });
         }
         cancel_remaining_turns(&self.storage, &run.id, &now)?;
+        self.clear_live_channel(channel_id);
         let turns = load_turns(&self.storage, &run.id)?;
         let outcome = outcome_from_turns(&turns);
         let finished = persist_terminal(
@@ -1255,17 +1581,9 @@ impl ChannelRoom {
             .map(
                 |(run_id, request_entry_id, queue_position, enqueued_at, plan)| {
                     let speaker_plan_snapshot = if plan.is_empty() {
-                        super::SpeakerPlan {
-                            agent_ids: Vec::new(),
-                            optional_reply: false,
-                            mode: super::ChannelRunMode::Discussion,
-                        }
+                        super::SpeakerPlan::default()
                     } else {
-                        serde_json::from_str(&plan).unwrap_or(super::SpeakerPlan {
-                            agent_ids: Vec::new(),
-                            optional_reply: false,
-                            mode: super::ChannelRunMode::Discussion,
-                        })
+                        serde_json::from_str(&plan).unwrap_or_default()
                     };
                     Ok(QueuedRunView {
                         run_id,
@@ -1280,9 +1598,9 @@ impl ChannelRoom {
     }
 
     fn list_item(&self, channel: &Channel) -> Result<ChannelListItem> {
-        let entries = self.store.entries(&channel.id)?;
-        let last = entries.last();
+        let last = self.store.last_entry_preview(&channel.id)?;
         let last_read = last_read_sequence(&self.storage, &channel.id)?;
+        let unread_count = self.store.unread_count(&channel.id, last_read)?;
         let executing = self.store.active_run(&channel.id)?;
         let queued = self.queued_runs(&channel.id)?;
         let needs_user_action = executing.as_ref().is_some_and(|run| {
@@ -1291,6 +1609,7 @@ impl ChannelRoom {
                 ChannelRunStatus::WaitingApproval | ChannelRunStatus::WaitingInput
             )
         });
+        let (last_author, last_entry_preview) = last.unwrap_or_default();
         Ok(ChannelListItem {
             channel_id: channel.id.clone(),
             title: super::resolved_title(channel, &self.storage),
@@ -1301,10 +1620,10 @@ impl ChannelRoom {
                 .iter()
                 .map(|member| member.agent_id.clone())
                 .collect(),
-            last_entry_preview: last.map(ChannelEntry::text).unwrap_or_default(),
-            last_author: last.map(|entry| entry.author.clone()).unwrap_or_default(),
+            last_entry_preview,
+            last_author,
             last_activity_at: channel.updated_at.clone(),
-            unread_count: unread_from(&entries, last_read),
+            unread_count,
             run_state: executing
                 .map(|run| run.status.as_str().to_string())
                 .or_else(|| {
@@ -1367,30 +1686,6 @@ fn pending_from(active: &Option<RunView>, _channel: &Channel) -> Vec<PendingActi
         }],
         _ => Vec::new(),
     }
-}
-
-fn unread_from(entries: &[ChannelEntry], last_read: i64) -> u32 {
-    entries
-        .iter()
-        .filter(|entry| {
-            if entry.sequence <= last_read {
-                return false;
-            }
-            match entry.entry_type {
-                ChannelEntryType::AgentPost
-                | ChannelEntryType::ApprovalRequest
-                | ChannelEntryType::InputRequest => true,
-                ChannelEntryType::RunStatus => entry
-                    .payload
-                    .get("status")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|status| {
-                        matches!(status, "failed" | "interrupted" | "completed_with_errors")
-                    }),
-                _ => false,
-            }
-        })
-        .count() as u32
 }
 
 fn last_read_sequence(storage: &Storage, channel_id: &str) -> Result<i64> {
@@ -1568,10 +1863,10 @@ fn insert_turns_tx(
         if ordinal == 0 {
             first_id = Some(id.clone());
         }
-        let kind = if ordinal == 0 || !plan.optional_reply {
-            AgentTurnKind::Required
-        } else {
-            AgentTurnKind::Optional
+        let kind = match plan.mode {
+            super::ChannelRunMode::Discussion if plan.optional_reply => AgentTurnKind::Optional,
+            _ if ordinal == 0 || !plan.optional_reply => AgentTurnKind::Required,
+            _ => AgentTurnKind::Optional,
         };
         tx.execute(
             "INSERT INTO channel_agent_turns
@@ -1590,6 +1885,102 @@ fn insert_turns_tx(
 }
 
 const MAX_IMPLEMENTER_CYCLES: usize = 3;
+const MAX_MENTION_TURNS_PER_AGENT: usize = 2;
+
+fn visible_speaker_output(
+    text: String,
+    mut messages: Vec<Message>,
+) -> (String, Vec<Message>, String) {
+    strip_outcome_from_messages(&mut messages);
+    let visible = visible_turn_text(&text).unwrap_or_default();
+    // Only scan the final visible reply (not intermediate tool-call narration)
+    // so incidental mentions during tool reasoning do not trigger phantom turns.
+    let mention_text = visible.clone();
+    (visible, messages, mention_text)
+}
+
+fn speaker_plan_of(run: &ChannelRun) -> super::SpeakerPlan {
+    if run.speaker_plan_json.trim().is_empty() {
+        return super::SpeakerPlan::default();
+    }
+    serde_json::from_str(&run.speaker_plan_json).unwrap_or_default()
+}
+
+fn save_speaker_plan(storage: &Storage, run_id: &str, plan: &super::SpeakerPlan) -> Result<()> {
+    let json = serde_json::to_string(plan).unwrap_or_else(|_| "{}".to_string());
+    storage.conn().execute(
+        "UPDATE channel_runs SET speaker_plan_json = ?1 WHERE id = ?2",
+        params![json, run_id],
+    )?;
+    Ok(())
+}
+
+fn enqueue_turn(
+    storage: &Storage,
+    run: &ChannelRun,
+    agent_id: &str,
+    required: bool,
+) -> Result<bool> {
+    enqueue_turn_with_objective(storage, run, agent_id, required, "")
+}
+
+fn enqueue_turn_with_objective(
+    storage: &Storage,
+    run: &ChannelRun,
+    agent_id: &str,
+    required: bool,
+    objective: &str,
+) -> Result<bool> {
+    let turns = load_turns(storage, &run.id)?;
+    if turns.len() as u32 >= run.max_turns {
+        return Ok(false);
+    }
+    if turns.iter().any(|turn| {
+        turn.agent_id == agent_id
+            && matches!(
+                turn.status,
+                AgentTurnStatus::Queued | AgentTurnStatus::Running
+            )
+    }) {
+        return Ok(false);
+    }
+    let plan = speaker_plan_of(run);
+    let per_agent_cap = if plan.mode == super::ChannelRunMode::Discussion {
+        DISCUSSION_MAX_ROUNDS as usize
+    } else {
+        MAX_MENTION_TURNS_PER_AGENT
+    };
+    let finished = turns
+        .iter()
+        .filter(|turn| {
+            turn.agent_id == agent_id
+                && matches!(
+                    turn.status,
+                    AgentTurnStatus::Completed | AgentTurnStatus::Passed | AgentTurnStatus::Failed
+                )
+        })
+        .count();
+    if finished >= per_agent_cap {
+        return Ok(false);
+    }
+    let ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(-1) + 1;
+    let id = uuid::Uuid::new_v4().to_string();
+    let db = storage.conn();
+    db.execute(
+        "INSERT INTO channel_agent_turns
+         (id, run_id, agent_id, ordinal, required, status, started_at, completed_at, agent_post_id, error, objective)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', NULL, NULL, NULL, '', ?6)",
+        params![
+            id,
+            run.id,
+            agent_id,
+            ordinal,
+            i64::from(required),
+            objective,
+        ],
+    )?;
+    Ok(true)
+}
 
 fn enqueue_rework(storage: &Storage, run: &ChannelRun) -> Result<()> {
     let implementer = if run.lead_at_start.is_empty() {
@@ -1636,7 +2027,7 @@ fn load_turns(storage: &Storage, run_id: &str) -> Result<Vec<AgentTurnLedger>> {
     let db = storage.conn();
     let mut statement = db.prepare(
         "SELECT id, run_id, agent_id, ordinal, required, status, started_at, completed_at,
-                agent_post_id, error
+                agent_post_id, error, objective
          FROM channel_agent_turns WHERE run_id = ?1 ORDER BY ordinal ASC",
     )?;
     let turns = statement
@@ -1664,10 +2055,39 @@ fn load_turns(storage: &Storage, run_id: &str) -> Result<Vec<AgentTurnLedger>> {
                 completed_at: row.get(7)?,
                 agent_post_id: row.get(8)?,
                 error: row.get(9)?,
+                objective: row.get::<_, String>(10).unwrap_or_default(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(turns)
+}
+
+fn recall_agent_channel_memory(storage: &Storage, agent_id: &str, query: &str) -> Vec<String> {
+    let Ok(agent) = crate::agent_registry::get(storage, agent_id) else {
+        return Vec::new();
+    };
+    if agent.memory_enabled == 0 {
+        return Vec::new();
+    }
+    let store = crate::agent_registry::AgentMemoryStore::without_embedding(storage.clone());
+    store
+        .search_by_keyword(agent.memory_key(), query, 5)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| record.content.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+fn pending_interjection_texts(entries: &[ChannelEntry], request_sequence: i64) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|entry| {
+            entry.entry_type == ChannelEntryType::UserPost && entry.sequence > request_sequence
+        })
+        .map(ChannelEntry::text)
+        .filter(|text| !text.trim().is_empty())
+        .collect()
 }
 
 fn update_turn(
@@ -1683,7 +2103,12 @@ fn update_turn(
     db.execute(
         "UPDATE channel_agent_turns
          SET status = ?1, completed_at = ?2, agent_post_id = ?3, error = ?4
-         WHERE run_id = ?5 AND agent_id = ?6 AND status IN ('queued', 'running')",
+         WHERE id = (
+             SELECT id FROM channel_agent_turns
+             WHERE run_id = ?5 AND agent_id = ?6 AND status IN ('running', 'queued')
+             ORDER BY CASE WHEN status = 'running' THEN 0 ELSE 1 END ASC, ordinal ASC
+             LIMIT 1
+         )",
         params![status.as_str(), now, agent_post_id, error, run_id, agent_id],
     )?;
     Ok(())

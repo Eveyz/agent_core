@@ -178,6 +178,8 @@ struct ReplSession {
     stdout: BufReader<ChildStdout>,
     /// Resolved interpreter binary used to spawn this session.
     interpreter: String,
+    /// Raw interpreter parameter requested when spawning this session (`None` = PATH default).
+    requested_interpreter: Option<String>,
     spawned_at: Instant,
     pid: Option<u32>,
 }
@@ -370,22 +372,40 @@ impl ReplTool {
         timeout_secs: u64,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<String> {
-        let cwd = self.working_dir();
-        let resolved = resolve_interpreter(&cwd, language, interpreter)?;
-
-        // Ensure session exists and matches the requested interpreter.
-        let needs_spawn = {
+        // Fast path: reuse an already-running session matching the requested interpreter
+        // without spawning an external `--version` probe.
+        let reuse_existing = {
             let sessions = self.sessions.lock().await;
-            match sessions.get(&language) {
-                None => true,
-                Some(s) if s.interpreter != resolved => true,
-                Some(_) => false,
-            }
+            sessions
+                .get(&language)
+                .is_some_and(|s| s.requested_interpreter.as_deref() == interpreter)
         };
-        if needs_spawn {
-            self.kill_session(language).await?;
-            let session = self.spawn_session(language, &resolved).await?;
-            self.sessions.lock().await.insert(language, session);
+
+        if !reuse_existing {
+            let cwd = self.working_dir();
+            let interp_owned = interpreter.map(str::to_string);
+            let resolved = tokio::task::spawn_blocking(move || {
+                resolve_interpreter(&cwd, language, interp_owned.as_deref())
+            })
+            .await
+            .context("resolve_interpreter task failed")??;
+
+            // Ensure session exists and matches the resolved interpreter.
+            let needs_spawn = {
+                let sessions = self.sessions.lock().await;
+                match sessions.get(&language) {
+                    None => true,
+                    Some(s) if s.interpreter != resolved => true,
+                    Some(_) => false,
+                }
+            };
+            if needs_spawn {
+                self.kill_session(language).await?;
+                let session = self
+                    .spawn_session(language, &resolved, interpreter.map(str::to_string))
+                    .await?;
+                self.sessions.lock().await.insert(language, session);
+            }
         }
 
         let result = {
@@ -442,7 +462,12 @@ impl ReplTool {
         Ok(())
     }
 
-    async fn spawn_session(&self, language: Language, interpreter: &str) -> Result<ReplSession> {
+    async fn spawn_session(
+        &self,
+        language: Language,
+        interpreter: &str,
+        requested_interpreter: Option<String>,
+    ) -> Result<ReplSession> {
         let cwd = self.working_dir();
         let args = bootstrap_args(language);
 
@@ -484,6 +509,7 @@ impl ReplTool {
                 stdin,
                 stdout: BufReader::new(stdout),
                 interpreter: interpreter.to_string(),
+                requested_interpreter,
                 spawned_at: Instant::now(),
                 pid,
             });
@@ -527,6 +553,7 @@ impl ReplTool {
             stdin,
             stdout: BufReader::new(stdout),
             interpreter: interpreter.to_string(),
+            requested_interpreter,
             spawned_at: Instant::now(),
             pid,
         })

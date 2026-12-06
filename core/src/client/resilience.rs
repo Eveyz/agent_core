@@ -56,6 +56,7 @@ impl CircuitBreaker {
                 if let Some(last_fail) = state.last_failure_time {
                     if last_fail.elapsed() >= self.config.reset_timeout {
                         state.state = CircuitState::HalfOpen;
+                        state.last_failure_time = Some(Instant::now());
                         return Ok(());
                     }
                     let remaining = self
@@ -73,11 +74,27 @@ impl CircuitBreaker {
                 )
             }
             CircuitState::HalfOpen => {
-                // Only allow one request through in HalfOpen state.
-                state.state = CircuitState::Open;
-                Ok(())
+                // Only allow one probe request per reset window.
+                if let Some(last_probe) = state.last_failure_time
+                    && last_probe.elapsed() >= self.config.reset_timeout
+                {
+                    state.last_failure_time = Some(Instant::now());
+                    return Ok(());
+                }
+                Err(
+                    "The AI provider is recovering and a health probe is already in flight. Try again shortly."
+                        .to_string(),
+                )
             }
         }
+    }
+
+    pub fn state(&self) -> CircuitState {
+        self.state.lock().state
+    }
+
+    pub fn failure_count(&self) -> u32 {
+        self.state.lock().failure_count
     }
 
     pub fn record_success(&self) {
@@ -105,4 +122,47 @@ pub fn calculate_backoff(attempt: u32, base_delay: Duration, max_delay: Duration
     let millis = current_delay.as_millis() as u64;
     let jitter_millis = rand::thread_rng().gen_range(0..=millis.max(1));
     Duration::from_millis(jitter_millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_after_threshold_and_recovers_via_single_half_open_probe() {
+        let cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 3,
+            reset_timeout: Duration::from_millis(20),
+        });
+
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert!(cb.acquire_permit().is_ok());
+
+        cb.record_failure();
+        cb.record_failure();
+        assert_eq!(cb.failure_count(), 2);
+        assert_eq!(cb.state(), CircuitState::Closed);
+
+        cb.record_failure();
+        assert_eq!(cb.failure_count(), 3);
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert!(cb.acquire_permit().is_err());
+
+        std::thread::sleep(Duration::from_millis(25));
+
+        // Exactly one probe enters HalfOpen; concurrent callers wait.
+        assert!(cb.acquire_permit().is_ok());
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(cb.acquire_permit().is_err());
+
+        // Probe failure re-opens immediately.
+        cb.record_failure();
+        assert_eq!(cb.state(), CircuitState::Open);
+
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(cb.acquire_permit().is_ok());
+        cb.record_success();
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(cb.failure_count(), 0);
+    }
 }

@@ -58,7 +58,7 @@ pub use event::{CacheMetrics, CacheStatus, ChildId, Envelope, RunEvent, RunEvent
 pub use event_log::EventLog;
 pub use execution::{ExecutionPhase, ExecutionState};
 pub use file_ledger::FileLedger;
-pub use guard::EventGuard;
+pub use guard::{EventGuard, LoopAction, LoopGuard};
 pub use input::{
     ClarificationAnswers, ClarificationOption, ClarificationQuestion, ClarificationRequest,
     InputResolver,

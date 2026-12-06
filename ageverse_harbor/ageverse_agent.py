@@ -26,7 +26,8 @@ from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_templat
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-REMOTE_CONFIG = "/root/.agverse/config.toml"
+REMOTE_CONFIG = "/tmp/agverse-config.toml"
+REMOTE_AGENT_CONFIG = "/home/agent/.agverse/config.toml"
 
 
 def _normalize_model_key(name: str) -> str:
@@ -45,9 +46,24 @@ def _list_config_model_keys(config_path: Path) -> dict[str, str]:
     data = _load_config_toml(config_path)
     keys: dict[str, str] = {}
     for provider_key, provider in data.get("providers", {}).items():
+        if not isinstance(provider, dict):
+            continue
         for model_key in provider.get("models", {}):
             full = f"{provider_key}/{model_key}"
             keys[_normalize_model_key(full)] = full
+    for model_key, model_cfg in data.get("models", {}).items():
+        keys.setdefault(_normalize_model_key(model_key), model_key)
+        if isinstance(model_cfg, dict):
+            name = model_cfg.get("name")
+            if isinstance(name, str) and name:
+                provider_key = "".join(
+                    ch if (ch.isalnum() or ch in "_-") else "_"
+                    for ch in name.lower()
+                )
+            else:
+                provider_key = model_key
+            full = f"{provider_key}/{model_key}"
+            keys.setdefault(_normalize_model_key(full), full)
     default_model = data.get("default_model")
     if isinstance(default_model, str):
         keys.setdefault(
@@ -164,14 +180,18 @@ class AgeverseAgent(BaseInstalledAgent):
         upload = getattr(environment, "upload_file", None) or getattr(
             environment, "copy_to", None
         )
+        cfg_q = shlex.quote(REMOTE_CONFIG)
+        agent_cfg_q = shlex.quote(REMOTE_AGENT_CONFIG)
         if callable(upload):
             await upload(str(src), "/usr/local/bin/ageverse")
-            await upload(str(cfg), "/root/.agverse/config.toml")
+            await upload(str(cfg), REMOTE_CONFIG)
             await self.exec_as_root(
                 environment,
                 command=(
-                    "chmod +x /usr/local/bin/ageverse && "
-                    "cp /root/.agverse/config.toml /home/agent/.agverse/config.toml 2>/dev/null || true"
+                    f"chmod +x /usr/local/bin/ageverse && "
+                    f"chmod 644 {cfg_q} && "
+                    f"(cp {cfg_q} /root/.agverse/config.toml 2>/dev/null || true) && "
+                    f"((cp {cfg_q} {agent_cfg_q} && chmod 644 {agent_cfg_q}) 2>/dev/null || true)"
                 ),
             )
         else:
@@ -181,7 +201,10 @@ class AgeverseAgent(BaseInstalledAgent):
                     f"test -x {shlex.quote(str(src))} && "
                     f"cp {shlex.quote(str(src))} /usr/local/bin/ageverse && "
                     f"chmod +x /usr/local/bin/ageverse && "
-                    f"cp {shlex.quote(str(cfg))} /root/.agverse/config.toml"
+                    f"cp {shlex.quote(str(cfg))} {cfg_q} && "
+                    f"chmod 644 {cfg_q} && "
+                    f"(cp {cfg_q} /root/.agverse/config.toml 2>/dev/null || true) && "
+                    f"((cp {cfg_q} {agent_cfg_q} && chmod 644 {agent_cfg_q}) 2>/dev/null || true)"
                 ),
             )
 
@@ -196,13 +219,15 @@ class AgeverseAgent(BaseInstalledAgent):
             Path(self._config_path).expanduser().resolve(),
             self.model_name or None,
         )
-        cmd = (
-            f"ageverse --config {shlex.quote(REMOTE_CONFIG)} "
+        inner = (
+            f"ageverse --isolated "
+            f"--config {shlex.quote(REMOTE_CONFIG)} "
             f"--model {shlex.quote(model)} "
             f"--permission {shlex.quote(self._permission)} "
             f"-p {shlex.quote(instruction)} "
             f"2>&1 | tee /logs/agent/ageverse.txt"
         )
+        cmd = f"bash -o pipefail -c {shlex.quote(inner)}"
         await self.exec_as_agent(environment, command=cmd)
 
     def populate_context_post_run(self, context: AgentContext) -> None:

@@ -94,6 +94,37 @@ fn default_recall_floor() -> f32 {
     0.01
 }
 
+/// Canonical defaults matching ADR-0001 specification.
+/// These are the source of truth for the memory salience system.
+impl SalienceConfig {
+    // ADR-0001 canonical defaults
+    pub const DEFAULT_ALPHA: f32 = 0.55;
+    pub const DEFAULT_BETA: f32 = 0.25;
+    pub const DEFAULT_GAMMA: f32 = 0.20;
+    pub const DEFAULT_HALF_LIFE_HOURS: f32 = 168.0;
+    pub const DEFAULT_IMPORTANCE_DECAY_MODIFIER: f32 = 3.0;
+    pub const DEFAULT_STRENGTH_BUMP_ADDITIVE: f32 = 0.15;
+    pub const DEFAULT_STRENGTH_BUMP_MULTIPLICATIVE: f32 = 1.05;
+    pub const DEFAULT_MAX_STRENGTH: f32 = 5.0;
+    pub const DEFAULT_RECALL_FLOOR: f32 = 0.01;
+
+    /// Returns a config with ADR-0001 canonical defaults.
+    /// Use this instead of Default::default() when you need guaranteed ADR-0001 compliance.
+    pub fn default_adr0001() -> Self {
+        Self {
+            alpha: Self::DEFAULT_ALPHA,
+            beta: Self::DEFAULT_BETA,
+            gamma: Self::DEFAULT_GAMMA,
+            default_half_life_hours: Self::DEFAULT_HALF_LIFE_HOURS,
+            importance_decay_modifier: Self::DEFAULT_IMPORTANCE_DECAY_MODIFIER,
+            strength_bump_additive: Self::DEFAULT_STRENGTH_BUMP_ADDITIVE,
+            strength_bump_multiplicative: Self::DEFAULT_STRENGTH_BUMP_MULTIPLICATIVE,
+            max_strength: Self::DEFAULT_MAX_STRENGTH,
+            recall_floor: Self::DEFAULT_RECALL_FLOOR,
+        }
+    }
+}
+
 impl Default for SalienceConfig {
     fn default() -> Self {
         Self {

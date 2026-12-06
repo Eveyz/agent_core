@@ -30,6 +30,44 @@ export function isPeerInboundMessage(message: AgentConversationMessage): boolean
   return direction === 'inbound' || direction === 'inbound_reply';
 }
 
+export function speechSpeakerKey(item: ConversationRenderItem): string | null {
+  switch (item.type) {
+    case 'user':
+      return 'user';
+    case 'turn':
+      return `assistant:${item.agentId ?? 'unknown'}`;
+    case 'peer': {
+      const meta = messageMetadata(item.message);
+      return `peer:${meta?.from_agent_id || meta?.from_display_name || 'unknown'}`;
+    }
+    default:
+      return null;
+  }
+}
+
+export function agentSpeechKey(agentId?: string): string {
+  return `assistant:${agentId ?? 'unknown'}`;
+}
+
+export function advanceSpeechGroup(
+  previous: string | null,
+  speakerKey: string | null,
+): { isGroupStart: boolean; next: string | null } {
+  if (speakerKey == null) {
+    return { isGroupStart: false, next: null };
+  }
+  return { isGroupStart: previous !== speakerKey, next: speakerKey };
+}
+
+export function createSpeechGroupCursor(): (speakerKey: string | null) => boolean {
+  let previous: string | null = null;
+  return (speakerKey: string | null) => {
+    const step = advanceSpeechGroup(previous, speakerKey);
+    previous = step.next;
+    return step.isGroupStart;
+  };
+}
+
 export type ConversationRenderItem =
   | { type: 'user'; key: string; message: AgentConversationMessage }
   | { type: 'peer'; key: string; message: AgentConversationMessage }
@@ -120,7 +158,11 @@ export function groupConversationItems(
     }
     if (message.role === 'assistant' || message.role === 'tool') {
       if (turnStart < 0) turnStart = index;
-      turnMessages.push(message);
+      turnMessages.push(
+        message.role === 'assistant'
+          ? { ...message, content: stripTurnOutcomeToken(message.content ?? '') }
+          : message,
+      );
       return;
     }
     flushTurn();
@@ -132,6 +174,46 @@ export function groupConversationItems(
 function entryText(entry: ChannelEntry): string {
   const value = entry.payload?.text;
   return typeof value === 'string' ? value : '';
+}
+
+const OUTCOME_TOKENS = new Set([
+  'NO_REPLY',
+  'NOREPLY',
+  'NO_RESPONSE',
+  'NORESPONSE',
+  'PASS',
+  'VERIFIED',
+  'CHANGES_REQUESTED',
+  'BLOCKED',
+  'COMPLETED',
+]);
+
+function unwrapOutcomeFences(text: string): string {
+  let inner = text.trim();
+  if (!inner.startsWith('```')) return inner;
+  inner = inner.replace(/^```(?:json|text)?\s*/i, '').trim();
+  if (inner.endsWith('```')) {
+    inner = inner.slice(0, -3).trim();
+  }
+  return inner;
+}
+
+function normalizeOutcomeToken(line: string): string {
+  return line
+    .trim()
+    .replace(/^[.*!`#()]+|[.*!`#()]+$/g, '')
+    .trim()
+    .toUpperCase()
+    .replace(/[ -]/g, '_');
+}
+
+/** Drop machine outcome tokens (COMPLETED, NO_REPLY, VERIFIED, …) from a speaker turn. */
+export function stripTurnOutcomeToken(text: string): string {
+  return unwrapOutcomeFences(text)
+    .split('\n')
+    .filter((line) => !OUTCOME_TOKENS.has(normalizeOutcomeToken(line)))
+    .join('\n')
+    .trim();
 }
 
 function entryError(entry: ChannelEntry): string {
@@ -151,9 +233,11 @@ function payloadMessages(entry: ChannelEntry): AgentConversationMessage[] {
     if (!item || typeof item !== 'object') return [];
     const record = item as Record<string, unknown>;
     if (typeof record.role !== 'string') return [];
+    const rawContent = typeof record.content === 'string' ? record.content : '';
+    const content = record.role === 'assistant' ? stripTurnOutcomeToken(rawContent) : rawContent;
     return [{
       role: record.role,
-      content: typeof record.content === 'string' ? record.content : '',
+      content,
       model: typeof record.model === 'string' ? record.model : undefined,
       tool_calls: Array.isArray(record.tool_calls) ? record.tool_calls as AgentConversationMessage['tool_calls'] : undefined,
       tool_call_id: typeof record.tool_call_id === 'string' ? record.tool_call_id : undefined,
@@ -174,15 +258,20 @@ export function groupChannelEntries(entries: ChannelEntry[]): ConversationRender
         break;
       case 'agent_post': {
         const error = entryError(entry);
-        const textBody = text.trim();
+        const textBody = stripTurnOutcomeToken(text).trim();
         const content = textBody && textBody !== error ? textBody : '';
         const transcript = payloadMessages(entry);
         const turnMessages = transcript.length > 0
           ? transcript
           : content
-            ? [{ role: 'assistant', content }]
+            ? [{ role: 'assistant' as const, content }]
             : [];
-        if (turnMessages.length > 0 || error) {
+        const hasVisible = turnMessages.some((message) => {
+          if (message.role === 'tool') return true;
+          if ((message.tool_calls?.length ?? 0) > 0) return true;
+          return Boolean(message.content?.trim());
+        });
+        if (hasVisible || error) {
           items.push({
             type: 'turn',
             key: entry.id,
@@ -425,6 +514,31 @@ export function applyOverlayEvent(
   return next;
 }
 
+/**
+ * Apply a stream event onto a list of concurrent active turns (used when
+ * multiple read-only teammates stream in parallel within one Channel wave).
+ */
+export function applyConcurrentOverlayEvent(
+  turns: LiveConversationTurn[],
+  incoming: OverlayEvent,
+): LiveConversationTurn[] {
+  const index = turns.findIndex(
+    (candidate) =>
+      candidate.turnId === incoming.turnId && candidate.agentId === incoming.agentId,
+  );
+  const base =
+    index >= 0
+      ? turns[index]
+      : createLiveTurn(incoming.turnId, Date.now(), incoming.agentId);
+  const updated = applyConversationAgentEvent(base, incoming.event);
+  if (index >= 0) {
+    const copy = [...turns];
+    copy[index] = updated;
+    return copy;
+  }
+  return [...turns, updated];
+}
+
 /** Keep a parked overlay only while the timeline post is still missing its tools. */
 export function parkedTurnsStillNeeded(
   parked: LiveConversationTurn[],
@@ -441,10 +555,21 @@ export function parkedTurnsStillNeeded(
 }
 
 export function liveTurnEntry(turn: LiveConversationTurn): ChatEntry {
+  const blocks = cloneBlocks(turn.blocks);
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    const block = blocks[index];
+    if (block.type !== 'assistant') continue;
+    const stripped = stripTurnOutcomeToken(block.text);
+    if (stripped) {
+      blocks[index] = { ...block, text: stripped };
+    } else {
+      blocks.splice(index, 1);
+    }
+  }
   return {
     id: `live-${turn.turnId}`,
     type: 'turn',
-    blocks: turn.blocks,
+    blocks,
     startTime: turn.startTime,
     endTime: turn.endTime,
   };

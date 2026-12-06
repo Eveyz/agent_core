@@ -1,16 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
+  advanceSpeechGroup,
+  applyConcurrentOverlayEvent,
   applyConversationAgentEvent,
   applyOverlayEvent,
   appendFinishedLiveTurn,
   createLiveTurn,
   groupChannelEntries,
   groupConversationItems,
+  liveTurnEntry,
   overlayHidesTimelineTurn,
   parkedTurnsStillNeeded,
   placeOutboundReplyReceipts,
   shouldClearLiveTurn,
   shouldParkLiveTurn,
+  speechSpeakerKey,
+  stripTurnOutcomeToken,
   trailingUserContent,
 } from './conversationTurns';
 import type { AgentConversationMessage } from '../../features/agents/types';
@@ -45,6 +50,28 @@ describe('groupConversationItems', () => {
     ]);
     const tool = turn.entry.blocks?.find((block) => block.type === 'tool');
     expect(tool).toMatchObject({ type: 'tool', name: 'write_file', result: 'wrote demo.py' });
+  });
+
+  it('hides a trailing COMPLETED token on assistant turns', () => {
+    const items = groupConversationItems([
+      msg({ role: 'user', content: 'status' }),
+      msg({ role: 'assistant', content: 'Waiting for a decision.\nCOMPLETED' }),
+    ]);
+    expect(items).toHaveLength(2);
+    const turn = items[1];
+    if (turn.type !== 'turn') return;
+    const assistant = turn.entry.blocks?.filter((block) => block.type === 'assistant') ?? [];
+    expect(assistant).toEqual([
+      expect.objectContaining({ type: 'assistant', text: 'Waiting for a decision.' }),
+    ]);
+  });
+
+  it('does not render a turn that is only NO_REPLY', () => {
+    const items = groupConversationItems([
+      msg({ role: 'user', content: 'status' }),
+      msg({ role: 'assistant', content: 'NO_REPLY' }),
+    ]);
+    expect(items.map((item) => item.type)).toEqual(['user']);
   });
 
   it('keeps inbound peer messages out of the agent turn', () => {
@@ -222,6 +249,61 @@ describe('groupChannelEntries', () => {
     const tool = items[0].entry.blocks?.find((block) => block.type === 'tool');
     expect(tool).toMatchObject({ type: 'tool', name: 'shell', result: 'Python 3.11.7', active: false });
   });
+
+  it('hides machine outcome tokens on agent posts', () => {
+    const items = groupChannelEntries([
+      {
+        id: 'e1',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'writer',
+        payload: {
+          text: '我不动手，等人拍板。\nCOMPLETED',
+          messages: [
+            { role: 'assistant', content: '我不动手，等人拍板。\n**COMPLETED**' },
+          ],
+        },
+        sequence: 1,
+        created_at: '',
+        updated_at: '',
+      },
+      {
+        id: 'e2',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'reviewer',
+        payload: {
+          text: 'NO_REPLY',
+          messages: [{ role: 'assistant', content: '```\nNO_REPLY\n```' }],
+        },
+        sequence: 2,
+        created_at: '',
+        updated_at: '',
+      },
+      {
+        id: 'e3',
+        channel_id: 'ch-1',
+        entry_type: 'agent_post',
+        author: 'debugger',
+        payload: {
+          text: 'looks good\nVERIFIED',
+          messages: [{ role: 'assistant', content: 'looks good\nVERIFIED' }],
+        },
+        sequence: 3,
+        created_at: '',
+        updated_at: '',
+      },
+    ]);
+    expect(items.map((item) => item.type)).toEqual(['turn', 'turn']);
+    if (items[0].type !== 'turn' || items[1].type !== 'turn') return;
+    expect(items[0].agentId).toBe('writer');
+    expect(items[1].agentId).toBe('debugger');
+    const writer = items[0].entry.blocks?.filter((block) => block.type === 'assistant') ?? [];
+    const debuggerTurn = items[1].entry.blocks?.filter((block) => block.type === 'assistant') ?? [];
+    expect(writer[0]).toMatchObject({ type: 'assistant', text: '我不动手，等人拍板。' });
+    expect(debuggerTurn[0]).toMatchObject({ type: 'assistant', text: 'looks good' });
+    expect(JSON.stringify(items)).not.toMatch(/COMPLETED|NO_REPLY|VERIFIED/);
+  });
 });
 
 describe('placeOutboundReplyReceipts', () => {
@@ -308,6 +390,47 @@ describe('applyConversationAgentEvent', () => {
   });
 });
 
+describe('stripTurnOutcomeToken', () => {
+  it('removes every machine outcome line, not only COMPLETED', () => {
+    const tokens = [
+      'COMPLETED',
+      'NO_REPLY',
+      'NO REPLY',
+      'NO_RESPONSE',
+      'VERIFIED',
+      'CHANGES_REQUESTED',
+      'BLOCKED',
+      'PASS',
+    ];
+    for (const token of tokens) {
+      expect(stripTurnOutcomeToken(`I'll wait.\n${token}`)).toBe("I'll wait.");
+      expect(stripTurnOutcomeToken(token)).toBe('');
+    }
+    expect(stripTurnOutcomeToken('(pass)')).toBe('');
+    expect(stripTurnOutcomeToken('```\nNO_REPLY\n```')).toBe('');
+    expect(stripTurnOutcomeToken('NO_REPLY\nI have nothing to add.')).toBe('I have nothing to add.');
+  });
+});
+
+describe('liveTurnEntry', () => {
+  it('hides outcome tokens on the overlay', () => {
+    const turn = {
+      turnId: 'turn-writer',
+      agentId: 'writer',
+      blocks: [
+        { type: 'assistant' as const, text: '我不动手，等人拍板。\nCOMPLETED', isStreaming: false },
+        { type: 'assistant' as const, text: 'NO_REPLY', isStreaming: false },
+      ],
+      startTime: 1,
+      endTime: 2,
+    };
+    const entry = liveTurnEntry(turn);
+    expect(entry.blocks).toEqual([
+      { type: 'assistant', text: '我不动手，等人拍板。', isStreaming: false },
+    ]);
+  });
+});
+
 describe('shouldClearLiveTurn', () => {
   it('keeps an in-flight overlay even after the run later goes idle', () => {
     expect(
@@ -338,7 +461,11 @@ describe('shouldParkLiveTurn', () => {
   it('parks a finished speaker when a different agent starts', () => {
     expect(
       shouldParkLiveTurn(
-        { turnId: 'turn-coder', agentId: 'coder', blocks: [{ type: 'tool', call_id: 'c1', name: 'write_file' }], startTime: 1 },
+        {
+          turnId: 'turn-coder',
+          agentId: 'coder',
+          blocks: [{ type: 'tool', call_id: 'c1', name: 'write_file', result: '', active: false, is_error: false }],
+        },
         { agentId: 'debugger', turnId: 'turn-debugger' },
       ),
     ).toBe(true);
@@ -355,7 +482,7 @@ describe('appendFinishedLiveTurn', () => {
     const parked = {
       turnId: 'turn-coder',
       agentId: 'coder',
-      blocks: [{ type: 'tool' as const, call_id: 'c1', name: 'write_file' }],
+      blocks: [{ type: 'tool' as const, call_id: 'c1', name: 'write_file', result: '', active: false, is_error: false }],
       startTime: 1,
       endTime: 2,
     };
@@ -366,9 +493,9 @@ describe('appendFinishedLiveTurn', () => {
 
 describe('applyOverlayEvent', () => {
   it('holds the next speaker until the current turn ends', () => {
-    let state = {
-      live: null as ReturnType<typeof createLiveTurn> | null,
-      parked: [] as ReturnType<typeof createLiveTurn>[],
+    let state: Parameters<typeof applyOverlayEvent>[0] = {
+      live: null,
+      parked: [],
       queued: [],
     };
     state = applyOverlayEvent(state, {
@@ -461,6 +588,69 @@ describe('overlayHidesTimelineTurn', () => {
   });
 });
 
+describe('speech grouping', () => {
+  it('starts a new group when the speaker changes, and continues the same speaker', () => {
+    const items = groupChannelEntries([
+      {
+        id: 'e1', channel_id: 'ch-1', entry_type: 'user_post', author: 'user',
+        payload: { text: 'ship it' }, sequence: 1, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e2', channel_id: 'ch-1', entry_type: 'agent_post', author: 'coder',
+        payload: { text: 'I wrote the patch.' }, sequence: 2, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e3', channel_id: 'ch-1', entry_type: 'agent_post', author: 'coder',
+        payload: { text: 'Tests are in.' }, sequence: 3, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e4', channel_id: 'ch-1', entry_type: 'agent_post', author: 'reviewer',
+        payload: { text: 'Looks good.' }, sequence: 4, created_at: '', updated_at: '',
+      },
+    ]);
+
+    expect(items.map(speechSpeakerKey)).toEqual([
+      'user',
+      'assistant:coder',
+      'assistant:coder',
+      'assistant:reviewer',
+    ]);
+
+    let previous: string | null = null;
+    const starts = items.map((item) => {
+      const step = advanceSpeechGroup(previous, speechSpeakerKey(item));
+      previous = step.next;
+      return step.isGroupStart;
+    });
+    expect(starts).toEqual([true, true, false, true]);
+  });
+
+  it('treats a system line as a break so the next speaker is a new group', () => {
+    const items = groupChannelEntries([
+      {
+        id: 'e1', channel_id: 'ch-1', entry_type: 'agent_post', author: 'coder',
+        payload: { text: 'done' }, sequence: 1, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e2', channel_id: 'ch-1', entry_type: 'membership_event', author: 'system',
+        payload: { text: 'Reviewer joined' }, sequence: 2, created_at: '', updated_at: '',
+      },
+      {
+        id: 'e3', channel_id: 'ch-1', entry_type: 'agent_post', author: 'coder',
+        payload: { text: 'welcome' }, sequence: 3, created_at: '', updated_at: '',
+      },
+    ]);
+
+    let previous: string | null = null;
+    const starts = items.map((item) => {
+      const step = advanceSpeechGroup(previous, speechSpeakerKey(item));
+      previous = step.next;
+      return step.isGroupStart;
+    });
+    expect(starts).toEqual([true, false, true]);
+  });
+});
+
 describe('trailingUserContent', () => {
   it('returns the last user bubble even if a system line follows', () => {
     expect(
@@ -478,5 +668,37 @@ describe('trailingUserContent', () => {
         { type: 'turn', key: 't1', entry: { id: 't1', type: 'turn', blocks: [] } },
       ]),
     ).toBeNull();
+  });
+});
+
+describe('applyConcurrentOverlayEvent', () => {
+  it('tracks multiple read-only teammates streaming simultaneously in parallel', () => {
+    let turns = applyConcurrentOverlayEvent([], {
+      agentId: 'analyst',
+      turnId: 'user:run-1:analyst',
+      event: {
+        SubagentMessageUpdate: {
+          subagent_id: 'analyst',
+          message_id: 'm1',
+          delta: { Text: 'Checking logs…' },
+        },
+      },
+    });
+    turns = applyConcurrentOverlayEvent(turns, {
+      agentId: 'reviewer',
+      turnId: 'user:run-1:reviewer',
+      event: {
+        SubagentMessageUpdate: {
+          subagent_id: 'reviewer',
+          message_id: 'm2',
+          delta: { Text: 'Auditing auth…' },
+        },
+      },
+    });
+    expect(turns).toHaveLength(2);
+    expect(turns[0]?.agentId).toBe('analyst');
+    expect(turns[1]?.agentId).toBe('reviewer');
+    expect(turns[0]?.endTime).toBeUndefined();
+    expect(turns[1]?.endTime).toBeUndefined();
   });
 });

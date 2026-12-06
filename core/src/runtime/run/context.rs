@@ -54,19 +54,19 @@ impl Run {
         let env_str = Context::build_environment_string(cwd.as_deref(), None, None);
         self.context.set_environment(&env_str);
 
-        // Segment 4: TOOL CATALOG — use cached render when available.
-        // The cache is populated in run_loop() and only invalidated when tools
-        // or permissions change. This avoids rebuilding the string every turn.
+        // Segment 4: TOOL CATALOG — use cached render when available, and always
+        // keep serialized tool definitions token count up to date for budgeting.
+        let tool_defs = self.registry.tool_definitions();
+        self.context.set_tool_definitions_tokens(&tool_defs);
         if let Some((_, ref cached)) = self.tool_catalog_cache {
             self.context.set_tool_catalog(cached);
         } else {
-            let tool_defs = self.registry.tool_definitions();
             let danger_map = super::build_danger_map(&tool_defs, &self.permission_policy);
             let tool_catalog = Context::build_tool_catalog_string(&tool_defs, &danger_map);
             self.context.set_tool_catalog(&tool_catalog);
         }
 
-        // Segment 5: ACTIVE MEMORY — core blocks + project docs + recall gate
+        // Segment 3 (Stable): PROJECT INSTRUCTIONS + Segment 6 (Dynamic): ACTIVE MEMORY
         {
             let mut mem_str = String::new();
 
@@ -87,17 +87,14 @@ impl Run {
                     }
                 }
 
-                // Layered project instructions (agverse.md):
-                //   1. Global:   ~/.agverse/agverse.md  (cross-project catalog/memory)
-                //   2. Project:  {cwd}/agverse.md  (or AGENTS.md) — active repo
-                //   3. Local:    {cwd}/agverse.local.md  (gitignore, personal)
-                //   4. Rules:    {cwd}/.agverse/rules/*.md  (modular, path-scoped later)
-                let cwd = self.working_dir.clone().or_else(|| {
-                    std::env::current_dir()
-                        .ok()
-                        .and_then(|p| p.to_str().map(|s| s.to_string()))
-                });
-                let mut instructions = Vec::new();
+                // Layered instructions:
+                // - Frozen system prefix (`project_instructions`):
+                //     {cwd}/agverse.md (or AGENTS.md), {cwd}/agverse.local.md,
+                //     and static "global" / "default" `.agverse/rules/*.md`.
+                // - Dynamic per-turn (`active_memory`):
+                //     ~/.agverse/agverse.md + ~/.agverse/agverse.local.md (cross-project catalog),
+                //     path-matched `.agverse/rules/*.md`, and recall gate.
+                let mut dynamic_instructions = Vec::new();
 
                 // 1. Global (cross-project — NOT the active project)
                 let global_path = crate::paths::get_global_agverse_md_path();
@@ -107,7 +104,8 @@ impl Run {
                         &crate::memory::agverse_md::InjectOptions::default(),
                     );
                     if !injected.is_empty() {
-                        instructions.push(("Global Memory (cross-project)".to_string(), injected));
+                        dynamic_instructions
+                            .push(("Global Memory (cross-project)".to_string(), injected));
                     }
                 }
 
@@ -122,7 +120,7 @@ impl Run {
                         },
                     );
                     if !injected.is_empty() {
-                        instructions.push((
+                        dynamic_instructions.push((
                             "Global User Preferences (cross-project)".to_string(),
                             injected,
                         ));
@@ -141,71 +139,19 @@ impl Run {
                     .join("\n")
                     .to_lowercase();
 
-                // 2. Project root (active repo for this Working Directory)
                 if let Some(ref dir) = cwd {
-                    for name in &["agverse.md", "AGENTS.md"] {
-                        let path = std::path::Path::new(dir).join(name);
-                        if let Ok(content) = std::fs::read_to_string(&path) {
-                            let injected = crate::memory::agverse_md::prepare_for_injection(
-                                &content,
-                                &crate::memory::agverse_md::InjectOptions {
-                                    budget_chars: 3_000,
-                                    pending_inject_max: 0,
-                                },
-                            );
-                            if !injected.is_empty() {
-                                instructions.push((
-                                    format!("Project Instructions (cwd: {name})"),
-                                    injected,
-                                ));
-                            }
-                            break;
-                        }
-                    }
-
-                    // 3. Local (personal, gitignored)
-                    let local_path = std::path::Path::new(dir).join("agverse.local.md");
-                    if let Ok(content) = std::fs::read_to_string(&local_path) {
-                        instructions.push(("Project Local (cwd)".to_string(), content));
-                    }
-
-                    // 4. Rules directory (.agverse/rules/*.md) - Path Scoped
-                    let rules_dir = std::path::Path::new(dir).join(".agverse/rules");
-                    if rules_dir.is_dir() {
-                        if let Ok(entries) = std::fs::read_dir(&rules_dir) {
-                            let mut rule_files: Vec<_> = entries
-                                .filter_map(|e| e.ok())
-                                .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-                                .collect();
-                            rule_files.sort_by_key(|e| e.path());
-                            for entry in rule_files {
-                                if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                                    let path = entry.path();
-                                    let name =
-                                        path.file_stem().and_then(|s| s.to_str()).unwrap_or("rule");
-
-                                    let name_lower = name.to_lowercase();
-                                    if name_lower == "global"
-                                        || name_lower == "default"
-                                        || conversation_text.contains(&name_lower)
-                                    {
-                                        instructions.push((format!("Rule: {name}"), content));
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let (frozen_project, scoped_rules) =
+                        partition_cwd_instructions(dir, &conversation_text);
+                    self.context
+                        .set_project_instructions(&format_instruction_sections(&frozen_project));
+                    dynamic_instructions.extend(scoped_rules);
+                } else {
+                    self.context.set_project_instructions("");
                 }
 
-                if !instructions.is_empty() {
-                    let mut parts = Vec::new();
-                    for (label, content) in &instructions {
-                        parts.push(format!("## {label}\n{content}"));
-                    }
-                    mem_str.push_str(&format!(
-                        "Project Instructions:\n{}\n\n",
-                        parts.join("\n\n")
-                    ));
+                if !dynamic_instructions.is_empty() {
+                    mem_str.push_str(&format_instruction_sections(&dynamic_instructions));
+                    mem_str.push_str("\n\n");
                 }
 
                 // Memory router (P2/P3): gate recall injection by intent + mode
@@ -420,6 +366,83 @@ impl Run {
     }
 }
 
+fn partition_cwd_instructions(
+    dir: &str,
+    conversation_text: &str,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let mut frozen = Vec::new();
+    let mut dynamic = Vec::new();
+
+    // Project root (active repo for this Working Directory)
+    for name in &["agverse.md", "AGENTS.md"] {
+        let path = std::path::Path::new(dir).join(name);
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let injected = if *name == "agverse.md" {
+                crate::memory::agverse_md::prepare_for_injection(
+                    &content,
+                    &crate::memory::agverse_md::InjectOptions {
+                        budget_chars: 12_000,
+                        pending_inject_max: 0,
+                    },
+                )
+            } else {
+                content.trim().to_string()
+            };
+            if !injected.is_empty() {
+                frozen.push((format!("Project Instructions (cwd: {name})"), injected));
+            }
+            break;
+        }
+    }
+
+    // Local (personal, gitignored)
+    let local_path = std::path::Path::new(dir).join("agverse.local.md");
+    if let Ok(content) = std::fs::read_to_string(&local_path) {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            frozen.push(("Project Local (cwd)".to_string(), trimmed.to_string()));
+        }
+    }
+
+    // Rules directory (.agverse/rules/*.md): static global/default -> frozen prefix;
+    // path-scoped -> dynamic per-turn active_memory.
+    let rules_dir = std::path::Path::new(dir).join(".agverse/rules");
+    if rules_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&rules_dir) {
+            let mut rule_files: Vec<_> = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
+                .collect();
+            rule_files.sort_by_key(|e| e.path());
+            for entry in rule_files {
+                if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                    let path = entry.path();
+                    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rule");
+                    let name_lower = name.to_lowercase();
+                    if name_lower == "global" || name_lower == "default" {
+                        frozen.push((format!("Rule: {name}"), content));
+                    } else if conversation_text.contains(&name_lower) {
+                        dynamic.push((format!("Rule: {name}"), content));
+                    }
+                }
+            }
+        }
+    }
+
+    (frozen, dynamic)
+}
+
+fn format_instruction_sections(sections: &[(String, String)]) -> String {
+    if sections.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<String> = sections
+        .iter()
+        .map(|(label, content)| format!("## {label}\n{content}"))
+        .collect();
+    format!("Project Instructions:\n{}", parts.join("\n\n"))
+}
+
 /// Truncate message content for hook/snapshot previews so JSON payloads
 /// stay small. Keeps the first N chars and appends "… (truncated)" if the
 /// original was longer.
@@ -437,4 +460,41 @@ fn truncate_for_hook_preview(content: &str) -> String {
         .unwrap_or(MAX)
         .min(content.len());
     format!("{}… (truncated)", &content[..trunc_at])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partition_cwd_routes_static_project_docs_to_frozen_and_scoped_rules_to_dynamic() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let agents_md = format!(
+            "# Repo Guide\n{}\nMIDDLE_KEEP_SENTINEL\n{}",
+            "Conventions line.\n".repeat(80),
+            "Verification line.\n".repeat(80)
+        );
+        std::fs::write(root.join("AGENTS.md"), &agents_md).unwrap();
+        std::fs::write(root.join("agverse.local.md"), "local override").unwrap();
+        let rules_dir = root.join(".agverse/rules");
+        std::fs::create_dir_all(&rules_dir).unwrap();
+        std::fs::write(rules_dir.join("global.md"), "global rule body").unwrap();
+        std::fs::write(rules_dir.join("default.md"), "default rule body").unwrap();
+        std::fs::write(rules_dir.join("database.md"), "db migration rule").unwrap();
+        std::fs::write(rules_dir.join("frontend.md"), "react rule").unwrap();
+
+        let (frozen, dynamic) =
+            partition_cwd_instructions(root.to_str().unwrap(), "fixing database schema");
+        let frozen_str = format_instruction_sections(&frozen);
+        let dynamic_str = format_instruction_sections(&dynamic);
+
+        assert!(frozen_str.contains("MIDDLE_KEEP_SENTINEL"));
+        assert!(frozen_str.contains("local override"));
+        assert!(frozen_str.contains("global rule body"));
+        assert!(frozen_str.contains("default rule body"));
+        assert!(!frozen_str.contains("db migration rule"));
+        assert!(dynamic_str.contains("db migration rule"));
+        assert!(!dynamic_str.contains("react rule"));
+    }
 }

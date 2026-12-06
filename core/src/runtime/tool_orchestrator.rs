@@ -9,7 +9,7 @@ use crate::runtime::input::{
     ClarificationAnswers, InputResolver, format_answers_for_model, parse_ask_user_args,
     validate_answers,
 };
-use crate::runtime::tool_scheduler::{DepGraph, SchedNode, classify_resources};
+use crate::runtime::tool_scheduler::{DepGraph, SchedNode, classify_resources_in_dir};
 use crate::tools::{ToolRegistry, ToolUpdateFn};
 use crate::types::{AgentEvent, ToolCall, ToolExecutionMode};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -422,7 +422,11 @@ impl<'a> ToolOrchestrator<'a> {
         let nodes: Vec<SchedNode> = allowed
             .iter()
             .map(|(idx, call, args)| {
-                let (mutations, reads) = classify_resources(&call.function.name, args);
+                let (mutations, reads) = classify_resources_in_dir(
+                    &call.function.name,
+                    args,
+                    self.working_dir.as_deref(),
+                );
                 SchedNode {
                     idx: *idx,
                     tool_name: call.function.name.clone(),

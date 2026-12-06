@@ -29,6 +29,8 @@ pub struct AgentRecord {
     pub repos: Vec<RepoInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// Run ids newest-first.
     #[serde(default)]
     pub run_ids: Vec<String>,

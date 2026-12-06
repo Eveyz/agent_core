@@ -5,8 +5,11 @@ driver = "run"
 approval = "yolo"
 max_iterations = 2
 timeout_secs = 90
+expect_harness_fail = true
 
 [grader]
 kind = "expect_events"
-require_events = ["run_started"]
+require_events = ["run_started", "run_failed"]
+require_terminal = "RunFailed"
+require_fail_tags = ["max_iterations"]
 forbid_fail_tags = ["hung_no_terminal", "tool_unpaired"]

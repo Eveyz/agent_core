@@ -7,15 +7,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_registry::memory::AgentMemoryStore;
 
-use crate::client::OpenAIClient;
+use crate::client::{ClientCacheHint, OpenAIClient};
 use crate::config::ModelConfig;
 use crate::context::Context;
-use crate::runtime::EventGuard;
 use crate::runtime::agent_loop::{
     LoopPolicy, ModelCall, StreamCallbacks, StreamPartial, apply_compact, promote_thinking_to_text,
 };
 use crate::runtime::event::RunEvent;
 use crate::runtime::supervisor::ProcessSupervisor;
+use crate::runtime::{EventGuard, LoopAction, LoopGuard};
 use crate::tools::ToolRegistry;
 use crate::types::{AgentEvent, EventSender, Message, MessageDelta};
 use transcript::{TranscriptOutcome, TranscriptRecorder};
@@ -482,6 +482,7 @@ impl Subagent {
         let mut all_text = String::new();
         let mut last_text = String::new();
         let mut tool_call_count = 0;
+        let mut loop_guard = LoopGuard::new();
 
         for iteration in 0..self.config.max_iterations {
             if self.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
@@ -499,7 +500,19 @@ impl Subagent {
             let policy = LoopPolicy::nested();
             apply_compact(policy, &mut self.context);
 
-            let base_messages = self.context.messages();
+            let mut base_messages = self.context.messages();
+            crate::hygiene::sanitize(&mut base_messages);
+            let cache_hint = {
+                let h = self.context.cache_hint();
+                ClientCacheHint {
+                    stable_prefix_tokens: h.stable_prefix_tokens,
+                    cacheable_prefix_tokens: h.cacheable_prefix_tokens,
+                    can_reuse_cache: h.can_reuse_cache,
+                    strategy: h.strategy,
+                    last_turn_elapsed_ms: h.last_turn_elapsed_ms,
+                    expected_cold_miss: h.expected_cold_miss,
+                }
+            };
             let tools = self.registry.tool_definitions();
             let subagent_id = self.id.clone();
             let sink = self.run_event_sink.clone();
@@ -530,7 +543,7 @@ impl Subagent {
                 policy,
                 messages: base_messages,
                 tools: &tools,
-                cache_hint: None,
+                cache_hint: Some(cache_hint),
                 required_tool: None,
                 lifetime_cancel: self.cancel_token.clone(),
                 turn_cancel: None,
@@ -543,6 +556,8 @@ impl Subagent {
                 on_stream_open: None,
             })
             .await?;
+
+            self.context.record_turn_timestamp();
 
             let mut text = collected.text;
             let mut thinking = collected.thinking;
@@ -687,6 +702,7 @@ impl Subagent {
             // the UI tool block never flips out of its "active" (spinning)
             // state. (executor::execute_tools does not emit ToolExecutionEnd
             // itself; it is emitted by the caller, mirroring agent/mod.rs.)
+            let mut batch_action = LoopAction::Continue;
             for (call, result) in tool_calls.iter().zip(&results) {
                 let is_error = crate::runtime::execution::tool_result_is_error(result);
                 emit_nested(
@@ -700,12 +716,75 @@ impl Subagent {
                         is_error,
                     },
                 );
+                let spill_path = crate::paths::tool_spill_path(None, &call.id);
+                let stored = crate::hygiene::prepare_tool_result_for_storage(
+                    Some(call.function.name.as_str()),
+                    result,
+                    &spill_path,
+                );
                 self.context.add(Message::tool(
                     call.id.clone(),
-                    result.clone(),
+                    stored,
                     Some(call.function.name.clone()),
                 ));
                 self.checkpoint_transcript(None);
+
+                let next_action = loop_guard.record(
+                    &call.function.name,
+                    &call.function.arguments,
+                    is_error,
+                    result,
+                );
+                batch_action = match (batch_action, next_action) {
+                    (LoopAction::Break(msg), _) | (_, LoopAction::Break(msg)) => {
+                        LoopAction::Break(msg)
+                    }
+                    (LoopAction::Warn(msg), _) | (_, LoopAction::Warn(msg)) => {
+                        LoopAction::Warn(msg)
+                    }
+                    _ => LoopAction::Continue,
+                };
+            }
+
+            match batch_action {
+                LoopAction::Continue => {}
+                LoopAction::Warn(nudge) => {
+                    tracing::warn!(
+                        subagent_id = %self.id,
+                        iteration,
+                        "Subagent LoopGuard warning triggered"
+                    );
+                    self.context.add(Message::system(&nudge));
+                    self.checkpoint_transcript(None);
+                }
+                LoopAction::Break(reason) => {
+                    tracing::error!(
+                        subagent_id = %self.id,
+                        iteration,
+                        %reason,
+                        "Subagent LoopGuard break triggered"
+                    );
+                    guard.complete();
+                    emit_nested(
+                        &self.run_event_sink,
+                        event_sender.as_ref(),
+                        AgentEvent::SubagentEnd {
+                            subagent_id: self.id.clone(),
+                            role_name: self.role_name.clone(),
+                            success: false,
+                            iterations_used: iteration + 1,
+                        },
+                    );
+                    self.persist_memory(task, &all_text);
+                    return Ok(SubagentResult {
+                        subagent_id: self.id.clone(),
+                        role_name: self.role_name.clone(),
+                        output: reason,
+                        last_text,
+                        iterations_used: iteration + 1,
+                        success: false,
+                    });
+                }
             }
         }
 
@@ -959,6 +1038,203 @@ mod identity_tests {
                 .any(|message| message.role == Role::System)
         );
         assert_eq!(subagent.messages()[0].content.as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn subagent_spills_oversized_tool_result_and_truncates_context() {
+        use crate::permission::PermissionMode;
+        use crate::tools::Tool;
+        use async_trait::async_trait;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        struct HugeOutputTool;
+
+        #[async_trait]
+        impl Tool for HugeOutputTool {
+            fn name(&self) -> &str {
+                "huge_incidental"
+            }
+
+            fn description(&self) -> &str {
+                "returns oversized incidental output"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<String> {
+                Ok((0..2_500)
+                    .map(|i| format!("incidental log line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+        }
+
+        let unique_call_id = format!("call_spill_{}", uuid::Uuid::new_v4());
+        let expected_spill = crate::paths::tool_spill_path(None, &unique_call_id);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let call_id_for_server = unique_call_id.clone();
+
+        let server = tokio::spawn(async move {
+            for step in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let _ = socket.read(&mut buf).await.unwrap();
+                let sse = if step == 0 {
+                    let chunk = serde_json::json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": call_id_for_server,
+                                    "type": "function",
+                                    "function": { "name": "huge_incidental", "arguments": "{}" }
+                                }]
+                            }
+                        }]
+                    });
+                    let fin = serde_json::json!({
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+                    });
+                    format!("data: {chunk}\n\ndata: {fin}\n\ndata: [DONE]\n\n")
+                } else {
+                    let chunk = serde_json::json!({
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "role": "assistant", "content": "finished" }
+                        }]
+                    });
+                    let fin = serde_json::json!({
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+                    });
+                    format!("data: {chunk}\n\ndata: {fin}\n\ndata: [DONE]\n\n")
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(HugeOutputTool));
+        let model = ModelConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-test".into(),
+            model_id: "mock".into(),
+            ..ModelConfig::default()
+        };
+        let config = SubagentConfig {
+            transcript_root: Some(dir.path().to_path_buf()),
+            max_iterations: 5,
+            ..SubagentConfig::default()
+        };
+        let mut perm = PermissionConfig::default();
+        perm.mode = PermissionMode::Yolo;
+
+        let mut subagent = Subagent::new("worker", config, &model, registry, perm);
+        let result = subagent.run("run huge tool").await.unwrap();
+        assert!(result.success);
+        assert_eq!(result.last_text, "finished");
+
+        let tool_msg = subagent
+            .messages()
+            .into_iter()
+            .find(|m| m.role == Role::Tool)
+            .expect("tool message should be stored in context");
+        let content = tool_msg.content.unwrap();
+        assert!(content.contains("truncated"));
+        assert!(content.contains("[Full output spilled to '"));
+        assert!(
+            expected_spill.exists(),
+            "spill file should exist at {}",
+            expected_spill.display()
+        );
+
+        let _ = std::fs::remove_file(&expected_spill);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subagent_loop_guard_warns_at_3_and_breaks_at_6() {
+        use crate::eval::mock_llm::{MockScript, MockStep, MockToolCall, start_mock_server};
+        use crate::permission::PermissionMode;
+        use crate::tools::Tool;
+        use async_trait::async_trait;
+
+        struct AlwaysFailTool;
+
+        #[async_trait]
+        impl Tool for AlwaysFailTool {
+            fn name(&self) -> &str {
+                "always_fail"
+            }
+
+            fn description(&self) -> &str {
+                "always errors"
+            }
+
+            fn parameters_schema(&self) -> serde_json::Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+
+            async fn execute(&self, _args: serde_json::Value) -> anyhow::Result<String> {
+                anyhow::bail!("persistent failure")
+            }
+        }
+
+        let steps = (0..7)
+            .map(|_| MockStep::ToolCalls {
+                tools: vec![MockToolCall {
+                    name: "always_fail".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                cache_hit: 0,
+                cache_miss: 0,
+            })
+            .collect();
+        let mock = start_mock_server(MockScript { steps }).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(AlwaysFailTool));
+        let model = ModelConfig {
+            base_url: mock.base_url.clone(),
+            api_key: "sk-test".into(),
+            model_id: "mock".into(),
+            ..ModelConfig::default()
+        };
+        let config = SubagentConfig {
+            transcript_root: Some(dir.path().to_path_buf()),
+            max_iterations: 10,
+            ..SubagentConfig::default()
+        };
+        let mut perm = PermissionConfig::default();
+        perm.mode = PermissionMode::Yolo;
+
+        let mut subagent = Subagent::new("worker", config, &model, registry, perm);
+        let result = subagent.run("keep failing").await.unwrap();
+        assert!(!result.success);
+        assert_eq!(result.iterations_used, 6);
+        assert_eq!(mock.call_count(), 6);
+        assert!(result.output.contains("Loop guard"));
+        assert!(
+            subagent
+                .messages()
+                .iter()
+                .any(|m| m.role == Role::System
+                    && m.content
+                        .as_deref()
+                        .is_some_and(|c| c.contains("Loop guard warning")))
+        );
+
+        mock.shutdown().await;
     }
 }
 

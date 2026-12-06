@@ -62,6 +62,39 @@ fn compaction_stage_strategy(chunked: bool, trimmed: bool) -> Option<&'static st
     }
 }
 
+/// Parse a `TurnSummary` JSON payload from an LLM summarizer response, tolerating
+/// wrapping markdown code fences (```` ```json ... ``` ````) or brief surrounding prose.
+fn parse_turn_summary(raw: &str) -> Result<crate::compressor::TurnSummary, serde_json::Error> {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = serde_json::from_str(trimmed) {
+        return Ok(parsed);
+    }
+    let unfenced = strip_json_code_fence(trimmed);
+    if let Ok(parsed) = serde_json::from_str(unfenced) {
+        return Ok(parsed);
+    }
+    if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}'))
+        && end > start
+    {
+        return serde_json::from_str(&unfenced[start..=end]);
+    }
+    serde_json::from_str(unfenced)
+}
+
+fn strip_json_code_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest)
+            .trim_start_matches(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n');
+        let rest = rest.strip_suffix("```").unwrap_or(rest);
+        return rest.trim();
+    }
+    trimmed
+}
+
 impl Run {
     /// Compact strategy (Stage: Compact).
     ///
@@ -166,8 +199,7 @@ impl Run {
         }
 
         // Tier 2: LLM summarize — expensive, but handles pathological cases.
-        let num_turns = context_len.max(4) * 2 / 5;
-        let request = match self.context.prepare_summary(num_turns) {
+        let request = match self.context.prepare_summary_by_budget(0.45) {
             Some(r) => r,
             None => {
                 debug_assert_eq!(self.full_transcript.len(), full_len_before);
@@ -175,7 +207,10 @@ impl Run {
             }
         };
 
-        let messages = vec![Message::system(&request.prompt)];
+        let messages = vec![
+            Message::system("You are a precise context summarizer. Output valid JSON only."),
+            Message::user(&request.prompt),
+        ];
         let (result_text, _) = match self.client.chat_completion(&messages, &[]).await {
             Ok(r) => r,
             Err(_) => {
@@ -185,11 +220,11 @@ impl Run {
             }
         };
 
-        let summary: crate::compressor::TurnSummary = match serde_json::from_str(&result_text) {
+        let summary: crate::compressor::TurnSummary = match parse_turn_summary(&result_text) {
             Ok(s) => {
                 tracing::info!(
                     compact = "llm_summary",
-                    turns_summarized = num_turns,
+                    turns_summarized = request.turns_to_remove,
                     "LLM compact applied"
                 );
                 s
@@ -226,8 +261,7 @@ impl Run {
         }
 
         let remove_fraction = (1.0 - target_ratio).clamp(0.1, 0.6);
-        let num_turns = (self.context.len().max(4) as f64 * remove_fraction) as usize;
-        let request = match self.context.prepare_summary(num_turns) {
+        let request = match self.context.prepare_summary_by_budget(remove_fraction) {
             Some(r) => r,
             None => {
                 self.fallback_micro_compact(self.context.len(), tokens_before, full_len_before)
@@ -236,7 +270,10 @@ impl Run {
             }
         };
 
-        let messages = vec![Message::system(&request.prompt)];
+        let messages = vec![
+            Message::system("You are a precise context summarizer. Output valid JSON only."),
+            Message::user(&request.prompt),
+        ];
         let (result_text, _) = match self.client.chat_completion(&messages, &[]).await {
             Ok(r) => r,
             Err(_) => {
@@ -246,7 +283,7 @@ impl Run {
             }
         };
 
-        let summary: crate::compressor::TurnSummary = match serde_json::from_str(&result_text) {
+        let summary: crate::compressor::TurnSummary = match parse_turn_summary(&result_text) {
             Ok(s) => s,
             Err(_) => {
                 self.fallback_micro_compact(self.context.len(), tokens_before, full_len_before)
@@ -475,13 +512,16 @@ mod tests {
             engine.apply_summary(1.min(split), &summary, num_turns);
             assert!(
                 engine.raw_messages().iter().any(|m| {
-                    m.role == Role::Assistant
+                    m.role == Role::User
                         && m.content
                             .as_deref()
                             .is_some_and(|c| c.contains(ROLLING_SUMMARY_PREFIX))
                 }),
                 "summary lives only in the model window"
             );
+            assert!(crate::compressor::is_valid_message_topology(
+                engine.raw_messages()
+            ));
         }
 
         assert_eq!(
@@ -498,5 +538,21 @@ mod tests {
             }),
             "summary must never appear in the full transcript"
         );
+    }
+
+    #[test]
+    fn parse_turn_summary_accepts_plain_fenced_and_wrapped_json() {
+        let plain = r#"{"decisions":["use WAL"],"facts":["sqlite"],"open_items":[]}"#;
+        let s1 = parse_turn_summary(plain).expect("plain JSON");
+        assert_eq!(s1.decisions, vec!["use WAL"]);
+
+        let fenced = "```json\n{\"decisions\":[\"keep prefix\"],\"facts\":[],\"open_items\":[]}\n```";
+        let s2 = parse_turn_summary(fenced).expect("fenced JSON");
+        assert_eq!(s2.decisions, vec!["keep prefix"]);
+
+        let wrapped = "Here is the JSON summary:\n```JSON\n{\"decisions\":[\"split module\"],\"facts\":[\"ok\"]}\n```\nDone.";
+        let s3 = parse_turn_summary(wrapped).expect("wrapped JSON");
+        assert_eq!(s3.decisions, vec!["split module"]);
+        assert_eq!(s3.facts, vec!["ok"]);
     }
 }

@@ -2,10 +2,12 @@
 //!
 //! Operations performed on the request-boundary copy only (persistent history untouched):
 //! 1. Truncate oversized tool results (tail-heavy + signal lines for incidental)
-//! 2. Summarize long tool arguments (content-bearing tools like write_file/edit exempt)
-//! 3. Strip `<think>` blocks from assistant turns before the last user message
-//! 4. Truncate remaining `<think>` blocks in the active tool loop (4KB)
-//! 5. Inject stream-retry hints with partial thinking (request copy only)
+//! 2. Summarize long tool arguments (content-bearing tools like write_file/edit/repl exempt)
+//! 3. Truncate oversized unsigned `<think>` / plaintext reasoning blocks (4KB), while
+//!    preserving signed / encrypted reasoning and pre-`last_user` prefix bytes so prompt
+//!    KV cache hits remain intact across turns (explicit historical stripping happens only
+//!    at compaction boundaries via `strip_historical_thinking` / `strip_all_thinking`)
+//! 4. Inject stream-retry hints with partial thinking (request copy only)
 //!
 //! This prevents context pollution from bloated tool outputs and keeps the
 //! message prefix stable for prompt KV cache hits.
@@ -247,11 +249,13 @@ pub fn inject_stream_retry_hint(messages: &mut Vec<Message>, thinking: &str, tex
 /// Run the full hygiene pass on a message list (mutates in place).
 /// Returns the count of messages that were modified.
 ///
-/// Order matters: strip historical thinking first, then truncate what remains
-/// in the active tool loop. Opaque `encrypted_content` / `signature` blobs are
-/// never truncated.
+/// Does NOT strip historical thinking on normal outbound requests so the
+/// pre-`last_user` prefix remains byte-identical across turns (preserving prompt
+/// KV cache hits). Call [`strip_historical_thinking`] / [`strip_all_thinking`]
+/// explicitly at compaction boundaries. Opaque `encrypted_content` / `signature`
+/// blobs and their signed `reasoning.text` are never truncated.
 pub fn sanitize(messages: &mut Vec<Message>) -> usize {
-    let mut modified = strip_historical_thinking(messages);
+    let mut modified = 0;
     for msg in messages.iter_mut() {
         if truncate_tool_result(msg) {
             modified += 1;
@@ -271,22 +275,31 @@ fn truncate_assistant_thinking(msg: &mut Message) -> bool {
         return false;
     }
     let mut changed = false;
-    let content = match &msg.content {
-        Some(c) if c.contains(THINKING_OPEN) => c.clone(),
-        _ => String::new(),
-    };
-    if !content.is_empty() {
-        if let Some(truncated) = truncate_thinking_in_content(&content) {
-            msg.content = Some(truncated);
-            changed = true;
+    let has_opaque = msg
+        .reasoning
+        .as_ref()
+        .is_some_and(crate::types::ReasoningState::has_opaque_blob);
+    if !has_opaque {
+        let content = match &msg.content {
+            Some(c) if c.contains(THINKING_OPEN) => c.clone(),
+            _ => String::new(),
+        };
+        if !content.is_empty() {
+            if let Some(truncated) = truncate_thinking_in_content(&content) {
+                msg.content = Some(truncated);
+                changed = true;
+            }
         }
     }
-    // Truncate plaintext reasoning.text only; never touch opaque blobs.
+    // Truncate unsigned plaintext reasoning.text only; never touch opaque blobs
+    // or signed reasoning.text (preserving Anthropic thinking signature validity).
     if let Some(ref mut reasoning) = msg.reasoning {
-        if let Some(ref text) = reasoning.text {
-            if text.len() > THINKING_BODY_MAX_CHARS {
-                reasoning.text = Some(truncate_thinking_body(text));
-                changed = true;
+        if !reasoning.has_opaque_blob() {
+            if let Some(ref text) = reasoning.text {
+                if text.len() > THINKING_BODY_MAX_CHARS {
+                    reasoning.text = Some(truncate_thinking_body(text));
+                    changed = true;
+                }
             }
         }
     }
@@ -656,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_strips_then_truncates_active_loop() {
+    fn sanitize_preserves_historical_turn_prefix_and_truncates_active_loop() {
         let long = "z".repeat(10_000);
         let mut msgs = vec![
             Message::user("q1"),
@@ -665,20 +678,31 @@ mod tests {
             Message::assistant(&wrap_thinking(&long, "a2")),
             Message::system("<context_injection>\nx\n</context_injection>"),
         ];
+        let turn1_before = msgs[1].content.clone();
         let n = sanitize(&mut msgs);
-        assert!(n >= 2);
-        assert!(!msgs[1].content.as_ref().unwrap().contains("<think>"));
+        assert_eq!(n, 1);
+        assert_eq!(
+            msgs[1].content, turn1_before,
+            "sanitize must not mutate Turn 1 prefix when Turn 2 arrives (KV cache preservation)"
+        );
         let active = msgs[3].content.as_ref().unwrap();
         assert!(active.contains("thinking truncated"));
         assert!(active.contains("a2"));
+
+        // Compaction boundaries call strip_historical_thinking explicitly.
+        let stripped = strip_historical_thinking(&mut msgs);
+        assert_eq!(stripped, 1);
+        assert!(!msgs[1].content.as_ref().unwrap().contains("<think>"));
+        assert!(msgs[3].content.as_ref().unwrap().contains("<think>"));
     }
 
     #[test]
-    fn opaque_blob_never_truncated_in_active_loop() {
+    fn opaque_blob_and_signed_reasoning_text_never_truncated() {
         use crate::types::ReasoningState;
         let blob = "ENCRYPTED_BLOB_".to_string() + &"B".repeat(20_000);
+        let signed_text = "S".repeat(10_000);
         let msg = Message::assistant("ok").with_reasoning(ReasoningState {
-            text: Some("x".repeat(10_000)),
+            text: Some(signed_text.clone()),
             encrypted_content: Some(blob.clone()),
             signature: Some("sig-unchanged".into()),
             summary: None,
@@ -688,11 +712,45 @@ mod tests {
             msg,
             Message::system("<context_injection>\nx\n</context_injection>"),
         ];
-        sanitize(&mut msgs);
+        let modified = sanitize(&mut msgs);
+        assert_eq!(modified, 0);
         let r = msgs[1].reasoning.as_ref().unwrap();
         assert_eq!(r.encrypted_content.as_deref(), Some(blob.as_str()));
         assert_eq!(r.signature.as_deref(), Some("sig-unchanged"));
+        assert_eq!(r.text.as_deref(), Some(signed_text.as_str()));
+    }
+
+    #[test]
+    fn unsigned_reasoning_text_is_truncated_by_sanitize() {
+        use crate::types::ReasoningState;
+        let unsigned_text = "U".repeat(10_000);
+        let msg = Message::assistant("ok").with_reasoning(ReasoningState::from_text(unsigned_text));
+        let mut msgs = vec![Message::user("q"), msg];
+        let modified = sanitize(&mut msgs);
+        assert_eq!(modified, 1);
+        let r = msgs[1].reasoning.as_ref().unwrap();
         assert!(r.text.as_ref().unwrap().contains("thinking truncated"));
+    }
+
+    #[test]
+    fn sanitize_exempts_repl_arguments() {
+        let code = "df['x'] = df['y'] * 2\n".repeat(1_000);
+        let args = serde_json::json!({
+            "language": "python",
+            "code": code,
+        })
+        .to_string();
+        assert!(args.len() > policy::TOOL_ARG_MAX_CHARS);
+        let mut msgs = vec![
+            Message::user("run python"),
+            make_assistant_with_named_args("repl", &args),
+        ];
+        let modified = sanitize(&mut msgs);
+        assert_eq!(modified, 0);
+        assert_eq!(
+            msgs[1].tool_calls.as_ref().unwrap()[0].function.arguments,
+            args
+        );
     }
 
     #[test]

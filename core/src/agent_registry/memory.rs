@@ -415,8 +415,12 @@ fn load_records_by_rowids(
         .join(", ");
     let sql = format!(
         "SELECT id, agent_id, memory_key, role, content, embedding, importance, \
-         COALESCE(memory_strength, 1.0), COALESCE(access_count, 0), last_accessed_at, \
-         COALESCE(category, 'Conversation'), COALESCE(source, 'conversation'), created_at \
+         COALESCE(memory_strength, 1.0) AS memory_strength, \
+         COALESCE(access_count, 0) AS access_count, \
+         last_accessed_at, \
+         COALESCE(category, 'Conversation') AS category, \
+         COALESCE(source, 'conversation') AS source, \
+         created_at \
          FROM agent_memory WHERE rowid IN ({})",
         placeholders
     );

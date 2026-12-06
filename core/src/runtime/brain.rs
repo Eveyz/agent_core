@@ -90,6 +90,9 @@ impl Brain {
     /// Build a Brain from a loaded Config.
     pub fn from_config(config: Config) -> Result<Self> {
         let memory = Self::build_memory(&config);
+        if let Some(ref mm) = memory {
+            Self::spawn_memory_index_build(&config, mm);
+        }
         let reflection_daemon = Self::build_reflection_daemon(&config, &memory);
         if reflection_daemon.is_none()
             && let Some(memory) = &memory
@@ -185,7 +188,7 @@ impl Brain {
         };
 
         match result {
-            Ok(mut m) => {
+            Ok(m) => {
                 // Indexes (BM25 + HNSW) are built asynchronously after startup
                 // to avoid blocking the UI. Searches fall back to SQLite
                 // keyword / brute-force vector scan until the index is ready.
@@ -200,6 +203,51 @@ impl Brain {
                 None
             }
         }
+    }
+
+    fn spawn_memory_index_build(config: &Config, memory: &Arc<Mutex<MemoryManager>>) {
+        let Some(mem_config) = config.memory.as_ref() else {
+            return;
+        };
+        if crate::config::MemoryMode::from_str(&mem_config.mode) != crate::config::MemoryMode::Deep
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let build_bm25 = mem_config.bm25.as_ref().map(|b| b.enabled).unwrap_or(true);
+        let build_hnsw = cfg!(feature = "embeddings")
+            && mem_config.embedding_enabled
+            && mem_config.hnsw.as_ref().map(|h| h.enabled).unwrap_or(true);
+        if !build_bm25 && !build_hnsw {
+            return;
+        }
+        let mm = memory.clone();
+        let storage = memory.lock().storage();
+        handle.spawn_blocking(move || {
+            let bm25 = if build_bm25 {
+                MemoryManager::build_bm25_from(&storage).ok()
+            } else {
+                None
+            };
+            let hnsw = if build_hnsw {
+                MemoryManager::build_hnsw_from(&storage).ok()
+            } else {
+                None
+            };
+            let mut guard = mm.lock();
+            if let Some(index) = bm25
+                && guard.bm25().is_none()
+            {
+                guard.set_bm25(index);
+            }
+            if let Some(index) = hnsw
+                && guard.hnsw().is_none()
+            {
+                guard.set_hnsw(index);
+            }
+        });
     }
 
     fn build_reflection_daemon(
@@ -346,8 +394,26 @@ impl Brain {
         } else if let Some(memory) = &self.memory {
             let _ = crate::memory::reflection::disable_reflection(memory.lock().storage());
         }
+        if let Some(ref mm) = self.memory {
+            Self::spawn_memory_index_build(&config, mm);
+        }
         self.reflector = Self::build_reflector(&config);
         self.config = config;
+    }
+
+    /// Clone this Brain for an isolated request scope with optional model/mode overrides.
+    /// Allocates a fresh `current_mode` mutex so calling `set_mode` never mutates the parent Brain.
+    pub fn clone_with_overrides(
+        &self,
+        model: Option<&str>,
+        mode: Option<AgentMode>,
+    ) -> Result<Self> {
+        let mut cloned = self.clone();
+        cloned.current_mode = Arc::new(Mutex::new(mode.unwrap_or_else(|| self.mode())));
+        if let Some(model_name) = model {
+            cloned.switch_model(model_name)?;
+        }
+        Ok(cloned)
     }
 
     /// Switch the active model by name (must exist in config).
@@ -681,6 +747,12 @@ impl Brain {
 
     pub fn memory(&self) -> Option<&Arc<Mutex<MemoryManager>>> {
         self.memory.as_ref()
+    }
+
+    pub fn embedding_model(&self) -> Option<Arc<crate::memory::embedding::EmbeddingModel>> {
+        self.memory
+            .as_ref()
+            .and_then(|mm| mm.lock().embedding_model().cloned())
     }
 
     pub fn skill_manager(&self) -> Option<&Arc<Mutex<SkillManager>>> {

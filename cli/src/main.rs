@@ -159,6 +159,10 @@ struct Args {
     #[argh(switch)]
     dry_run: bool,
 
+    /// isolated mode: skip MCP servers, force Stateless memory & disable reflector
+    #[argh(switch)]
+    isolated: bool,
+
     /// print version information and exit
     #[argh(switch, short = 'V')]
     version: bool,
@@ -364,6 +368,7 @@ async fn run_tui_mode(args: &Args) -> anyhow::Result<()> {
         tool_mode,
         enable_hooks: args.hooks,
         dry_run: args.dry_run,
+        isolated: args.isolated,
     })
     .await?;
     let state = std::sync::Arc::new(tokio::sync::Mutex::new(state));
@@ -651,6 +656,7 @@ async fn run_main() -> anyhow::Result<ExitCode> {
             workdir: args.workdir,
             config: args.config,
             dry_run: args.dry_run,
+            isolated: args.isolated,
         })
         .await;
     }
@@ -713,6 +719,7 @@ async fn run_main() -> anyhow::Result<ExitCode> {
         tool_mode,
         enable_hooks,
         dry_run: false,
+        isolated: args.isolated,
     })
     .await?;
 
@@ -912,11 +919,6 @@ async fn run_agent(state: &mut CliState, input: &str, use_styles: bool, authorin
     // Canonical prompt id from the shared backend (same as Tauri).
     let _prompt_id = created.prompt_id;
     state.current_run_id = Some(run_id.clone());
-    if let Err(e) = state.run_manager.command(&run_id, RunCommand::Start).await {
-        eprintln!("Error starting run: {e}");
-        state.current_run_id = None;
-        return;
-    }
     let mut event_rx = match state.run_manager.subscribe(&run_id).await {
         Ok(rx) => rx,
         Err(e) => {
@@ -925,6 +927,11 @@ async fn run_agent(state: &mut CliState, input: &str, use_styles: bool, authorin
             return;
         }
     };
+    if let Err(e) = state.run_manager.command(&run_id, RunCommand::Start).await {
+        eprintln!("Error starting run: {e}");
+        state.current_run_id = None;
+        return;
+    }
     let in_thinking = std::sync::atomic::AtomicBool::new(false);
     let in_agent_text = std::sync::atomic::AtomicBool::new(false);
     let first_event = std::sync::atomic::AtomicBool::new(true);
@@ -1011,8 +1018,70 @@ async fn run_agent(state: &mut CliState, input: &str, use_styles: bool, authorin
                             };
                             let _ = state
                                 .run_manager
-                                .command(&run_id, RunCommand::Approve { prompt_id, choice });
+                                .resolve_approval(Some(&run_id), &prompt_id, choice)
+                                .await;
+                        } else {
+                            let _ = state
+                                .run_manager
+                                .resolve_approval(Some(&run_id), &prompt_id, ApprovalChoice::Deny)
+                                .await;
                         }
+                    }
+                    RunEvent::InputRequested {
+                        prompt_id,
+                        title,
+                        questions,
+                        question,
+                    } => {
+                        println!();
+                        println!(
+                            "  {}❓ Input required:{}",
+                            cyan(use_styles),
+                            reset(use_styles)
+                        );
+                        if let Some(t) = title {
+                            println!("  {}", t);
+                        }
+                        let mut answers = std::collections::HashMap::new();
+                        if questions.is_empty() {
+                            if let Some(q) = question {
+                                println!("  {}", q);
+                            }
+                            print!("  Answer: ");
+                            io::stdout().flush().ok();
+                            let mut line = String::new();
+                            let _ = io::stdin().read_line(&mut line);
+                            answers.insert("answer".to_string(), vec![line.trim().to_string()]);
+                        } else {
+                            for q in &questions {
+                                println!("  {}", q.prompt);
+                                for (idx, opt) in q.options.iter().enumerate() {
+                                    println!("    [{}] {} ({})", idx + 1, opt.label, opt.id);
+                                }
+                                if q.allow_multiple {
+                                    print!("  Select option(s) (comma-separated) [1]: ");
+                                } else {
+                                    print!("  Select option [1]: ");
+                                }
+                                io::stdout().flush().ok();
+                                let mut line = String::new();
+                                let _ = io::stdin().read_line(&mut line);
+                                let selected = parse_clarification_selection(
+                                    &line,
+                                    &q.options,
+                                    q.allow_multiple,
+                                );
+                                answers.insert(q.id.clone(), selected);
+                            }
+                        }
+                        let _ = state
+                            .run_manager
+                            .resolve_input(
+                                Some(&run_id),
+                                &prompt_id,
+                                agent_core::ClarificationAnswers { answers },
+                            )
+                            .await;
                     }
                     RunEvent::RunCompleted { .. } => {
                         println!("\n");
@@ -1122,9 +1191,49 @@ fn apply_repl_outcome(
     }
 }
 
+fn parse_clarification_selection(
+    raw: &str,
+    options: &[agent_core::ClarificationOption],
+    allow_multiple: bool,
+) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return options.first().map(|o| vec![o.id.clone()]).unwrap_or_default();
+    }
+    let parts: Vec<&str> = if allow_multiple {
+        trimmed
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        vec![trimmed]
+    };
+    let mut picked = Vec::new();
+    for part in parts {
+        if let Ok(idx) = part.parse::<usize>()
+            && idx >= 1
+            && let Some(opt) = options.get(idx - 1)
+        {
+            if !picked.contains(&opt.id) {
+                picked.push(opt.id.clone());
+            }
+        } else if let Some(opt) = options.iter().find(|o| o.id == part)
+            && !picked.contains(&opt.id)
+        {
+            picked.push(opt.id.clone());
+        }
+    }
+    if picked.is_empty() {
+        options.first().map(|o| vec![o.id.clone()]).unwrap_or_default()
+    } else {
+        picked
+    }
+}
+
 #[cfg(test)]
 mod instruction_merge_tests {
-    use super::merge_instruction;
+    use super::{Args, merge_instruction, parse_clarification_selection};
+    use argh::FromArgs;
 
     #[test]
     fn tty_no_flag_enters_repl() {
@@ -1160,5 +1269,32 @@ mod instruction_merge_tests {
             .unwrap()
             .unwrap();
         assert_eq!(got, "hi");
+    }
+
+    #[test]
+    fn parses_isolated_flag() {
+        let args = Args::from_args(&["ageverse"], &["--isolated", "-p", "hi"]).unwrap();
+        assert!(args.isolated);
+        assert_eq!(args.instruction.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn clarification_selection_supports_indices_ids_and_defaults() {
+        let opts = vec![
+            agent_core::ClarificationOption {
+                id: "mvp".into(),
+                label: "MVP".into(),
+            },
+            agent_core::ClarificationOption {
+                id: "full".into(),
+                label: "Full".into(),
+            },
+        ];
+        assert_eq!(parse_clarification_selection("", &opts, false), vec!["mvp"]);
+        assert_eq!(parse_clarification_selection("2", &opts, false), vec!["full"]);
+        assert_eq!(
+            parse_clarification_selection("1, full", &opts, true),
+            vec!["mvp", "full"]
+        );
     }
 }

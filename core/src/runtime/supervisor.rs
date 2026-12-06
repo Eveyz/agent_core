@@ -21,17 +21,60 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use uuid::Uuid;
+
+/// Async waiter for a [`SupervisedChild`] that does not require holding
+/// `ProcessSupervisor`'s `parking_lot::Mutex` across `.await`.
+#[derive(Clone, Debug)]
+pub struct SupervisedChildWaiter {
+    child: Arc<AsyncMutex<Option<Child>>>,
+    exit_tx: watch::Sender<Option<i32>>,
+    exit_rx: watch::Receiver<Option<i32>>,
+}
+
+impl SupervisedChildWaiter {
+    /// Wait asynchronously for the child process to exit and return its exit code.
+    /// Returns `-1` if the process was terminated by a signal or already taken.
+    pub async fn wait_exit(&mut self) -> i32 {
+        if let Some(code) = *self.exit_rx.borrow() {
+            return code;
+        }
+        let mut guard = self.child.lock().await;
+        if let Some(code) = *self.exit_rx.borrow() {
+            return code;
+        }
+        let code = if let Some(ref mut child) = *guard {
+            match child.wait().await {
+                Ok(status) => status.code().unwrap_or(-1),
+                Err(_) => -1,
+            }
+        } else {
+            -1
+        };
+        *guard = None;
+        let _ = self.exit_tx.send(Some(code));
+        code
+    }
+}
 
 /// Handle to a spawned child process, tracked by the supervisor.
 #[derive(Debug)]
 pub struct SupervisedChild {
-    /// The tokio child handle. `None` after it has been taken/killed.
-    child: Option<Child>,
+    /// The tokio child handle, shared with [`SupervisedChildWaiter`] so callers
+    /// can await exit without holding the supervisor's `parking_lot::Mutex`.
+    child: Arc<AsyncMutex<Option<Child>>>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    pid: Option<u32>,
     /// Process group ID. On Unix this equals the child PID (because we use
     /// `process_group(0)`). `None` on non-Unix or if we failed to get the PID.
     pgid: Option<i32>,
+    exit_tx: watch::Sender<Option<i32>>,
+    exit_rx: watch::Receiver<Option<i32>>,
     /// Human-readable label for debugging / events (e.g. `"shell: cargo build"`).
     pub label: String,
     /// When the process was spawned.
@@ -39,58 +82,106 @@ pub struct SupervisedChild {
 }
 
 impl SupervisedChild {
+    fn from_child(mut child: Child, pgid: Option<i32>, label: String) -> Self {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let pid = child.id();
+        let (exit_tx, exit_rx) = watch::channel(None);
+        Self {
+            child: Arc::new(AsyncMutex::new(Some(child))),
+            stdin,
+            stdout,
+            stderr,
+            pid,
+            pgid,
+            exit_tx,
+            exit_rx,
+            label,
+            spawned_at: std::time::Instant::now(),
+        }
+    }
+
+    /// Create a cloneable async exit waiter for this child.
+    pub fn waiter(&self) -> SupervisedChildWaiter {
+        SupervisedChildWaiter {
+            child: self.child.clone(),
+            exit_tx: self.exit_tx.clone(),
+            exit_rx: self.exit_rx.clone(),
+        }
+    }
+
     /// The OS process ID, if the child is still alive.
     pub fn pid(&self) -> Option<u32> {
-        self.child.as_ref().and_then(|c| c.id())
+        if self.exit_rx.borrow().is_some() {
+            None
+        } else {
+            self.pid
+        }
     }
 
     /// Take the stdin handle (for writing to the process).
     pub fn take_stdin(&mut self) -> Option<ChildStdin> {
-        self.child.as_mut().and_then(|c| c.stdin.take())
+        self.stdin.take()
     }
 
     /// Take the stdout handle (for reading output).
     pub fn take_stdout(&mut self) -> Option<ChildStdout> {
-        self.child.as_mut().and_then(|c| c.stdout.take())
+        self.stdout.take()
     }
 
     /// Take the stderr handle.
     pub fn take_stderr(&mut self) -> Option<ChildStderr> {
-        self.child.as_mut().and_then(|c| c.stderr.take())
+        self.stderr.take()
     }
 
     /// Check if the process has exited (non-blocking).
     pub fn try_is_exited(&mut self) -> bool {
-        if let Some(ref mut child) = self.child {
-            match child.try_wait() {
-                Ok(Some(_)) => true,
-                Ok(None) => false,
-                Err(_) => true,
-            }
-        } else {
-            true
-        }
+        self.try_exit_code().is_some()
     }
 
     /// Try to get the exit code if the process has exited (non-blocking).
     /// Returns `Some(code)` if exited, `None` if still running.
     /// This calls `try_wait` internally, which reaps the zombie.
     pub fn try_exit_code(&mut self) -> Option<i32> {
-        if let Some(ref mut child) = self.child {
+        if let Some(code) = *self.exit_rx.borrow() {
+            return Some(code);
+        }
+        let Ok(mut guard) = self.child.try_lock() else {
+            return None;
+        };
+        if let Some(ref mut child) = *guard {
             match child.try_wait() {
-                Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+                Ok(Some(status)) => {
+                    let code = status.code().unwrap_or(-1);
+                    *guard = None;
+                    let _ = self.exit_tx.send(Some(code));
+                    Some(code)
+                }
                 Ok(None) => None,
-                Err(_) => Some(-1),
+                Err(_) => {
+                    *guard = None;
+                    let _ = self.exit_tx.send(Some(-1));
+                    Some(-1)
+                }
             }
         } else {
+            let _ = self.exit_tx.send(Some(-1));
             Some(-1)
         }
     }
 
     /// Wait for the process to exit and return its exit status.
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
-        if let Some(ref mut child) = self.child {
-            child.wait().await
+        let mut guard = self.child.lock().await;
+        if let Some(ref mut child) = *guard {
+            let res = child.wait().await;
+            if let Ok(ref status) = res {
+                let code = status.code().unwrap_or(-1);
+                *guard = None;
+                let _ = self.exit_tx.send(Some(code));
+            }
+            res
         } else {
             Err(io::Error::new(io::ErrorKind::Other, "child already taken"))
         }
@@ -125,7 +216,7 @@ impl ProcessSupervisor {
     pub fn spawn_shell(&mut self, command: &str, cwd: &str) -> Result<String> {
         let mut cmd = crate::runtime::platform_shell::shell_command(command);
         cmd.current_dir(cwd)
-            .stdin(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(false); // we manage lifecycle ourselves
@@ -139,25 +230,8 @@ impl ProcessSupervisor {
             )
         })?;
 
-        let pid = child.id();
-        let pgid = self.derive_pgid(pid);
-
-        let child_id = Uuid::new_v4().to_string();
         let label = format!("shell: {}", truncate_label(command, 80));
-
-        tracing::debug!(child_id = %child_id, pid = ?pid, pgid = ?pgid, label = %label, "spawned supervised process");
-
-        self.children.insert(
-            child_id.clone(),
-            SupervisedChild {
-                child: Some(child),
-                pgid,
-                label,
-                spawned_at: std::time::Instant::now(),
-            },
-        );
-
-        Ok(child_id)
+        Ok(self.track_child(child, label))
     }
 
     /// Backward-compatible alias for [`Self::spawn_shell`].
@@ -190,25 +264,20 @@ impl ProcessSupervisor {
             .spawn()
             .with_context(|| format!("failed to spawn process: {program} {args:?}"))?;
 
+        let label = format!("{}: {}", program, args.join(" "));
+        Ok(self.track_child(child, label))
+    }
+
+    fn track_child(&mut self, child: Child, label: String) -> String {
         let pid = child.id();
         let pgid = self.derive_pgid(pid);
-
         let child_id = Uuid::new_v4().to_string();
-        let label = format!("{}: {}", program, args.join(" "));
 
         tracing::debug!(child_id = %child_id, pid = ?pid, pgid = ?pgid, label = %label, "spawned supervised process");
 
-        self.children.insert(
-            child_id.clone(),
-            SupervisedChild {
-                child: Some(child),
-                pgid,
-                label,
-                spawned_at: std::time::Instant::now(),
-            },
-        );
-
-        Ok(child_id)
+        self.children
+            .insert(child_id.clone(), SupervisedChild::from_child(child, pgid, label));
+        child_id
     }
 
     /// Get a mutable reference to a tracked child (to take stdin/stdout).
@@ -244,7 +313,7 @@ impl ProcessSupervisor {
         }
     }
 
-    /// Kill a single child: SIGTERM the process group, then SIGKILL + reap.
+    /// Kill a single child: SIGKILL the process group, then kill direct child + try reap.
     fn kill_child(&self, sc: &mut SupervisedChild, reason: &str) -> Result<()> {
         // 1. Kill the process group (SIGKILL — we're tearing down).
         #[cfg(unix)]
@@ -256,17 +325,18 @@ impl ProcessSupervisor {
             }
         }
 
-        // 2. Also kill the direct child (belt-and-suspenders, and for non-Unix).
-        if let Some(ref mut child) = sc.child {
+        // 2. Also kill the direct child (belt-and-suspenders, and for non-Unix)
+        //    and reap if it has already exited.
+        if let Ok(mut guard) = sc.child.try_lock()
+            && let Some(ref mut child) = *guard
+        {
             // start_kill is non-async, safe to call in sync context (incl. Drop)
             let _ = child.start_kill();
-        }
-
-        // 3. Reap: we can't await in Drop, but we can try_wait to avoid zombies
-        //    when called from non-Drop contexts. In Drop, the OS will reap
-        //    when the parent process exits, or tokio's reaper handles it.
-        if let Some(ref mut child) = sc.child {
-            let _ = child.try_wait();
+            if let Ok(Some(status)) = child.try_wait() {
+                let code = status.code().unwrap_or(-1);
+                *guard = None;
+                let _ = sc.exit_tx.send(Some(code));
+            }
         }
 
         Ok(())

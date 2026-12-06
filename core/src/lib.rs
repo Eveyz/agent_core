@@ -28,14 +28,12 @@ pub mod session;
 pub mod skills;
 pub mod subagent;
 pub mod tasks;
-pub mod teams;
 pub mod todo;
 pub mod tools;
 pub mod trace;
 pub mod types;
 pub mod util;
 pub mod workflow;
-pub mod worktree;
 
 pub use agent_messaging::dispatcher::{AgentInboxDispatcher, AgentMessageExecutor};
 pub use agent_messaging::{
@@ -53,16 +51,23 @@ pub use agent_swarm::{
 pub use channel::{
     AgentTurnAssignment, AgentTurnContext, AgentTurnLedger, AgentTurnStatus, CHANNEL_RUN_MAX_HOPS,
     CHANNEL_RUN_MAX_MESSAGES, CHANNEL_RUN_MAX_TURNS, COLLABORATION_CONTRACT, Channel,
-    ChannelArtifact, ChannelCommand, ChannelEntry, ChannelEntryType, ChannelListItem,
-    ChannelListPage, ChannelMembership, ChannelRoom, ChannelRun, ChannelRunMode, ChannelRunStatus,
-    ChannelStore, ClassifiedIntent, CommandOutcome, CreateChannel, FakeExecutor, IntentClassifier,
-    ListScope, LiveTurn, MembershipRole, ModelIntentClassifier, ObserveCursor, PendingAction,
-    PriorSpeaker, ProjectedTurnInput, QueuedRunView, ReadState, RoomExecutor, RoomSnapshot,
-    RunView, SpeakerOutput, SpeakerPlan, TurnOutcome, causal_entries, coordinate, coordinate_with,
+    ChannelArtifact, ChannelCommand, ChannelDriver, ChannelEntry, ChannelEntryType,
+    ChannelEventSink, ChannelListItem, ChannelListPage, ChannelMembership, ChannelRoom, ChannelRun,
+    ChannelRunMode, ChannelRunStatus, ChannelStore, ChannelToolContext, ChannelTurnSignals,
+    ChannelWorkspaceMode, ClassifiedIntent, CommandOutcome, CreateChannel, DISCUSSION_MAX_ROUNDS,
+    FakeExecutor, HandoffRequest, IntentClassifier, ListScope, LiveTurn, MembershipRole,
+    ModelIntentClassifier, NoopChannelEventSink, ObserveCursor, PendingAction, PriorSpeaker,
+    ProjectedTurnInput, QueuedRunView, ROOM_TALK_CONTRACT, ReadState, RoomBoard, RoomExecutor,
+    RoomSnapshot, RunView, SpeakerOutput, SpeakerPlan, TurnOutcome, WorkspaceAccess,
+    WorkspaceLease, WorkspaceLeaseManager, access_for_agent, causal_entries, coordinate,
+    coordinate_with, coordinate_with_history, coordinator_model_key, dynamic_round_brief,
     group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply,
-    parse_classified_intent, parse_turn_outcome, project, resolve_run_mode, resolved_title,
-    sequential_review_orchestration, speaker_assignment, speaker_plan, speaker_plan_classified,
-    speaker_plan_with, text_addresses_all, user_facing_run_error, visible_turn_text,
+    mentioned_member_ids, order_round_speakers, parse_classified_intent, parse_turn_outcome,
+    project, project_enriched, register_channel_tools, resolve_responders, resolve_run_mode,
+    resolved_title, sequential_review_orchestration, speaker_assignment, speaker_plan,
+    speaker_plan_classified, speaker_plan_classified_with_history, speaker_plan_with,
+    static_channel_orchestration, strip_outcome_from_messages, text_addresses_all,
+    user_facing_run_error, visible_turn_text,
 };
 pub use config::{
     ApiMode, Config, MemoryConfig, MemoryMode, ModelConfig, ReflectionConfig, RuntimeOverrides,
@@ -134,7 +139,6 @@ pub use session::{
 pub use skills::{SkillDiagnostic, SkillLoader, SkillManager, SkillManifest, parse_skill_mentions};
 pub use subagent::{Subagent, SubagentConfig, SubagentManager, SubagentResult};
 pub use tasks::{TaskBoard, TaskRecord, TaskStatus};
-pub use teams::{AgentTeam, MessageBus, TeamMessage, TeamMessageType};
 pub use todo::{
     ContinueResolution, ParkedPlanSummary, Plan, PlanDetail, PlanStatus, PlansSnapshot,
     ResumeTarget, SessionPlanStore, SessionTodoStore, TodoItem, TodoList, TodoStatus,
@@ -142,4 +146,3 @@ pub use todo::{
     parse_resume_target,
 };
 pub use trace::TraceCollector;
-pub use worktree::{WorktreeManager, WorktreeRecord, WorktreeStatus};

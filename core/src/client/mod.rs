@@ -4,7 +4,7 @@ pub mod streaming;
 
 use crate::client::resilience::{CircuitBreaker, CircuitBreakerConfig, calculate_backoff};
 use crate::config::{ApiMode, ModelConfig, RuntimeOverrides};
-use crate::types::{Message, StreamEvent, ToolDefinition};
+use crate::types::{Message, Role, StreamEvent, ToolDefinition};
 use anyhow::{Result, bail};
 use reqwest::Response;
 use serde_json::Value;
@@ -111,8 +111,9 @@ impl OpenAIClient {
         let temperature = self.overrides.temperature.or(self.model.temperature);
         let max_tokens = self.overrides.max_tokens.or(self.model.max_tokens);
 
-        let mut body = providers::build_provider_body(
+        let mut body = providers::build_provider_body_with_base_url(
             api_mode,
+            Some(&self.model.base_url),
             &self.model.model_id,
             messages,
             tools,
@@ -150,7 +151,12 @@ impl OpenAIClient {
                 if let Some(effort) = &self.model.reasoning_effort {
                     body["reasoning_effort"] = serde_json::json!(effort);
                 }
-                if self.model.thinking_enabled {
+                if self.model.thinking_enabled
+                    && supports_chat_completions_thinking_object(
+                        &self.model.base_url,
+                        &self.model.model_id,
+                    )
+                {
                     body["thinking"] = serde_json::json!({
                         "type": "enabled"
                     });
@@ -177,36 +183,24 @@ impl OpenAIClient {
                 && hint.can_reuse_cache
                 && hint.strategy != "none"
             {
-                // Anthropic: mark system with ephemeral cache_control when possible.
-                if let Some(sys) = body.get_mut("system") {
-                    if let Some(text) = sys.as_str() {
-                        *sys = serde_json::json!([
+                let has_trailing_system = has_trailing_non_leading_system(messages);
+                inject_anthropic_cache_breakpoints(&mut body, has_trailing_system);
+            } else if api_mode == ApiMode::ChatCompletions {
+                let is_anthropic = self.model.base_url.contains("anthropic.com")
+                    || self.model.base_url.contains("api.anthropic");
+                if is_anthropic && hint.can_reuse_cache && hint.strategy != "none" {
+                    if let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut())
+                        && let Some(m) = msgs.first_mut()
+                        && m.get("role").and_then(|r| r.as_str()) == Some("system")
+                        && let Some(text) = m.get("content").and_then(|c| c.as_str())
+                    {
+                        m["content"] = serde_json::json!([
                             {
                                 "type": "text",
                                 "text": text,
                                 "cache_control": { "type": "ephemeral" }
                             }
                         ]);
-                    }
-                }
-            } else if api_mode == ApiMode::ChatCompletions {
-                let is_anthropic = self.model.base_url.contains("anthropic.com")
-                    || self.model.base_url.contains("api.anthropic");
-                if is_anthropic && hint.can_reuse_cache && hint.strategy != "none" {
-                    if let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                        for m in msgs.iter_mut() {
-                            if m.get("role").and_then(|r| r.as_str()) == Some("system") {
-                                if let Some(text) = m.get("content").and_then(|c| c.as_str()) {
-                                    m["content"] = serde_json::json!([
-                                        {
-                                            "type": "text",
-                                            "text": text,
-                                            "cache_control": { "type": "ephemeral" }
-                                        }
-                                    ]);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -232,34 +226,11 @@ impl OpenAIClient {
         tools: &[ToolDefinition],
         cache_hint: Option<ClientCacheHint>,
     ) -> Result<(String, Vec<crate::types::ToolCall>)> {
-        let body = self.build_request_body(messages, tools, false, cache_hint, None);
-        let resp = self.send_with_retry(&body).await?;
+        let (resp, api_mode, _model_id) = self
+            .send_with_retry(messages, tools, false, cache_hint, None)
+            .await?;
         let data: Value = resp.json().await?;
-
-        let choice = data["choices"][0]
-            .as_object()
-            .bail_if_none("no choices in response")?;
-
-        let message = &choice["message"];
-        let content = message["content"].as_str().unwrap_or("").to_string();
-
-        let mut tool_calls: Vec<crate::types::ToolCall> = if message["tool_calls"].is_array() {
-            serde_json::from_value(message["tool_calls"].clone())?
-        } else {
-            vec![]
-        };
-
-        let mut seen = std::collections::HashSet::new();
-        for (i, tc) in tool_calls.iter_mut().enumerate() {
-            if tc.id.is_empty() {
-                tc.id = format!("call_{}", uuid::Uuid::new_v4());
-            }
-            while !seen.insert(tc.id.clone()) {
-                tc.id = format!("{}_{}", tc.id, i);
-            }
-        }
-
-        Ok((content, tool_calls))
+        parse_chat_completion_response(api_mode, &data)
     }
 
     pub async fn chat_completion_stream(
@@ -293,11 +264,10 @@ impl OpenAIClient {
         required_tool: Option<&str>,
     ) -> Result<impl futures::Stream<Item = Result<StreamEvent>>> {
         let request_t0 = std::time::Instant::now();
-        let body = self.build_request_body(messages, tools, true, cache_hint, required_tool);
-        let request_build_ms = request_t0.elapsed().as_millis() as u64;
-        let network_t0 = std::time::Instant::now();
-        let resp = self.send_with_retry(&body).await?;
-        let network_ms = network_t0.elapsed().as_millis() as u64;
+        let (resp, _api_mode, model_id) = self
+            .send_with_retry(messages, tools, true, cache_hint, required_tool)
+            .await?;
+        let network_ms = request_t0.elapsed().as_millis() as u64;
         let status = resp.status();
         let ct = resp
             .headers()
@@ -308,10 +278,9 @@ impl OpenAIClient {
         tracing::info!(
             %status,
             content_type = %ct,
-            request_build_ms,
             network_ms,
             http_ms = request_t0.elapsed().as_millis() as u64,
-            model = %self.model.model_id,
+            model = %model_id,
             "LATENCY: LLM stream HTTP ready"
         );
         if !ct.starts_with("text/event-stream") {
@@ -320,7 +289,18 @@ impl OpenAIClient {
         Ok(streaming::SseParser::parse_stream(resp))
     }
 
-    async fn send_with_retry(&self, body: &Value) -> Result<Response> {
+    async fn send_with_retry<'a>(
+        &'a self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        stream: bool,
+        cache_hint: Option<ClientCacheHint>,
+        required_tool: Option<&str>,
+    ) -> Result<(Response, ApiMode, &'a str)> {
+        const MAX_ATTEMPTS: usize = 3;
+        let base_delay = Duration::from_millis(500);
+        let max_delay = Duration::from_secs(60);
+
         let mut current_client = self;
 
         loop {
@@ -340,35 +320,27 @@ impl OpenAIClient {
                 bail!("{}", msg);
             }
 
-            let url = providers::endpoint_for(
-                current_client.model.resolved_api_mode(),
-                &current_client.model.base_url,
+            // Rebuild request body, endpoint, and auth headers for `current_client`
+            // so fallbacks never send the primary model's id/wire-format to a
+            // different provider endpoint.
+            let api_mode = current_client.model.resolved_api_mode();
+            let body = current_client.build_request_body(
+                messages,
+                tools,
+                stream,
+                cache_hint,
+                required_tool,
             );
-            let base_delay = Duration::from_millis(500);
-            let max_delay = Duration::from_secs(60);
-            // Rate-limit retries (429 only) — separate from general network retries.
-            // Transient 5xx / connection errors used to get only 3 attempts, which was too
-            // few for flaky providers (a 503 is usually a brief overload). Bumped to match
-            // the rate-limit budget (10) so behaviour is consistent across transient failures.
-            // `calculate_backoff` still caps each wait at 60s, so the worst case is bounded.
-            let rate_limit_max_retries = 10usize;
-            let network_max_retries = 10usize;
+            let url = providers::endpoint_for(api_mode, &current_client.model.base_url);
 
-            let mut final_error = None;
-            let mut rate_limit_attempts = 0usize;
-            let mut network_attempts = 0usize;
+            let mut final_error: Option<anyhow::Error> = None;
+            let mut non_retryable_client_error = false;
 
-            loop {
-                if rate_limit_attempts >= rate_limit_max_retries
-                    || network_attempts >= network_max_retries
-                {
-                    break;
-                }
-
-                let mut req = current_client.http.post(&url).json(body);
+            for attempt in 1..=MAX_ATTEMPTS {
+                let mut req = current_client.http.post(&url).json(&body);
 
                 // Anthropic Messages uses x-api-key + version header, not Bearer.
-                if current_client.model.resolved_api_mode() == ApiMode::AnthropicMessages {
+                if api_mode == ApiMode::AnthropicMessages {
                     req = req
                         .header("x-api-key", &current_client.model.api_key)
                         .header("anthropic-version", "2023-06-01");
@@ -376,17 +348,13 @@ impl OpenAIClient {
                     req = req.bearer_auth(&current_client.model.api_key);
                 }
 
-                let resp = req.send().await;
-
-                match resp {
+                match req.send().await {
                     Ok(r) if r.status().is_success() => {
                         current_client.circuit_breaker.record_success();
-                        return Ok(r);
+                        return Ok((r, api_mode, &current_client.model.model_id));
                     }
                     Ok(r) if r.status().as_u16() == 429 => {
-                        current_client.circuit_breaker.record_failure();
-                        rate_limit_attempts += 1;
-                        if rate_limit_attempts >= rate_limit_max_retries {
+                        if attempt >= MAX_ATTEMPTS {
                             final_error = Some(anyhow::anyhow!(
                                 "The AI model service is rate-limiting requests right now (HTTP 429). I retried several times but it is still busy — please wait a moment and try again."
                             ));
@@ -401,46 +369,46 @@ impl OpenAIClient {
                             .map(Duration::from_secs);
 
                         let delay = retry_after.unwrap_or_else(|| {
-                            calculate_backoff(rate_limit_attempts as u32, base_delay, max_delay)
+                            calculate_backoff(attempt as u32, base_delay, max_delay)
                         });
                         tracing::warn!(
                             "Model {} 429 rate limited, attempt {}/{}, retrying in {:?}",
                             current_client.model.model_id,
-                            rate_limit_attempts,
-                            rate_limit_max_retries,
+                            attempt,
+                            MAX_ATTEMPTS,
                             delay
                         );
                         tokio::time::sleep(delay).await;
                     }
                     Ok(r) if r.status().is_server_error() => {
-                        current_client.circuit_breaker.record_failure();
-                        network_attempts += 1;
-                        if network_attempts >= network_max_retries {
+                        if attempt >= MAX_ATTEMPTS {
                             final_error = Some(anyhow::anyhow!(
                                 "The AI model service is temporarily unavailable (it returned a {} error). I retried several times but it is still not responding — this is usually a brief overload on the provider's side, so please try again in a minute.",
                                 r.status()
                             ));
                             break;
                         }
-                        let delay =
-                            calculate_backoff(network_attempts as u32, base_delay, max_delay);
+                        let delay = calculate_backoff(attempt as u32, base_delay, max_delay);
                         tracing::warn!(
                             "Model {} server error {}, attempt {}/{}, retrying in {:?}",
                             current_client.model.model_id,
                             r.status(),
-                            network_attempts,
-                            network_max_retries,
+                            attempt,
+                            MAX_ATTEMPTS,
                             delay
                         );
                         tokio::time::sleep(delay).await;
                     }
                     Ok(r) => {
-                        current_client.circuit_breaker.record_failure();
                         let status = r.status();
+                        let status_code = status.as_u16();
                         let body_text = r.text().await.unwrap_or_default();
                         // Trim the provider's raw error body so it stays readable in the UI.
-                        let detail = if body_text.chars().count() > 300 {
-                            format!("{}…", body_text.chars().take(300).collect::<String>())
+                        let detail = if body_text.len() > 300 {
+                            format!(
+                                "{}…",
+                                &body_text[..crate::util::floor_char_boundary(&body_text, 300)]
+                            )
                         } else {
                             body_text
                         };
@@ -449,26 +417,26 @@ impl OpenAIClient {
                             status,
                             detail
                         ));
+                        non_retryable_client_error =
+                            matches!(status_code, 400 | 401 | 403 | 404 | 422)
+                                || status.is_client_error();
                         break;
                     }
                     Err(e) => {
-                        current_client.circuit_breaker.record_failure();
-                        network_attempts += 1;
-                        if network_attempts >= network_max_retries {
+                        if attempt >= MAX_ATTEMPTS {
                             final_error = Some(anyhow::anyhow!(
                                 "I couldn't reach the AI model service (a network error occurred: {}). I retried several times without success. Please check your internet connection and the provider's status, then try again.",
                                 e
                             ));
                             break;
                         }
-                        let delay =
-                            calculate_backoff(network_attempts as u32, base_delay, max_delay);
+                        let delay = calculate_backoff(attempt as u32, base_delay, max_delay);
                         tracing::warn!(
                             "Model {} network error: {}, attempt {}/{}, retrying in {:?}",
                             current_client.model.model_id,
                             e,
-                            network_attempts,
-                            network_max_retries,
+                            attempt,
+                            MAX_ATTEMPTS,
                             delay
                         );
                         tokio::time::sleep(delay).await;
@@ -476,7 +444,18 @@ impl OpenAIClient {
                 }
             }
 
-            // If we broke out of the loop with an error, try fallback
+            // Record one circuit-breaker failure per failed send_with_retry attempt group,
+            // never on each internal retry attempt.
+            current_client.circuit_breaker.record_failure();
+
+            if non_retryable_client_error {
+                if let Some(e) = final_error {
+                    return Err(e);
+                }
+                bail!("Non-retryable client error");
+            }
+
+            // Exhausted transient retries — try fallback if configured.
             if let Some(ref fallback) = current_client.fallback_client {
                 tracing::warn!(
                     "Model {} exhausted retries or failed, falling back to {}",
@@ -495,6 +474,248 @@ impl OpenAIClient {
     }
 }
 
+fn supports_chat_completions_thinking_object(base_url: &str, model_id: &str) -> bool {
+    let url = base_url.to_lowercase();
+    let model = model_id.to_lowercase();
+    if url.contains("api.openai.com")
+        || url.contains("generativelanguage.googleapis.com")
+        || url.contains("openrouter.ai")
+    {
+        return false;
+    }
+    url.contains("deepseek.com")
+        || url.contains("volces.com")
+        || url.contains("volcengine")
+        || url.contains("bigmodel.cn")
+        || url.contains("zhipu")
+        || url.contains("z.ai")
+        || url.contains("anthropic")
+        || model.contains("deepseek")
+        || model.contains("glm")
+        || model.contains("claude")
+}
+
+fn has_trailing_non_leading_system(messages: &[Message]) -> bool {
+    let seen_non_system = messages.iter().any(|m| m.role != Role::System);
+    seen_non_system
+        && messages
+            .last()
+            .is_some_and(|m| m.role == Role::System && m.content.as_deref().is_some_and(|c| !c.is_empty()))
+}
+
+fn is_context_injection_block(block: &Value) -> bool {
+    block.get("type").and_then(|t| t.as_str()) == Some("text")
+        && block
+            .get("text")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| {
+                let trimmed = t.trim();
+                trimmed.starts_with("<context_injection>")
+                    && trimmed.ends_with("</context_injection>")
+            })
+}
+
+fn inject_anthropic_cache_breakpoints(body: &mut Value, has_trailing_system: bool) {
+    // (1) Last tool definition (if non-empty).
+    if let Some(tools) = body.get_mut("tools").and_then(|t| t.as_array_mut())
+        && let Some(last_tool) = tools.last_mut()
+    {
+        last_tool["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+    }
+
+    // (2) Static system prompt block.
+    if let Some(sys) = body.get_mut("system") {
+        if let Some(text) = sys.as_str()
+            && !text.is_empty()
+        {
+            *sys = serde_json::json!([
+                {
+                    "type": "text",
+                    "text": text,
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ]);
+        } else if let Some(blocks) = sys.as_array_mut()
+            && let Some(last_block) = blocks.last_mut()
+        {
+            last_block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+        }
+    }
+
+    // (3) Last non-thinking content block of the last historical message
+    //     before any trailing volatile <context_injection> text block.
+    let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+
+    let msg_count = msgs.len();
+    for (rev_msg_idx, msg) in msgs.iter_mut().rev().enumerate() {
+        let is_last_msg = rev_msg_idx == 0 && msg_count > 0;
+        match msg.get_mut("content") {
+            Some(Value::Array(blocks)) => {
+                let block_count = blocks.len();
+                for (rev_block_idx, block) in blocks.iter_mut().rev().enumerate() {
+                    let is_very_last_block = is_last_msg && rev_block_idx == 0 && block_count > 0;
+                    if is_very_last_block && (has_trailing_system || is_context_injection_block(block))
+                    {
+                        continue;
+                    }
+                    if is_last_msg && is_context_injection_block(block) {
+                        continue;
+                    }
+                    let block_type = block.get("type").and_then(|t| t.as_str());
+                    if matches!(block_type, Some("thinking" | "redacted_thinking")) {
+                        continue;
+                    }
+                    block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                    return;
+                }
+            }
+            Some(Value::String(text)) => {
+                let trimmed = text.trim();
+                let is_injection = is_last_msg
+                    && (has_trailing_system
+                        || (trimmed.starts_with("<context_injection>")
+                            && trimmed.ends_with("</context_injection>")));
+                if !text.is_empty() && !is_injection {
+                    let text_owned = text.clone();
+                    msg["content"] = serde_json::json!([
+                        {
+                            "type": "text",
+                            "text": text_owned,
+                            "cache_control": { "type": "ephemeral" }
+                        }
+                    ]);
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_chat_completion_response(
+    api_mode: ApiMode,
+    data: &Value,
+) -> Result<(String, Vec<crate::types::ToolCall>)> {
+    let (content, mut tool_calls) = match api_mode {
+        ApiMode::ChatCompletions => {
+            let choice = data["choices"][0]
+                .as_object()
+                .bail_if_none("no choices in response")?;
+            let message = &choice["message"];
+            let content = message["content"].as_str().unwrap_or("").to_string();
+            let tool_calls: Vec<crate::types::ToolCall> = if message["tool_calls"].is_array() {
+                serde_json::from_value(message["tool_calls"].clone())?
+            } else {
+                vec![]
+            };
+            (content, tool_calls)
+        }
+        ApiMode::AnthropicMessages => {
+            let blocks = data["content"]
+                .as_array()
+                .bail_if_none("no content blocks in Anthropic response")?;
+            let mut text = String::new();
+            let mut tool_calls = Vec::new();
+            for block in blocks {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = block["text"].as_str() {
+                            text.push_str(t);
+                        }
+                    }
+                    Some("tool_use") => {
+                        if let Some(name) = block["name"].as_str() {
+                            let arguments = if let Some(input) = block.get("input")
+                                && !input.is_null()
+                            {
+                                serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string())
+                            } else {
+                                "{}".to_string()
+                            };
+                            tool_calls.push(crate::types::ToolCall {
+                                id: block["id"].as_str().unwrap_or("").to_string(),
+                                call_type: "function".to_string(),
+                                function: crate::types::FunctionCall {
+                                    name: name.to_string(),
+                                    arguments,
+                                },
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (text, tool_calls)
+        }
+        ApiMode::Responses => {
+            let output_text = data["output_text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let output_items = data["output"].as_array();
+            if output_text.is_none() && output_items.is_none() {
+                bail!("no output in Responses response");
+            }
+            let mut extracted_text = String::new();
+            let mut tool_calls = Vec::new();
+            if let Some(items) = output_items {
+                for item in items {
+                    match item["type"].as_str() {
+                        Some("message") => {
+                            if let Some(parts) = item["content"].as_array() {
+                                for part in parts {
+                                    if matches!(
+                                        part["type"].as_str(),
+                                        Some("output_text") | Some("text") | None
+                                    ) && let Some(t) = part["text"].as_str()
+                                    {
+                                        extracted_text.push_str(t);
+                                    }
+                                }
+                            }
+                        }
+                        Some("function_call") => {
+                            if let Some(name) = item["name"].as_str() {
+                                let id = item["call_id"]
+                                    .as_str()
+                                    .or_else(|| item["id"].as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let arguments =
+                                    item["arguments"].as_str().unwrap_or("{}").to_string();
+                                tool_calls.push(crate::types::ToolCall {
+                                    id,
+                                    call_type: "function".to_string(),
+                                    function: crate::types::FunctionCall {
+                                        name: name.to_string(),
+                                        arguments,
+                                    },
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (output_text.unwrap_or(extracted_text), tool_calls)
+        }
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    for (i, tc) in tool_calls.iter_mut().enumerate() {
+        if tc.id.is_empty() {
+            tc.id = format!("call_{}", uuid::Uuid::new_v4());
+        }
+        while !seen.insert(tc.id.clone()) {
+            tc.id = format!("{}_{}", tc.id, i);
+        }
+    }
+
+    Ok((content, tool_calls))
+}
+
 trait OptionExt<T> {
     fn bail_if_none(self, msg: &str) -> Result<T>;
 }
@@ -502,5 +723,487 @@ trait OptionExt<T> {
 impl<T> OptionExt<T> for Option<T> {
     fn bail_if_none(self, msg: &str) -> Result<T> {
         self.ok_or_else(|| anyhow::anyhow!("{msg}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::resilience::CircuitState;
+    use crate::types::FunctionSchema;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn test_cache_hint() -> ClientCacheHint {
+        ClientCacheHint {
+            stable_prefix_tokens: 500,
+            can_reuse_cache: true,
+            strategy: "full",
+            cacheable_prefix_tokens: 900,
+            last_turn_elapsed_ms: 0,
+            expected_cold_miss: false,
+        }
+    }
+
+    fn sample_tool() -> ToolDefinition {
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionSchema {
+                name: "read_file".to_string(),
+                description: "Read a file".to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        }
+    }
+
+    #[test]
+    fn anthropic_cache_breakpoints_placed_on_tools_system_and_pre_injection_history() {
+        let mut model = ModelConfig::default();
+        model.base_url = "https://api.anthropic.com".to_string();
+        model.model_id = "claude-sonnet-4".to_string();
+        let client = OpenAIClient::new(model);
+
+        let msgs = vec![
+            Message::system("Frozen system prompt"),
+            Message::user("first question"),
+            Message::assistant("first answer"),
+            Message::user("second question"),
+            Message::system("<context_injection>\nCurrent Time: 10:00\n</context_injection>"),
+        ];
+
+        let body = client.build_request_body(
+            &msgs,
+            &[sample_tool()],
+            true,
+            Some(test_cache_hint()),
+            None,
+        );
+
+        // (1) Last tool gets cache_control.
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        // (2) Static system prompt becomes block with cache_control and excludes <context_injection>.
+        let sys = body["system"].as_array().unwrap();
+        assert_eq!(sys.len(), 1);
+        assert_eq!(sys[0]["text"], "Frozen system prompt");
+        assert_eq!(
+            sys[0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+
+        // (3) Pre-injection historical block ("second question") gets cache_control,
+        // while trailing <context_injection> does NOT.
+        let api_msgs = body["messages"].as_array().unwrap();
+        let last_user_blocks = api_msgs.last().unwrap()["content"].as_array().unwrap();
+        assert_eq!(last_user_blocks.len(), 2);
+        assert_eq!(last_user_blocks[0]["text"], "second question");
+        assert_eq!(
+            last_user_blocks[0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert!(
+            last_user_blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("<context_injection>")
+        );
+        assert!(last_user_blocks[1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn anthropic_cache_breakpoint_steps_back_when_injection_is_standalone_trailing_user() {
+        let mut model = ModelConfig::default();
+        model.base_url = "https://api.anthropic.com".to_string();
+        model.model_id = "claude-sonnet-4".to_string();
+        let client = OpenAIClient::new(model);
+
+        let msgs = vec![
+            Message::system("Frozen system prompt"),
+            Message::user("q1"),
+            Message::assistant("a1"),
+            Message::system("<context_injection>\nenv\n</context_injection>"),
+        ];
+
+        let body = client.build_request_body(&msgs, &[], true, Some(test_cache_hint()), None);
+        let api_msgs = body["messages"].as_array().unwrap();
+        assert_eq!(api_msgs.len(), 3);
+        assert_eq!(
+            api_msgs[1]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert!(api_msgs[2]["content"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn chat_completions_anthropic_cache_control_only_marks_leading_system() {
+        let mut model = ModelConfig::default();
+        model.base_url = "https://api.anthropic.com".to_string();
+        model.model_id = "claude-compat".to_string();
+        model.api_mode = Some(ApiMode::ChatCompletions);
+        let client = OpenAIClient::new(model);
+
+        let msgs = vec![
+            Message::system("Frozen system"),
+            Message::user("hello"),
+            Message::system("<context_injection>\nCurrent Time: 10:00\n</context_injection>"),
+        ];
+        let body = client.build_request_body(&msgs, &[], true, Some(test_cache_hint()), None);
+        let api_msgs = body["messages"].as_array().unwrap();
+        assert!(api_msgs[0]["content"].is_array());
+        assert_eq!(
+            api_msgs[0]["content"][0]["cache_control"],
+            serde_json::json!({ "type": "ephemeral" })
+        );
+        assert!(api_msgs[2]["content"].is_string());
+    }
+
+    #[test]
+    fn chat_completions_thinking_gate_skips_strict_openai_gemini_and_openrouter() {
+        for (base_url, model_id, expected) in [
+            ("https://api.deepseek.com/v1", "deepseek-chat", true),
+            ("https://ark.cn-beijing.volces.com/api/v3", "ep-12345", true),
+            ("https://open.bigmodel.cn/api/paas/v4", "glm-5", true),
+            ("https://api.openai.com/v1", "gpt-4o", false),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-2.5-pro",
+                false,
+            ),
+            ("https://openrouter.ai/api/v1", "deepseek/deepseek-r1", false),
+        ] {
+            let mut model = ModelConfig::default();
+            model.base_url = base_url.to_string();
+            model.model_id = model_id.to_string();
+            model.api_mode = Some(ApiMode::ChatCompletions);
+            model.thinking_enabled = true;
+            let client = OpenAIClient::new(model);
+            let body = client.build_request_body(&[Message::user("hi")], &[], true, None, None);
+            assert_eq!(
+                body.get("thinking").is_some(),
+                expected,
+                "unexpected thinking gate for {base_url} / {model_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_streaming_response_parser_supports_all_three_api_modes() {
+        let chat_json = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "chat reply",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "shell", "arguments": "{\"cmd\":\"pwd\"}" }
+                    }]
+                }
+            }]
+        });
+        let (text, calls) =
+            parse_chat_completion_response(ApiMode::ChatCompletions, &chat_json).unwrap();
+        assert_eq!(text, "chat reply");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.name, "shell");
+
+        let anthropic_json = serde_json::json!({
+            "content": [
+                { "type": "thinking", "thinking": "hmm", "signature": "sig" },
+                { "type": "text", "text": "hello " },
+                { "type": "text", "text": "claude" },
+                { "type": "tool_use", "id": "toolu_1", "name": "read_file", "input": { "path": "a.rs" } }
+            ]
+        });
+        let (text, calls) =
+            parse_chat_completion_response(ApiMode::AnthropicMessages, &anthropic_json).unwrap();
+        assert_eq!(text, "hello claude");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "toolu_1");
+        assert_eq!(calls[0].function.name, "read_file");
+        assert!(calls[0].function.arguments.contains("a.rs"));
+
+        let responses_output_text_json = serde_json::json!({
+            "output_text": "direct output_text",
+            "output": []
+        });
+        let (text, calls) =
+            parse_chat_completion_response(ApiMode::Responses, &responses_output_text_json)
+                .unwrap();
+        assert_eq!(text, "direct output_text");
+        assert!(calls.is_empty());
+
+        let responses_items_json = serde_json::json!({
+            "output": [
+                {
+                    "type": "message",
+                    "content": [
+                        { "type": "output_text", "text": "part1 " },
+                        { "type": "output_text", "text": "part2" }
+                    ]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_resp_1",
+                    "name": "grep",
+                    "arguments": "{\"pattern\":\"x\"}"
+                }
+            ]
+        });
+        let (text, calls) =
+            parse_chat_completion_response(ApiMode::Responses, &responses_items_json).unwrap();
+        assert_eq!(text, "part1 part2");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_resp_1");
+        assert_eq!(calls[0].function.name, "grep");
+    }
+
+    async fn spawn_mock_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String) -> (u16, String, String) + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
+                    let content_len = headers_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let body = String::from_utf8_lossy(
+                        &raw[header_end..raw.len().min(header_end + content_len)],
+                    )
+                    .to_string();
+                    let (status, extra_headers, resp_body) = handler(headers_str, body);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn fallback_rebuilds_body_endpoint_and_parses_fallback_api_mode() {
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let p_hits = primary_hits.clone();
+        let (primary_url, p_handle) = spawn_mock_server(move |req_head, _body| {
+            p_hits.fetch_add(1, Ordering::SeqCst);
+            assert!(req_head.starts_with("POST /v1/messages "));
+            (
+                429,
+                "Retry-After: 0\r\n".to_string(),
+                r#"{"error":"rate limited"}"#.to_string(),
+            )
+        })
+        .await;
+
+        let fallback_seen_model = Arc::new(parking_lot::Mutex::new(String::new()));
+        let fb_model = fallback_seen_model.clone();
+        let (fallback_url, fb_handle) = spawn_mock_server(move |req_head, body| {
+            assert!(req_head.starts_with("POST /v1/chat/completions "));
+            let v: Value = serde_json::from_str(&body).unwrap();
+            *fb_model.lock() = v["model"].as_str().unwrap_or("").to_string();
+            assert!(v.get("messages").is_some());
+            assert!(v.get("system").is_none(), "must not send Anthropic body to ChatCompletions");
+            (
+                200,
+                String::new(),
+                r#"{"choices":[{"message":{"content":"from fallback"}}]}"#.to_string(),
+            )
+        })
+        .await;
+
+        let mut fb_cfg = ModelConfig::default();
+        fb_cfg.base_url = fallback_url;
+        fb_cfg.api_key = "fb-key".to_string();
+        fb_cfg.model_id = "gpt-4o-mini".to_string();
+        fb_cfg.api_mode = Some(ApiMode::ChatCompletions);
+
+        let mut primary_cfg = ModelConfig::default();
+        primary_cfg.base_url = primary_url;
+        primary_cfg.api_key = "ant-key".to_string();
+        primary_cfg.model_id = "claude-sonnet-4".to_string();
+        primary_cfg.api_mode = Some(ApiMode::AnthropicMessages);
+
+        let client =
+            OpenAIClient::with_fallback(primary_cfg, Some(OpenAIClient::new(fb_cfg)));
+        let (text, calls) = client
+            .chat_completion(&[Message::system("sys"), Message::user("hi")], &[])
+            .await
+            .unwrap();
+
+        assert_eq!(text, "from fallback");
+        assert!(calls.is_empty());
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(fallback_seen_model.lock().as_str(), "gpt-4o-mini");
+
+        p_handle.abort();
+        fb_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn non_retryable_client_errors_return_immediately_without_retries() {
+        for status in [400u16, 401, 403, 404, 422] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let h = hits.clone();
+            let (url, handle) = spawn_mock_server(move |_req, _body| {
+                h.fetch_add(1, Ordering::SeqCst);
+                (status, String::new(), r#"{"error":"bad request"}"#.to_string())
+            })
+            .await;
+
+            let mut cfg = ModelConfig::default();
+            cfg.base_url = url;
+            cfg.api_key = "k".to_string();
+            cfg.model_id = "gpt-4o-mini".to_string();
+            cfg.api_mode = Some(ApiMode::ChatCompletions);
+            let client = OpenAIClient::new(cfg);
+
+            let res = client.chat_completion(&[Message::user("hi")], &[]).await;
+            assert!(res.is_err(), "status {status} should error");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "status {status} must not be retried"
+            );
+            assert_eq!(client.circuit_breaker.failure_count(), 1);
+            handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_records_one_failure_per_exhausted_request() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let (url, handle) = spawn_mock_server(move |_req, _body| {
+            h.fetch_add(1, Ordering::SeqCst);
+            (
+                429,
+                "Retry-After: 0\r\n".to_string(),
+                r#"{"error":"busy"}"#.to_string(),
+            )
+        })
+        .await;
+
+        let mut cfg = ModelConfig::default();
+        cfg.base_url = url;
+        cfg.api_key = "k".to_string();
+        cfg.model_id = "gpt-4o-mini".to_string();
+        cfg.api_mode = Some(ApiMode::ChatCompletions);
+        let client = OpenAIClient::new(cfg);
+
+        // One failed request does 3 internal attempts, yet records only 1 CB failure.
+        assert!(client.chat_completion(&[Message::user("hi")], &[]).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(client.circuit_breaker.failure_count(), 1);
+        assert_eq!(client.circuit_breaker.state(), CircuitState::Closed);
+
+        // Four more failed requests reach threshold=5 and open the circuit.
+        for _ in 0..4 {
+            assert!(client.chat_completion(&[Message::user("hi")], &[]).await.is_err());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 15);
+        assert_eq!(client.circuit_breaker.failure_count(), 5);
+        assert_eq!(client.circuit_breaker.state(), CircuitState::Open);
+
+        // Next call fails locally via open circuit without hitting the server.
+        let err = client
+            .chat_completion(&[Message::user("hi")], &[])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("temporarily unavailable"));
+        assert_eq!(hits.load(Ordering::SeqCst), 15);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn chat_completion_end_to_end_works_across_all_three_api_modes() {
+        for (mode, expected_path, resp_body, expected_text) in [
+            (
+                ApiMode::ChatCompletions,
+                "POST /v1/chat/completions ",
+                r#"{"choices":[{"message":{"content":"hello chat"}}]}"#,
+                "hello chat",
+            ),
+            (
+                ApiMode::AnthropicMessages,
+                "POST /v1/messages ",
+                r#"{"content":[{"type":"text","text":"hello "},{"type":"text","text":"anthropic"}]}"#,
+                "hello anthropic",
+            ),
+            (
+                ApiMode::Responses,
+                "POST /v1/responses ",
+                r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"hello responses"}]}]}"#,
+                "hello responses",
+            ),
+        ] {
+            let expected_path = expected_path.to_string();
+            let resp_body = resp_body.to_string();
+            let (url, handle) = spawn_mock_server(move |req_head, _body| {
+                assert!(
+                    req_head.starts_with(&expected_path),
+                    "expected {expected_path}, got {req_head}"
+                );
+                (200, String::new(), resp_body.clone())
+            })
+            .await;
+
+            let mut cfg = ModelConfig::default();
+            cfg.base_url = url;
+            cfg.api_key = "test-key".to_string();
+            cfg.model_id = "test-model".to_string();
+            cfg.api_mode = Some(mode);
+            let client = OpenAIClient::new(cfg);
+
+            let (text, calls) = client
+                .chat_completion(&[Message::user("hi")], &[])
+                .await
+                .unwrap();
+            assert_eq!(text, expected_text);
+            assert!(calls.is_empty());
+            handle.abort();
+        }
     }
 }

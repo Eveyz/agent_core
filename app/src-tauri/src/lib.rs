@@ -15,6 +15,9 @@ use tokio::sync::Mutex as AsyncMutex;
 pub(crate) struct AppState {
     /// The RunManager owns the Brain and tracks all active Runs.
     run_manager: Arc<AsyncMutex<RunManager>>,
+    /// Lock-free snapshot of the active Brain (kept synced on config/model updates)
+    /// so Channel routing and ChannelDriver never call `blocking_lock()` on `run_manager`.
+    brain_snapshot: Arc<parking_lot::RwLock<Arc<agent_core::Brain>>>,
     config_path: String,
     project_manager: Arc<Mutex<agent_core::ProjectManager>>,
     session_manager: Arc<agent_core::SessionManager>,
@@ -29,8 +32,10 @@ pub(crate) struct AppState {
     agent_dispatcher: Arc<agent_core::AgentInboxDispatcher>,
     /// Serializes saved-agent turns and protects user turns from peer preemption.
     active_agent_runs: agent_core::ActiveAgentRuns,
-    /// Channel seam: command/observe/snapshot/list. Swarm stays behind this.
+    /// Channel seam: command/observe/snapshot/list.
     channel_room: agent_core::ChannelRoom,
+    /// Zero-polling async per-workspace lease manager for Channel runs.
+    channel_workspace_leases: agent_core::WorkspaceLeaseManager,
     /// Routes tool approvals to the saved-agent contact turn that requested them.
     agent_conversation_runtime: agent_conversation_runtime::AgentConversationRuntime,
     /// Durable orchestration kernel shared by mentions and saved workflows.
@@ -344,8 +349,10 @@ impl agent_core::AgentMessageExecutor for DesktopAgentMessageExecutor {
                         active_turn_id: Some(delivery.task.id.clone()),
                         coordinator: self.swarm_coordinator.clone(),
                     }),
+                channel_tool_context: None,
                 projected_messages: None,
                 projected_system_context: None,
+                projected_trailing_context: None,
             })
             .await;
         drop(approval_turn);
@@ -1602,6 +1609,7 @@ async fn save_config(
     manager
         .update_config(config.clone())
         .map_err(|e| e.to_string())?;
+    *state.brain_snapshot.write() = manager.brain().clone();
 
     // Reconnect MCP servers with the new config (if MCP servers changed).
     // Tools from the old manager are still in-flight; new Runs will pick
@@ -1625,7 +1633,9 @@ async fn save_config(
 #[tauri::command]
 async fn switch_model(state: State<'_, AppState>, name: String) -> Result<(), String> {
     let mut manager = state.run_manager.lock().await;
-    manager.switch_model(&name).map_err(|e| e.to_string())
+    manager.switch_model(&name).map_err(|e| e.to_string())?;
+    *state.brain_snapshot.write() = manager.brain().clone();
+    Ok(())
 }
 
 #[tauri::command]
@@ -2871,8 +2881,14 @@ async fn run_agent_conversation_turn(
             record_history: true,
             orchestration_context,
             swarm_context,
+            channel_tool_context: None,
             projected_messages: projected.as_ref().map(|input| input.history.clone()),
-            projected_system_context: projected.map(|input| input.trusted_system_context),
+            projected_system_context: projected
+                .as_ref()
+                .map(|input| input.trusted_system_context.clone()),
+            projected_trailing_context: projected
+                .map(|input| input.trailing_turn_context)
+                .filter(|s| !s.trim().is_empty()),
         })
         .await;
     drop(approval_turn);
@@ -3346,6 +3362,77 @@ async fn command_agent_swarm(
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+async fn get_channel_room_board(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<agent_core::RoomBoard, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || room.store().load_room_board(&channel_id))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn set_channel_workspace_mode(
+    state: State<'_, AppState>,
+    channel_id: String,
+    mode: String,
+) -> Result<String, String> {
+    let room = state.channel_room.clone();
+    let parsed = agent_core::ChannelWorkspaceMode::parse(&mode);
+    tokio::task::spawn_blocking(move || {
+        room.store().set_workspace_mode(&channel_id, parsed)?;
+        Ok::<_, anyhow::Error>(parsed.as_str().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())
+}
+
+struct TauriChannelEventSink {
+    app: AppHandle,
+}
+
+impl agent_core::ChannelEventSink for TauriChannelEventSink {
+    fn begin_turn(
+        &self,
+        channel_id: &str,
+        agent_id: &str,
+        turn_id: &str,
+        pending_user_input: Option<String>,
+    ) -> agent_core::channel::TurnEventRegistration {
+        let state = self.app.state::<AppState>();
+        let forwarding = state.agent_conversation_runtime.begin_forwarding_turn(
+            self.app.clone(),
+            turn_id.to_string(),
+            channel_id.to_string(),
+            agent_id.to_string(),
+            pending_user_input,
+        );
+        let event_tx = Some(forwarding.event_sender());
+        let approval_resolver = Some(forwarding.resolver());
+        agent_core::channel::TurnEventRegistration {
+            event_tx,
+            approval_resolver,
+            _guard: Some(Box::new(forwarding)),
+        }
+    }
+
+    fn on_run_updated(&self, channel_id: &str, run_id: &str) {
+        let _ = self.app.emit(
+            "agent-conversation-event",
+            serde_json::json!({
+                "conversation_id": channel_id,
+                "channel_id": channel_id,
+                "run_id": run_id,
+                "run_updated": true,
+            }),
+        );
+    }
+}
+
 struct AppDriveExecutor {
     app: AppHandle,
 }
@@ -3354,253 +3441,21 @@ impl agent_core::RoomExecutor for AppDriveExecutor {
     fn schedule(&self, room: agent_core::ChannelRoom, run_id: String) {
         let app = self.app.clone();
         tauri::async_runtime::spawn(async move {
-            if let Err(error) = drive_channel_run(app, room, run_id).await {
-                eprintln!("[channel] run failed: {error}");
+            let state = app.state::<AppState>();
+            let brain_snapshot = state.brain_snapshot.clone();
+            let driver = agent_core::ChannelDriver::new(
+                state.storage.clone(),
+                Arc::new(move || brain_snapshot.read().clone()),
+                state.session_manager.clone(),
+                state.active_agent_runs.clone(),
+                state.channel_workspace_leases.clone(),
+                Arc::new(TauriChannelEventSink { app: app.clone() }),
+            );
+            if let Err(error) = driver.drive_run(room, run_id).await {
+                eprintln!("[channel] run failed: {error:#}");
             }
         });
     }
-}
-
-async fn drive_channel_run(
-    app: AppHandle,
-    room: agent_core::ChannelRoom,
-    run_id: String,
-) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let cancel_token = room.run_cancel_token(&run_id);
-    let run = room
-        .store()
-        .run(&run_id)
-        .map_err(|error| error.to_string())?;
-    let source = state
-        .agent_messaging
-        .conversation(&run.channel_id)
-        .map_err(|error| error.to_string())?;
-    let channel = room
-        .store()
-        .get(&run.channel_id)
-        .map_err(|error| error.to_string())?;
-    let plan: agent_core::SpeakerPlan = if run.speaker_plan_json.is_empty() {
-        agent_core::speaker_plan(&channel, &[]).map_err(|error| error.to_string())?
-    } else {
-        serde_json::from_str(&run.speaker_plan_json).map_err(|error| error.to_string())?
-    };
-    let member_names: Vec<String> = channel
-        .members
-        .iter()
-        .filter_map(|member| {
-            agent_core::agent_registry::get(&state.storage, &member.agent_id)
-                .ok()
-                .map(|agent| agent.name)
-        })
-        .collect();
-    let mode = agent_core::resolve_run_mode(&channel, &plan);
-    let turn_group = run_id.clone();
-    let mut bound_swarm_id: Option<String> = None;
-    loop {
-        let current = room
-            .store()
-            .run(&run_id)
-            .map_err(|error| error.to_string())?;
-        if cancel_token.is_cancelled()
-            || current.status == agent_core::ChannelRunStatus::Cancelled
-            || current.status == agent_core::ChannelRunStatus::Cancelling
-            || current.status.is_terminal()
-        {
-            break;
-        }
-        let turns = room.turns(&run_id).map_err(|error| error.to_string())?;
-        let Some(turn) = turns.into_iter().find(|item| {
-            matches!(
-                item.status,
-                agent_core::AgentTurnStatus::Queued | agent_core::AgentTurnStatus::Running
-            )
-        }) else {
-            break;
-        };
-        let speaker = agent_core::agent_registry::get(&state.storage, &turn.agent_id)
-            .map_err(|error| error.to_string())?;
-        let mut conversation = source.clone();
-        conversation.agent_id = speaker.id.clone();
-        let prior = room
-            .turns(&run_id)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .filter(|item| {
-                matches!(
-                    item.status,
-                    agent_core::AgentTurnStatus::Completed | agent_core::AgentTurnStatus::Passed
-                )
-            })
-            .filter_map(|item| {
-                agent_core::agent_registry::get(&state.storage, &item.agent_id)
-                    .ok()
-                    .map(|agent| agent_core::PriorSpeaker {
-                        agent_id: item.agent_id,
-                        name: agent.name,
-                        status: item.status.as_str().to_string(),
-                    })
-            })
-            .collect::<Vec<_>>();
-        let projected = room
-            .project_run(&run_id, &speaker.id)
-            .map_err(|error| error.to_string())?;
-        let assignment_index = match mode {
-            agent_core::ChannelRunMode::WorkThenReview
-                if plan.agent_ids.first().is_some_and(|id| id == &speaker.id) =>
-            {
-                0
-            }
-            agent_core::ChannelRunMode::WorkThenReview => 1,
-            _ => 0,
-        };
-        let assignment = agent_core::speaker_assignment(
-            mode,
-            &speaker.id,
-            assignment_index,
-            &run.goal,
-            &prior,
-            &projected.artifacts,
-        );
-        let orchestration = match mode {
-            agent_core::ChannelRunMode::WorkThenReview => {
-                agent_core::sequential_review_orchestration(
-                    &speaker.name,
-                    assignment_index,
-                    plan.optional_reply,
-                    &prior,
-                    &projected.artifacts,
-                )
-            }
-            agent_core::ChannelRunMode::Discussion | agent_core::ChannelRunMode::SingleOwner => {
-                agent_core::group_room_orchestration_with_prior(
-                    &agent_core::resolved_title(&channel, &state.storage),
-                    &speaker.name,
-                    &member_names,
-                    plan.optional_reply,
-                    &prior,
-                )
-            }
-        };
-        let input = assignment.objective;
-        let mut attempts = 0;
-        loop {
-            let executed = run_agent_conversation_turn(
-                &state,
-                &app,
-                &conversation,
-                input.clone(),
-                None,
-                "agent_chat",
-                bound_swarm_id.clone(),
-                Some(format!("user:{turn_group}:{}", speaker.id)),
-                Some(orchestration.clone()),
-                false,
-                if assignment_index == 0 && prior.is_empty() {
-                    Some(run.goal.clone())
-                } else {
-                    None
-                },
-                cancel_token.clone(),
-            )
-            .await;
-            let AgentConversationTurn {
-                result,
-                workspace_lease,
-                agent_lease,
-                swarm_id,
-            } = executed;
-            if let Some(swarm_id) = swarm_id {
-                bound_swarm_id = Some(swarm_id);
-            }
-            let cancelled = cancel_token.is_cancelled();
-            if let Some(lease) = workspace_lease {
-                let _ = state.swarm_coordinator.finish_turn(lease);
-            }
-            drop(agent_lease);
-            if cancelled {
-                break;
-            }
-            if result
-                .as_ref()
-                .is_err_and(|error| error == "Waiting for workspace")
-                && attempts < 40
-            {
-                attempts += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-                continue;
-            }
-            let speaker_out = match result {
-                Ok(result) => {
-                    let outcome = agent_core::parse_turn_outcome(&result.output);
-                    let body = agent_core::visible_turn_text(&result.output);
-                    match (outcome, body) {
-                        (
-                            agent_core::TurnOutcome::Silent | agent_core::TurnOutcome::Verified,
-                            None,
-                        ) => agent_core::SpeakerOutput::Pass,
-                        (
-                            agent_core::TurnOutcome::Silent
-                            | agent_core::TurnOutcome::Verified
-                            | agent_core::TurnOutcome::Completed,
-                            Some(text),
-                        ) => agent_core::SpeakerOutput::Reply {
-                            text,
-                            messages: result.messages,
-                        },
-                        (agent_core::TurnOutcome::Completed, None) => {
-                            agent_core::SpeakerOutput::Reply {
-                                text: result.output,
-                                messages: result.messages,
-                            }
-                        }
-                        (agent_core::TurnOutcome::ChangesRequested, body) => {
-                            agent_core::SpeakerOutput::ChangesRequested {
-                                text: body.unwrap_or(result.output),
-                                messages: result.messages,
-                            }
-                        }
-                        (agent_core::TurnOutcome::Blocked, body) => {
-                            agent_core::SpeakerOutput::Blocked {
-                                text: body.unwrap_or(result.output),
-                                messages: result.messages,
-                            }
-                        }
-                    }
-                }
-                Err(error) => agent_core::SpeakerOutput::Fail { error },
-            };
-            let room_clone = room.clone();
-            let run_id_clone = run_id.clone();
-            let agent_id = speaker.id.clone();
-            tokio::task::spawn_blocking(move || {
-                room_clone.finish_speaker(&run_id_clone, &agent_id, speaker_out)
-            })
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
-            break;
-        }
-        if cancel_token.is_cancelled() {
-            break;
-        }
-    }
-    if let Some(swarm_id) = bound_swarm_id {
-        let snapshot = room
-            .store()
-            .run(&run_id)
-            .map_err(|error| error.to_string())?;
-        if snapshot.status.is_terminal() {
-            let _ = state
-                .swarm_coordinator
-                .complete_after_channel_run(&swarm_id, &snapshot.summary);
-        }
-    }
-    let _ = app.emit(
-        "agent-conversation-event",
-        serde_json::json!({ "channel_id": run.channel_id }),
-    );
-    Ok(())
 }
 
 #[tauri::command]
@@ -3746,8 +3601,10 @@ async fn run_agent_standalone(
             record_history: true,
             orchestration_context: None,
             swarm_context: None,
+            channel_tool_context: None,
             projected_messages: None,
             projected_system_context: None,
+            projected_trailing_context: None,
         })
         .await;
     lease.finish();
@@ -4579,23 +4436,38 @@ pub fn run() {
                 .map(|value| !matches!(value.as_str(), "0" | "false" | "off"))
                 .unwrap_or(true);
 
+            let brain_snapshot =
+                Arc::new(parking_lot::RwLock::new(run_manager.brain().clone()));
             let run_manager = Arc::new(AsyncMutex::new(run_manager));
-            let run_manager_for_coord = run_manager.clone();
+            let brain_for_coord = brain_snapshot.clone();
             let channel_room = agent_core::ChannelRoom::new(
                 storage.clone(),
                 Arc::new(AppDriveExecutor {
                     app: app.handle().clone(),
                 }),
             )
-            .with_intent_classifier(Arc::new(agent_core::ModelIntentClassifier::new(move || {
-                let manager = run_manager_for_coord.blocking_lock();
-                let mut client = agent_core::client::OpenAIClient::new(
-                    manager.brain().current_model_config()?,
-                );
-                client.set_temperature(0.0);
-                client.set_max_tokens(256);
-                Ok(client)
-            })));
+            .with_intent_classifier(Arc::new(agent_core::ModelIntentClassifier::new(
+                move |input| {
+                    let brain = brain_for_coord.read().clone();
+                    let config = brain.config();
+                    let model = if let Some(key) = agent_core::coordinator_model_key(
+                        input,
+                        config.coordinator_model.as_deref(),
+                    ) {
+                        config
+                            .get_model(&key)
+                            .cloned()
+                            .or_else(|| config.default_model().ok().cloned())
+                    } else {
+                        config.default_model().ok().cloned()
+                    }
+                    .ok_or_else(|| anyhow::anyhow!("no model configured for channel coordinator"))?;
+                    let mut client = agent_core::client::OpenAIClient::new(model);
+                    client.set_temperature(0.0);
+                    client.set_max_tokens(256);
+                    Ok(client)
+                },
+            )));
             let recovered_room = channel_room.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) = recovered_room.recover_interrupted() {
@@ -4605,6 +4477,7 @@ pub fn run() {
 
             app.manage(AppState {
                 run_manager,
+                brain_snapshot,
                 config_path: config_path_str,
                 project_manager,
                 session_manager,
@@ -4615,6 +4488,7 @@ pub fn run() {
                 agent_dispatcher: agent_dispatcher.clone(),
                 active_agent_runs,
                 channel_room,
+                channel_workspace_leases: agent_core::WorkspaceLeaseManager::new(),
                 agent_conversation_runtime,
                 workflow_runtime: workflow_runtime.clone(),
                 workflow_authoring,
@@ -4727,6 +4601,7 @@ pub fn run() {
             create_agent_channel, create_direct_channel, list_channels, add_channel_member,
             remove_channel_member, set_channel_lead, update_agent_channel,
             list_channel_artifacts, delete_channel_artifact, import_channel_paths, apply_channel_back,
+            get_channel_room_board, set_channel_workspace_mode,
             open_agent_channel,
             observe_agent_swarm, command_agent_swarm,
             validate_workflow,

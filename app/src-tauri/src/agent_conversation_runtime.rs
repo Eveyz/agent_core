@@ -117,13 +117,31 @@ impl AgentConversationRuntime {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
             let mut overlay_text = String::new();
+            let mut last_live_sync = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
+            let mut live_dirty = false;
+            const LIVE_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
             while let Some(event) = event_rx.recv().await {
-                if let agent_core::types::AgentEvent::MessageUpdate {
-                    delta: agent_core::types::MessageDelta::Text(delta),
-                    ..
-                } = &event
-                {
-                    overlay_text.push_str(delta);
+                let mut force_live_sync = false;
+                match &event {
+                    agent_core::types::AgentEvent::MessageUpdate {
+                        delta: agent_core::types::MessageDelta::Text(delta),
+                        ..
+                    } => {
+                        overlay_text.push_str(delta);
+                        live_dirty = true;
+                    }
+                    agent_core::types::AgentEvent::MessageEnd { .. }
+                    | agent_core::types::AgentEvent::AgentEnd { .. }
+                    | agent_core::types::AgentEvent::SubagentEnd { .. }
+                    | agent_core::types::AgentEvent::Aborted { .. } => {
+                        force_live_sync = live_dirty;
+                    }
+                    _ => {}
+                }
+                if live_dirty && (force_live_sync || last_live_sync.elapsed() >= LIVE_SYNC_INTERVAL) {
                     if let Some(state) = app_handle.try_state::<crate::AppState>() {
                         state.channel_room.set_live_turn(
                             &conversation_id,
@@ -131,10 +149,12 @@ impl AgentConversationRuntime {
                                 turn_id: turn_id.clone(),
                                 agent_id: agent_id.clone(),
                                 overlay_revision: 0,
-                                blocks: vec![serde_json::json!({ "text": overlay_text })],
+                                blocks: vec![serde_json::json!({ "text": &overlay_text })],
                             },
                         );
                     }
+                    last_live_sync = std::time::Instant::now();
+                    live_dirty = false;
                 }
                 if matches!(
                     event,

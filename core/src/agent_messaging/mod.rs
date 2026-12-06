@@ -231,11 +231,19 @@ pub enum AgentTaskCommand {
 #[derive(Clone)]
 pub struct AgentMessaging {
     storage: Storage,
+    wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl AgentMessaging {
     pub fn new(storage: Storage) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    pub fn wake_notifier(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.wake.clone()
     }
 
     pub fn channels(&self) -> ChannelStore {
@@ -502,6 +510,7 @@ impl AgentMessaging {
         };
         attach(&tx, &receipt)?;
         tx.commit()?;
+        self.wake.notify_one();
         Ok(receipt)
     }
 
@@ -745,6 +754,7 @@ impl AgentMessaging {
             &now,
         )?;
         tx.commit()?;
+        self.wake.notify_one();
         task.status = AgentTaskStatus::Queued;
         task.output_message_id = None;
         task.error.clear();

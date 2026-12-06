@@ -398,7 +398,7 @@ impl Run {
             }
         }
 
-        let recovery_ctx = RecoveryContext::new(&model_config.model_id, max_context_tokens);
+        let recovery_ctx = initial_recovery_context(&model_config);
         let hooks = brain.build_hooks();
 
         // Seed the canonical archive and compactable model window independently.
@@ -740,3 +740,27 @@ fn build_iteration_limit_summary(context: &Context, max_iterations: usize) -> St
 }
 pub type ScopedToolFactory =
     Arc<dyn Fn(&mut ToolRegistry, CancellationToken, RunId) -> Option<String> + Send + Sync>;
+
+pub(super) fn initial_recovery_context(model_config: &ModelConfig) -> RecoveryContext {
+    let max_output_tokens = model_config.max_tokens.unwrap_or(8_192) as usize;
+    RecoveryContext::new(&model_config.model_id, max_output_tokens)
+}
+
+#[cfg(test)]
+mod recovery_init_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_context_uses_output_max_tokens_not_context_window() {
+        let mut cfg = ModelConfig::default();
+        cfg.model_id = "claude-sonnet-4".to_string();
+        cfg.max_context_tokens = 200_000;
+        cfg.max_tokens = Some(16_384);
+        let ctx = initial_recovery_context(&cfg);
+        assert_eq!(ctx.max_tokens, 16_384);
+
+        cfg.max_tokens = None;
+        let ctx_default = initial_recovery_context(&cfg);
+        assert_eq!(ctx_default.max_tokens, 8_192);
+    }
+}

@@ -31,14 +31,15 @@ Return JSON only:
 {\"mode\":\"discussion\"|\"single_owner\"|\"work_then_review\",\"agent_ids\":[\"id\"],\"optional_reply\":true|false}
 
 mode:
-- discussion: several members should speak in the conversation (introductions, opinions, Q&A).
-  optional_reply=false when the human asked everyone / those people to respond.
-  optional_reply=true when some members may stay silent.
+- discussion: the whole room is invited to the conversation (introductions, opinions, Q&A).
+  Do not list a subset of speakers; the platform invites every current member.
+  optional_reply=true unless the human asked everyone / those people to respond.
 - work_then_review: one implementer first, then reviewers. Later speakers may be optional.
 - single_owner: only one agent should act.
 
 Rules:
-- Use only the member ids listed in the prompt.
+- Use only the member ids listed in the prompt, and only for work_then_review or single_owner.
+- For discussion, agent_ids may be empty; the platform invites the room.
 - Assign work to members whose prompt/skills match the request.
 - Do not assign every member to an implementation task.
 - Prefer the lead as the first implementer for work_then_review.";
@@ -51,6 +52,8 @@ pub struct MemberProfile {
     pub description: String,
     pub prompt: String,
     pub skills: Vec<String>,
+    /// `provider/model` key; empty inherits the config default, same as the agent.
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,15 +85,27 @@ pub struct ClassifiedIntent {
 
 pub trait IntentClassifier: Send + Sync {
     fn classify(&self, input: &CoordinationInput<'_>) -> Option<ClassifiedIntent>;
+
+    /// Context-aware classification that includes recent channel dialogue snippets
+    /// `(speaker_name, text)`. Defaults to `classify(input)` for mock/custom classifiers.
+    fn classify_with_history(
+        &self,
+        input: &CoordinationInput<'_>,
+        _recent_history: &[(String, String)],
+    ) -> Option<ClassifiedIntent> {
+        self.classify(input)
+    }
 }
 
 /// Builds a short-lived model client for one coordinator decision.
 pub struct ModelIntentClassifier {
-    client: Arc<dyn Fn() -> anyhow::Result<OpenAIClient> + Send + Sync>,
+    client: Arc<dyn Fn(&CoordinationInput<'_>) -> anyhow::Result<OpenAIClient> + Send + Sync>,
 }
 
 impl ModelIntentClassifier {
-    pub fn new(client: impl Fn() -> anyhow::Result<OpenAIClient> + Send + Sync + 'static) -> Self {
+    pub fn new(
+        client: impl Fn(&CoordinationInput<'_>) -> anyhow::Result<OpenAIClient> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             client: Arc::new(client),
         }
@@ -99,12 +114,21 @@ impl ModelIntentClassifier {
 
 impl IntentClassifier for ModelIntentClassifier {
     fn classify(&self, input: &CoordinationInput<'_>) -> Option<ClassifiedIntent> {
-        let mut client = (self.client)().ok()?;
+        self.classify_with_history(input, &[])
+    }
+
+    fn classify_with_history(
+        &self,
+        input: &CoordinationInput<'_>,
+        recent_history: &[(String, String)],
+    ) -> Option<ClassifiedIntent> {
+        let mut client = (self.client)(input).ok()?;
         client.set_temperature(0.0);
         client.set_max_tokens(CLASSIFY_MAX_TOKENS);
+        let payload = classify_user_payload_with_history(input, recent_history);
         let messages = vec![
             Message::system(COORDINATOR_SYSTEM),
-            Message::user(&classify_user_payload(input)),
+            Message::user(&payload),
         ];
         let output = block_on_classify(async move {
             match tokio::time::timeout(CLASSIFY_TIMEOUT, client.chat_completion(&messages, &[]))
@@ -125,31 +149,49 @@ impl IntentClassifier for ModelIntentClassifier {
     }
 }
 
+pub const ROOM_TALK_CONTRACT: &str = "\
+You are a member of a shared group channel.
+
+Speak in your own voice, as a teammate in this conversation.
+- If you have nothing useful to add, call the `pass_turn` tool (or reply with exactly `(pass)` if tools are unavailable).
+- To hand off a sub-task or ask a specific teammate to act, prefer calling `handoff_to(target_agent, task, artifacts)` so they receive a clear task and delegation card. You may also write `@TheirName` using the channel member names.
+- Use `update_room_board` to record shared decisions, findings, or produced artifacts so teammates stay aligned.
+Do not emit COMPLETED, VERIFIED, CHANGES_REQUESTED, BLOCKED, or NO_REPLY in visible chat.";
+
 pub const COLLABORATION_CONTRACT: &str = "\
-You are working as a member of a shared channel.
+You are working as a specialist teammate in a shared channel.
 
 Follow the assignment for this turn rather than redoing the entire user request.
 
 Before acting:
-- Read relevant prior agent posts.
-- Inspect explicitly handed-off artifacts and the shared workspace.
-- Recognize work that has already been completed.
-- Do not duplicate another member's work unless verification requires it.
-- Base claims on actual files, commands, and test results.
-- Report artifacts, verification results, blockers, and unresolved risks.
-- If your optional turn adds no value, return NO_REPLY.
+- Read relevant prior agent posts, the Shared Room Board, and any human interjections.
+- Inspect handed-off artifacts and the shared workspace.
+- Recognize work that has already been completed — do not duplicate it unless verification requires it.
+- Base claims on actual files, commands, and test results. Never invent command output.
 - Never claim another agent's work as your own.
 
-End the turn with exactly one of these tokens on its own last line:
-COMPLETED, VERIFIED, CHANGES_REQUESTED, BLOCKED, or NO_REPLY.";
+Collaboration tools (prefer these over plain prose mentions):
+- `handoff_to(target_agent, task, artifacts)`: delegate follow-up work or review to a teammate (multiple read-only teammates may run concurrently).
+- `update_room_board(...)`: persist key decisions, findings, open questions, or artifacts for the whole room.
+- `pass_turn(reason)`: silently skip an optional turn when previous work is already complete and you have nothing concrete to add.
+
+Never print internal tokens like COMPLETED, VERIFIED, CHANGES_REQUESTED, BLOCKED, or NO_REPLY in your visible reply.";
 
 pub fn coordinate(input: CoordinationInput<'_>) -> CoordinationDecision {
-    coordinate_with(input, None)
+    coordinate_with_history(input, None, &[])
 }
 
 pub fn coordinate_with(
     input: CoordinationInput<'_>,
     classifier: Option<&dyn IntentClassifier>,
+) -> CoordinationDecision {
+    coordinate_with_history(input, classifier, &[])
+}
+
+pub fn coordinate_with_history(
+    input: CoordinationInput<'_>,
+    classifier: Option<&dyn IntentClassifier>,
+    recent_history: &[(String, String)],
 ) -> CoordinationDecision {
     if let Some(forced) = parse_instructions_mode(&input.channel.instructions) {
         return decision_for_forced_mode(input, forced);
@@ -162,7 +204,7 @@ pub fn coordinate_with(
         return single_owner(input, lead);
     }
     if let Some(classifier) = classifier {
-        if let Some(intent) = classifier.classify(&input) {
+        if let Some(intent) = classifier.classify_with_history(&input, recent_history) {
             return apply_classified(input, intent);
         }
     }
@@ -213,17 +255,21 @@ fn decision_for_forced_mode(
 }
 
 fn mentioned_decision(input: CoordinationInput<'_>) -> CoordinationDecision {
+    let agent_ids = unique_mentioned(&input);
+    let invited_everyone =
+        !input.channel.members.is_empty() && agent_ids.len() >= input.channel.members.len();
     CoordinationDecision {
         mode: ChannelRunMode::Discussion,
         plan: SpeakerPlan {
-            agent_ids: unique_mentioned(input),
-            optional_reply: false,
+            agent_ids,
+            optional_reply: !invited_everyone,
             mode: ChannelRunMode::Discussion,
+            ..SpeakerPlan::default()
         },
     }
 }
 
-fn unique_mentioned(input: CoordinationInput<'_>) -> Vec<String> {
+fn unique_mentioned(input: &CoordinationInput<'_>) -> Vec<String> {
     let mut agent_ids = Vec::new();
     for agent_id in input.mentioned_agent_ids {
         if input.channel.member(agent_id).is_none() {
@@ -253,6 +299,7 @@ fn discussion(input: CoordinationInput<'_>, optional: bool) -> CoordinationDecis
             optional_reply: optional && agent_ids.len() > 1,
             agent_ids,
             mode: ChannelRunMode::Discussion,
+            ..SpeakerPlan::default()
         },
     }
 }
@@ -274,6 +321,7 @@ fn single_owner(input: CoordinationInput<'_>, lead: String) -> CoordinationDecis
             agent_ids: vec![agent_id],
             optional_reply: false,
             mode: ChannelRunMode::SingleOwner,
+            ..SpeakerPlan::default()
         },
     }
 }
@@ -295,6 +343,7 @@ fn work_then_review(
             optional_reply: true,
             agent_ids,
             mode: ChannelRunMode::WorkThenReview,
+            ..SpeakerPlan::default()
         },
     }
 }
@@ -303,6 +352,13 @@ fn apply_classified(
     input: CoordinationInput<'_>,
     intent: ClassifiedIntent,
 ) -> CoordinationDecision {
+    match intent.mode {
+        ChannelRunMode::Discussion => {
+            let optional = intent.optional_reply.unwrap_or(true);
+            return discussion(input, optional);
+        }
+        ChannelRunMode::SingleOwner | ChannelRunMode::WorkThenReview => {}
+    }
     let mut agent_ids = Vec::new();
     for agent_id in intent.agent_ids {
         if input.channel.member(&agent_id).is_none() {
@@ -336,6 +392,7 @@ fn apply_classified(
             agent_ids,
             optional_reply,
             mode,
+            ..SpeakerPlan::default()
         },
     }
 }
@@ -350,6 +407,31 @@ fn lead_id(channel: &Channel) -> String {
             .map(|member| member.agent_id.clone())
             .unwrap_or_else(|| channel.lead_agent_id.clone())
     }
+}
+
+/// Model the invisible coordinator should call.
+///
+/// Prefer an explicit `coordinator_model` override, then the lead agent's
+/// pinned model. `None` means inherit the config default, same as a lead
+/// with an empty model field.
+pub fn coordinator_model_key(
+    input: &CoordinationInput<'_>,
+    coordinator_model: Option<&str>,
+) -> Option<String> {
+    if let Some(key) = coordinator_model
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        return Some(key.to_string());
+    }
+    let lead = lead_id(input.channel);
+    input
+        .members
+        .iter()
+        .find(|profile| profile.agent_id == lead)
+        .map(|profile| profile.model.trim())
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
 }
 
 fn reviewer_ids(members: &[MemberProfile], lead: &str) -> Vec<String> {
@@ -437,7 +519,15 @@ fn extract_json_object(raw: &str) -> Option<String> {
     Some(unfenced[start..=end].to_string())
 }
 
+#[cfg(test)]
 fn classify_user_payload(input: &CoordinationInput<'_>) -> String {
+    classify_user_payload_with_history(input, &[])
+}
+
+fn classify_user_payload_with_history(
+    input: &CoordinationInput<'_>,
+    recent_history: &[(String, String)],
+) -> String {
     let lead = lead_id(input.channel);
     let mut members = String::new();
     for profile in input.members {
@@ -471,8 +561,18 @@ fn classify_user_payload(input: &CoordinationInput<'_>) -> String {
             members.push_str(&format!("  prompt: {prompt}\n"));
         }
     }
+    let mut history_section = String::new();
+    if !recent_history.is_empty() {
+        history_section.push_str("\nRecent channel dialogue (oldest → newest):\n");
+        for (speaker, text) in recent_history {
+            let clipped = clip(text, 240);
+            if !clipped.is_empty() {
+                history_section.push_str(&format!("- {speaker}: {clipped}\n"));
+            }
+        }
+    }
     format!(
-        "Channel: {}\nInstructions: {}\nMembers:\n{members}\nHuman:\n{}",
+        "Channel: {}\nInstructions: {}\nMembers:\n{members}{history_section}\nHuman:\n{}",
         input.channel.display_title(),
         if input.channel.instructions.trim().is_empty() {
             "(none)"
@@ -492,9 +592,24 @@ fn clip(text: &str, max_chars: usize) -> String {
     format!("{clipped}…")
 }
 
-fn block_on_classify<T>(fut: impl std::future::Future<Output = Option<T>>) -> Option<T> {
+fn block_on_classify<T: Send>(fut: impl std::future::Future<Output = Option<T>> + Send) -> Option<T> {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(fut)),
+        Ok(handle) => match handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::CurrentThread => std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .ok()?
+                            .block_on(fut)
+                    })
+                    .join()
+                    .ok()
+                    .flatten()
+            }),
+            _ => tokio::task::block_in_place(|| handle.block_on(fut)),
+        },
         Err(_) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -512,6 +627,7 @@ impl MemberProfile {
             description: String::new(),
             prompt: String::new(),
             skills: Vec::new(),
+            model: String::new(),
         }
     }
 
@@ -523,6 +639,7 @@ impl MemberProfile {
             description: agent.description.clone(),
             prompt: agent.system_prompt.clone(),
             skills: agent.skills.clone(),
+            model: agent.model.clone(),
         }
     }
 
@@ -536,17 +653,10 @@ impl MemberProfile {
 }
 
 pub fn infer_roles(name: &str, prompt: &str, description: &str) -> Vec<AgentRole> {
-    let blob = format!("{name} {prompt} {description}").to_ascii_lowercase();
-    let mut roles = Vec::new();
-    if [
+    const REVIEW_NEEDLES: &[&str] = &[
         "debug", "review", "test", "qa", "verify", "审查", "调试", "测试", "核对",
-    ]
-    .iter()
-    .any(|needle| blob.contains(needle))
-    {
-        roles.push(AgentRole::Review);
-    }
-    if [
+    ];
+    const IMPL_NEEDLES: &[&str] = &[
         "code",
         "implement",
         "writer",
@@ -554,12 +664,53 @@ pub fn infer_roles(name: &str, prompt: &str, description: &str) -> Vec<AgentRole
         "实现",
         "编写",
         "coder",
-    ]
-    .iter()
-    .any(|needle| blob.contains(needle))
-        || roles.is_empty()
+    ];
+    const EXPLICIT_REVIEW_PHRASES: &[&str] = &[
+        "you are a reviewer",
+        "you are the reviewer",
+        "code reviewer",
+        "qa engineer",
+        "review changes",
+        "review other",
+        "verify others",
+        "debugger",
+        "代码审查",
+        "负责审查",
+        "负责测试",
+        "负责调试",
+    ];
+
+    let identity = format!("{name} {description}").to_ascii_lowercase();
+    let mut roles = Vec::new();
+    if REVIEW_NEEDLES
+        .iter()
+        .any(|needle| identity.contains(needle))
+    {
+        roles.push(AgentRole::Review);
+    }
+    if IMPL_NEEDLES
+        .iter()
+        .any(|needle| identity.contains(needle))
     {
         roles.push(AgentRole::Implementation);
+    }
+
+    if roles.is_empty() {
+        let prompt_lower = prompt.to_ascii_lowercase();
+        let is_explicit_reviewer = EXPLICIT_REVIEW_PHRASES
+            .iter()
+            .any(|needle| prompt_lower.contains(needle));
+        if is_explicit_reviewer {
+            roles.push(AgentRole::Review);
+        }
+        let scrubbed_prompt = prompt_lower.replace("code review", "");
+        if IMPL_NEEDLES
+            .iter()
+            .any(|needle| scrubbed_prompt.contains(needle))
+            || roles.is_empty()
+        {
+            roles.push(AgentRole::Implementation);
+        }
     }
     roles
 }
@@ -625,6 +776,7 @@ mod tests {
                 description: "Implements in the shared workspace.".into(),
                 prompt: "You implement software. Create files and run them.".into(),
                 skills: vec!["python".into()],
+                model: "acme/coder".into(),
             },
             MemberProfile {
                 agent_id: "debugger".into(),
@@ -633,6 +785,7 @@ mod tests {
                 description: "Reviews and debugs other agents' work.".into(),
                 prompt: "You are a debugger. Do not implement from scratch. Run the code and report concrete issues.".into(),
                 skills: Vec::new(),
+                model: "acme/debugger".into(),
             },
         ];
         (channel, members)
@@ -664,7 +817,7 @@ mod tests {
             Some(&PanicClassifier),
         );
         assert_eq!(decision.plan.agent_ids, ["debugger"]);
-        assert!(!decision.plan.optional_reply);
+        assert!(decision.plan.optional_reply);
     }
 
     #[test]
@@ -692,13 +845,13 @@ mod tests {
     }
 
     #[test]
-    fn classifier_unknown_ids_are_dropped() {
+    fn classifier_discussion_invites_the_room_not_the_roster() {
         let (channel, members) = team();
         let classifier = FixedIntentClassifier {
             intent: ClassifiedIntent {
                 mode: ChannelRunMode::Discussion,
                 agent_ids: vec!["ghost".into(), "debugger".into()],
-                optional_reply: Some(false),
+                optional_reply: Some(true),
             },
         };
         let decision = coordinate_with(
@@ -710,18 +863,19 @@ mod tests {
             },
             Some(&classifier),
         );
-        assert_eq!(decision.mode, ChannelRunMode::SingleOwner);
-        assert_eq!(decision.plan.agent_ids, ["debugger"]);
+        assert_eq!(decision.mode, ChannelRunMode::Discussion);
+        assert_eq!(decision.plan.agent_ids, ["coder", "debugger"]);
+        assert!(decision.plan.optional_reply);
     }
 
     #[test]
-    fn empty_classifier_ids_fall_back() {
+    fn empty_classifier_ids_still_discuss_the_room() {
         let (channel, members) = team();
         let classifier = FixedIntentClassifier {
             intent: ClassifiedIntent {
                 mode: ChannelRunMode::Discussion,
                 agent_ids: vec![],
-                optional_reply: Some(false),
+                optional_reply: Some(true),
             },
         };
         let decision = coordinate_with(
@@ -733,7 +887,9 @@ mod tests {
             },
             Some(&classifier),
         );
-        assert_eq!(decision.mode, ChannelRunMode::WorkThenReview);
+        assert_eq!(decision.mode, ChannelRunMode::Discussion);
+        assert_eq!(decision.plan.agent_ids, ["coder", "debugger"]);
+        assert!(decision.plan.optional_reply);
     }
 
     #[test]
@@ -779,5 +935,95 @@ mod tests {
         });
         assert!(payload.contains('…'));
         assert!(!payload.contains(&"x".repeat(MAX_PROMPT_CHARS + 80)));
+    }
+
+    #[test]
+    fn classifier_payload_with_history_includes_recent_room_dialogue() {
+        let (channel, members) = team();
+        let history = vec![
+            ("Human".to_string(), "Fix the JWT expiry race".to_string()),
+            ("Coder".to_string(), "Patched auth/jwt.rs, ready for review".to_string()),
+        ];
+        let payload = classify_user_payload_with_history(
+            &CoordinationInput {
+                channel: &channel,
+                user_text: "继续，顺便把单测也补了",
+                mentioned_agent_ids: &[],
+                members: &members,
+            },
+            &history,
+        );
+        assert!(payload.contains("Recent channel dialogue"));
+        assert!(payload.contains("Fix the JWT expiry race"));
+        assert!(payload.contains("Patched auth/jwt.rs"));
+    }
+
+    #[test]
+    fn coordinator_uses_the_lead_model_by_default() {
+        let (channel, members) = team();
+        let key = coordinator_model_key(
+            &CoordinationInput {
+                channel: &channel,
+                user_text: "hi",
+                mentioned_agent_ids: &[],
+                members: &members,
+            },
+            None,
+        );
+        assert_eq!(key.as_deref(), Some("acme/coder"));
+    }
+
+    #[test]
+    fn coordinator_override_beats_the_lead_model() {
+        let (channel, members) = team();
+        let key = coordinator_model_key(
+            &CoordinationInput {
+                channel: &channel,
+                user_text: "hi",
+                mentioned_agent_ids: &[],
+                members: &members,
+            },
+            Some("acme/cheap"),
+        );
+        assert_eq!(key.as_deref(), Some("acme/cheap"));
+    }
+
+    #[test]
+    fn empty_lead_model_inherits_the_config_default() {
+        let (channel, mut members) = team();
+        members[0].model.clear();
+        let key = coordinator_model_key(
+            &CoordinationInput {
+                channel: &channel,
+                user_text: "hi",
+                mentioned_agent_ids: &[],
+                members: &members,
+            },
+            None,
+        );
+        assert_eq!(key, None);
+    }
+
+    #[test]
+    fn infer_roles_prioritizes_name_and_description_over_prompt_verify_words() {
+        let coder_roles = infer_roles(
+            "Coder",
+            "Write clean Rust and always run tests to verify your changes.",
+            "",
+        );
+        assert_eq!(coder_roles, vec![AgentRole::Implementation]);
+
+        let reviewer_from_prompt = infer_roles(
+            "Helper",
+            "You are a code reviewer. Review changes carefully.",
+            "",
+        );
+        assert_eq!(reviewer_from_prompt, vec![AgentRole::Review]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn block_on_classify_does_not_panic_under_current_thread_runtime() {
+        let res = block_on_classify(async { Some("classified".to_string()) });
+        assert_eq!(res.as_deref(), Some("classified"));
     }
 }

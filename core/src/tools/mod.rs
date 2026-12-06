@@ -242,7 +242,7 @@ impl ToolRegistry {
         on_update: Option<ToolUpdateFn>,
         event_sender: Option<EventSender>,
     ) -> String {
-        let tool = match self.tools.get(&call.function.name) {
+        let tool = match self.get(&call.function.name) {
             Some(t) => t,
             None => {
                 return format!(
@@ -290,7 +290,7 @@ impl ToolRegistry {
         global_mode: ToolExecutionMode,
     ) -> ToolExecutionMode {
         for call in calls {
-            if let Some(tool) = self.tools.get(&call.function.name)
+            if let Some(tool) = self.get(&call.function.name)
                 && let Some(mode) = tool.execution_mode()
                 && mode == ToolExecutionMode::Sequential
             {
@@ -428,5 +428,52 @@ mod tests {
             .collect();
         assert!(!names.iter().any(|n| n == "write_file"));
         assert!(!names.iter().any(|n| n == "shell"));
+    }
+
+    #[tokio::test]
+    async fn call_one_and_execution_mode_resolve_sanitized_api_names() {
+        struct DottedSequentialTool;
+
+        #[async_trait]
+        impl Tool for DottedSequentialTool {
+            fn name(&self) -> &str {
+                "mcp.demo.tool"
+            }
+
+            fn description(&self) -> &str {
+                "test tool with dotted name"
+            }
+
+            fn parameters_schema(&self) -> Value {
+                serde_json::json!({"type": "object", "properties": {}})
+            }
+
+            async fn execute(&self, _args: Value) -> Result<String> {
+                Ok("ok-sanitized".to_string())
+            }
+
+            fn execution_mode(&self) -> Option<ToolExecutionMode> {
+                Some(ToolExecutionMode::Sequential)
+            }
+        }
+
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(DottedSequentialTool));
+
+        let call = ToolCall {
+            id: "c1".into(),
+            call_type: "function".into(),
+            function: crate::types::FunctionCall {
+                name: "mcp_demo_tool".into(),
+                arguments: "{}".into(),
+            },
+        };
+
+        assert_eq!(
+            registry.resolve_execution_mode(std::slice::from_ref(&call), ToolExecutionMode::Parallel),
+            ToolExecutionMode::Sequential
+        );
+        let out = registry.call_one(&call, None, None).await;
+        assert_eq!(out, "ok-sanitized");
     }
 }

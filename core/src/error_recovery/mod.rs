@@ -166,7 +166,14 @@ impl RecoveryEngine {
             }
 
             if error.contains("length") || error.contains("truncat") {
-                let new_max = (ctx.max_tokens as f64 * self.token_escalation_factor) as u32;
+                let model_cap =
+                    crate::model_capabilities::lookup_capabilities(&ctx.model_name)
+                        .max_output_tokens;
+                let cap = model_cap.unwrap_or(32_768);
+                let new_max =
+                    ((ctx.max_tokens as f64 * self.token_escalation_factor) as u32)
+                        .min(cap)
+                        .max(1);
                 return RecoveryAction::EscalateTokens {
                     new_max_tokens: new_max,
                 };
@@ -360,6 +367,41 @@ mod tests {
             RecoveryAction::EscalateTokens { new_max_tokens } => {
                 // (4096 * 1.5) = 6144
                 assert_eq!(new_max_tokens, 6144);
+            }
+            other => panic!("expected EscalateTokens, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_escalate_tokens_clamps_to_sane_output_limit() {
+        let engine = RecoveryEngine::new();
+
+        // Unknown model falls back to 32_768 cap even if ctx.max_tokens was huge.
+        let mut unknown = RecoveryContext::new("unknown-model", 200_000);
+        unknown.record_error("output truncated due to length");
+        match engine.determine_strategy(&unknown) {
+            RecoveryAction::EscalateTokens { new_max_tokens } => {
+                assert_eq!(new_max_tokens, 32_768);
+            }
+            other => panic!("expected EscalateTokens, got {other:?}"),
+        }
+
+        // Known model with tighter output cap (deepseek-chat = 8_192) clamps to model cap.
+        let mut ds = RecoveryContext::new("deepseek-chat", 8_192);
+        ds.record_error("truncated due to length");
+        match engine.determine_strategy(&ds) {
+            RecoveryAction::EscalateTokens { new_max_tokens } => {
+                assert_eq!(new_max_tokens, 8_192);
+            }
+            other => panic!("expected EscalateTokens, got {other:?}"),
+        }
+
+        // Known model with 16_384 cap (gpt-4o) clamps to 16_384.
+        let mut gpt = RecoveryContext::new("gpt-4o", 12_000);
+        gpt.record_error("truncated due to length");
+        match engine.determine_strategy(&gpt) {
+            RecoveryAction::EscalateTokens { new_max_tokens } => {
+                assert_eq!(new_max_tokens, 16_384);
             }
             other => panic!("expected EscalateTokens, got {other:?}"),
         }

@@ -1,0 +1,428 @@
+import { useEffect, useRef } from "react";
+import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
+import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
+import LoaderIcon from "lucide-react/dist/esm/icons/loader.mjs";
+import MessageSquareIcon from "lucide-react/dist/esm/icons/message-square.mjs";
+import SparklesIcon from "lucide-react/dist/esm/icons/sparkles.mjs";
+import ZapIcon from "lucide-react/dist/esm/icons/zap.mjs";
+import type {
+  AgentConversationApprovalRequired,
+  AgentConversationPendingMessage,
+  AgentDef,
+  AgentMessageEvent,
+  QueuedRunView,
+  RunOutcome,
+} from "../../../features/agents/types";
+import {
+  AgentTurnFrame,
+  ChannelEntryCard,
+  PeerMessageCard,
+  ReplyReceipt,
+} from "../AgentConversationCards";
+import {
+  agentSpeechKey,
+  createSpeechGroupCursor,
+  liveTurnEntry,
+  messageMetadata,
+  overlayHidesTimelineTurn,
+  speechSpeakerKey,
+  type ConversationRenderItem,
+  type LiveConversationTurn,
+  type PlacedOutboundReplies,
+} from "../conversationTurns";
+import { ApprovalCard } from "./ApprovalCard";
+
+type AgentMessageReceivedEvent = Extract<AgentMessageEvent, { event_type: "message_received" }>;
+type AgentMessageSentEvent = Extract<AgentMessageEvent, { event_type: "message_sent" }>;
+
+export interface ConversationTimelineProps {
+  loading: boolean;
+  hasHistory: boolean;
+  agentName: string;
+  agentColor?: string;
+  headerTitle: string;
+  memberCount: number;
+  conversationItems: ConversationRenderItem[];
+  liveTurn: LiveConversationTurn | null;
+  parallelLiveTurns?: LiveConversationTurn[];
+  activeRunId?: string;
+  agentsById: Map<string, AgentDef>;
+  agentsByName: Map<string, AgentDef>;
+  trailingUserKey: string | null;
+  showPendingUser: boolean;
+  pendingUserMessage: string | null;
+  extraPendingMessages: AgentConversationPendingMessage[];
+  waitLabel: string | null;
+  placedReplies: PlacedOutboundReplies<AgentMessageSentEvent>;
+  historyLeftoverReceipts: AgentMessageSentEvent[];
+  liveReplyReceipts: AgentMessageSentEvent[];
+  visibleFinishedLiveTurns: LiveConversationTurn[];
+  pendingInboundEvents: AgentMessageReceivedEvent[];
+  pendingApprovals: AgentConversationApprovalRequired[];
+  resolvingApprovals: Record<string, string>;
+  passFold: { count: number; names: string[] } | null;
+  runOutcome?: RunOutcome | null;
+  queuedRuns: QueuedRunView[];
+  waitReason?: string | null;
+  deliveryStatus: (messageId?: string, completedLabel?: string) => string | null;
+  onSetInput: (val: string) => void;
+  onRespondApproval: (approval: AgentConversationApprovalRequired, choice: string) => void;
+  onRetryInterrupted: () => void;
+  onMarkRead?: (sequence: number) => void;
+  maxEntrySequence?: number;
+}
+
+export function ConversationTimeline({
+  loading,
+  hasHistory,
+  agentName,
+  agentColor,
+  headerTitle,
+  memberCount,
+  conversationItems,
+  liveTurn,
+  parallelLiveTurns = [],
+  activeRunId,
+  agentsById,
+  agentsByName,
+  trailingUserKey,
+  showPendingUser,
+  pendingUserMessage,
+  extraPendingMessages,
+  waitLabel,
+  placedReplies,
+  historyLeftoverReceipts,
+  liveReplyReceipts,
+  visibleFinishedLiveTurns,
+  pendingInboundEvents,
+  pendingApprovals,
+  resolvingApprovals,
+  passFold,
+  runOutcome,
+  queuedRuns,
+  waitReason,
+  deliveryStatus,
+  onSetInput,
+  onRespondApproval,
+  onRetryInterrupted,
+  onMarkRead,
+  maxEntrySequence,
+}: ConversationTimelineProps) {
+  const historyRef = useRef<HTMLDivElement>(null);
+  const isAtBottomRef = useRef(true);
+  const takeSpeechGroup = createSpeechGroupCursor();
+
+  const handleScroll = () => {
+    const node = historyRef.current;
+    if (!node) return;
+    const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
+    isAtBottomRef.current = atBottom;
+
+    if (atBottom && onMarkRead && maxEntrySequence != null && document.hasFocus()) {
+      onMarkRead(maxEntrySequence);
+    }
+  };
+
+  // Smart auto-scroll: only scroll if the user is already at the bottom or just sent a message
+  useEffect(() => {
+    if (isAtBottomRef.current || pendingUserMessage) {
+      historyRef.current?.scrollTo({
+        top: historyRef.current.scrollHeight,
+        behavior: "smooth",
+      });
+    }
+  }, [liveTurn, pendingUserMessage, extraPendingMessages.length, conversationItems.length]);
+
+  const speakerName = (agentId?: string) =>
+    (agentId && agentsById.get(agentId)?.name) || agentName;
+  const speakerColor = (agentId?: string) =>
+    (agentId && agentsById.get(agentId)?.color) || agentColor;
+
+  const showLiveTurn = liveTurn != null;
+
+  return (
+    <div className="agent-conversation-history" ref={historyRef} onScroll={handleScroll}>
+      {loading && (
+        <div className="agent-conversation-state">
+          <LoaderIcon className="animate-spin" size={18} /> Opening {agentName}…
+        </div>
+      )}
+      {!loading && !hasHistory && extraPendingMessages.length === 0 && !pendingUserMessage && (
+        <div className="agent-conversation-empty">
+          <span className="agent-conversation-empty-avatar">
+            <BotIcon size={26} />
+            <span />
+          </span>
+          <h2>{memberCount > 1 ? headerTitle : `Message ${agentName}`}</h2>
+          <p>
+            {memberCount > 1
+              ? "Talk to the room. Anyone who has something useful to add can reply. Use @ if you want a specific person."
+              : "Work directly with this agent. Use @ to bring someone else into this channel."}
+          </p>
+          <div className="agent-starter-grid">
+            <button onClick={() => onSetInput("What can we do from here?")}>
+              <SparklesIcon size={14} /> What can we do?
+            </button>
+            <button onClick={() => onSetInput("Investigate the current task and report what you find.")}>
+              <MessageSquareIcon size={14} /> Start an investigation
+            </button>
+          </div>
+        </div>
+      )}
+
+      {conversationItems.map((item) => {
+        if (overlayHidesTimelineTurn(item, liveTurn, activeRunId)) {
+          return null;
+        }
+        const isGroupStart = takeSpeechGroup(speechSpeakerKey(item));
+        if (item.type === "peer") {
+          const metadata = messageMetadata(item.message);
+          const status = deliveryStatus(metadata?.message_id, "Processed");
+          const sender = metadata?.from_agent_id ? agentsById.get(metadata.from_agent_id) : undefined;
+          return (
+            <PeerMessageCard
+              key={item.key}
+              senderName={metadata?.from_display_name || sender?.name || "Agent"}
+              senderColor={sender?.color}
+              content={metadata?.display_content || item.message.content}
+              kind={metadata?.direction === "inbound_reply" ? "reply" : "message"}
+              priority={Boolean(metadata?.priority)}
+              status={status}
+            />
+          );
+        }
+        if (item.type === "user") {
+          const metadata = messageMetadata(item.message);
+          const status = metadata?.direction === "outbound_request"
+            ? deliveryStatus(metadata.message_id, "Replied")
+            : null;
+          const waitingHere =
+            item.key === trailingUserKey &&
+            !showPendingUser &&
+            extraPendingMessages.length === 0 &&
+            !showLiveTurn &&
+            Boolean(waitLabel);
+          return (
+            <div
+              className="agent-conversation-user-group"
+              data-group-start={isGroupStart || undefined}
+              data-role="user"
+              key={item.key}
+            >
+              <div className="message-row user-row">
+                <div className="user-msg">{item.message.content}</div>
+              </div>
+              {metadata?.direction === "outbound_request" && (
+                <div
+                  className={`agent-delivery-card${status?.startsWith("Failed") || status?.startsWith("Needs") ? " error" : ""}`}
+                >
+                  {metadata.priority ? <ZapIcon size={12} /> : <CheckCircleIcon size={12} />}
+                  <span>
+                    {metadata.priority ? "Priority messaged" : "Messaged"} {metadata.to_display_name}
+                  </span>
+                  {status && <span>· {status}</span>}
+                </div>
+              )}
+              {waitingHere && (
+                <div className="agent-pending-message-status">
+                  <LoaderIcon className="animate-spin" size={12} /> {waitLabel}
+                </div>
+              )}
+            </div>
+          );
+        }
+        if (item.type === "system") {
+          return (
+            <div className="agent-channel-system" key={item.key}>
+              {item.text}
+            </div>
+          );
+        }
+        if (item.type === "card") {
+          return (
+            <ChannelEntryCard
+              key={item.key}
+              kind={item.kind}
+              title={item.title}
+              body={item.body}
+            />
+          );
+        }
+        if (item.type === "pass_fold") {
+          return (
+            <div className="agent-channel-system" key={item.key}>
+              {item.count} passed
+            </div>
+          );
+        }
+        const receipts = placedReplies.byTurnKey.get(item.key) ?? [];
+        return (
+          <div key={item.key} className="agent-turn-with-receipts">
+            <AgentTurnFrame
+              name={speakerName(item.agentId)}
+              working={false}
+              color={speakerColor(item.agentId)}
+              error={item.error}
+              entry={item.entry}
+              isGroupStart={isGroupStart}
+            />
+            {receipts.map((event) => (
+              <ReplyReceipt
+                key={`reply-${event.message_id ?? event.payload.to}`}
+                fromName={agentName}
+                toName={event.payload.to}
+                status={deliveryStatus(event.message_id, "Delivered")}
+              />
+            ))}
+          </div>
+        );
+      })}
+
+      {historyLeftoverReceipts.map((event) => (
+        <ReplyReceipt
+          key={`reply-leftover-${event.message_id ?? event.payload.to}`}
+          fromName={agentName}
+          toName={event.payload.to}
+          status={deliveryStatus(event.message_id, "Delivered")}
+        />
+      ))}
+
+      {showPendingUser && pendingUserMessage && (
+        <div
+          className="agent-conversation-user-group pending"
+          data-group-start={takeSpeechGroup("user") || undefined}
+          data-role="user"
+          data-testid="pending-user-message"
+        >
+          <div className="message-row user-row">
+            <div className="user-msg">{pendingUserMessage}</div>
+          </div>
+          <div className="agent-pending-message-status">
+            <LoaderIcon className="animate-spin" size={12} /> {waitLabel || "Waiting for agent"}
+          </div>
+        </div>
+      )}
+
+      {extraPendingMessages.map((message) => (
+        <div
+          className="agent-conversation-user-group pending"
+          data-group-start={takeSpeechGroup("user") || undefined}
+          data-role="user"
+          data-testid="pending-user-message"
+          key={message.turn_id}
+        >
+          <div className="message-row user-row">
+            <div className="user-msg">{message.content}</div>
+          </div>
+          <div className="agent-pending-message-status">
+            <LoaderIcon className="animate-spin" size={12} /> {waitLabel || "Waiting for agent"}
+          </div>
+        </div>
+      ))}
+
+      {pendingInboundEvents.map((event) => {
+        const status = deliveryStatus(event.message_id, "Processed");
+        const sender = event.payload.from ? agentsByName.get(event.payload.from) : undefined;
+        takeSpeechGroup(`peer:${sender?.id || event.payload.from || "unknown"}`);
+        return (
+          <PeerMessageCard
+            key={`pending-${event.message_id}`}
+            senderName={event.payload.from || "Agent"}
+            senderColor={sender?.color}
+            content={event.payload.display_content || "Message received"}
+            kind={event.payload.kind === "reply" ? "reply" : "message"}
+            priority={Boolean(event.payload.priority)}
+            status={status || "Waiting for agent"}
+            pending
+          />
+        );
+      })}
+
+      {visibleFinishedLiveTurns.map((turn) => {
+        const isGroupStart = takeSpeechGroup(agentSpeechKey(turn.agentId));
+        return (
+          <div key={`finished-${turn.turnId}`} className="agent-turn-with-receipts">
+            <AgentTurnFrame
+              name={speakerName(turn.agentId)}
+              working={false}
+              color={speakerColor(turn.agentId)}
+              entry={liveTurnEntry(turn)}
+              isGroupStart={isGroupStart}
+            />
+          </div>
+        );
+      })}
+
+      {parallelLiveTurns.map((turn) => (
+        <div key={`parallel-${turn.turnId}`} className="agent-turn-with-receipts">
+          <AgentTurnFrame
+            name={speakerName(turn.agentId)}
+            working={!turn.endTime}
+            color={speakerColor(turn.agentId)}
+            entry={liveTurnEntry(turn)}
+            isGroupStart={takeSpeechGroup(agentSpeechKey(turn.agentId))}
+          />
+        </div>
+      ))}
+
+      {showLiveTurn && liveTurn && (
+        <div className="agent-turn-with-receipts">
+          <AgentTurnFrame
+            name={speakerName(liveTurn.agentId)}
+            working={!liveTurn.endTime}
+            color={speakerColor(liveTurn.agentId)}
+            entry={liveTurnEntry(liveTurn)}
+            isGroupStart={takeSpeechGroup(agentSpeechKey(liveTurn.agentId))}
+          />
+          {liveReplyReceipts.map((event) => (
+            <ReplyReceipt
+              key={`reply-live-${event.message_id ?? event.payload.to}`}
+              fromName={agentName}
+              toName={event.payload.to}
+              status={deliveryStatus(event.message_id, "Delivered")}
+            />
+          ))}
+        </div>
+      )}
+
+      {pendingApprovals.map((approval) => (
+        <ApprovalCard
+          key={`${approval.turn_id}:${approval.prompt_id}`}
+          approval={approval}
+          resolvingChoice={resolvingApprovals[`${approval.turn_id}:${approval.prompt_id}`]}
+          agentName={agentName}
+          onRespond={onRespondApproval}
+        />
+      ))}
+
+      {passFold && (
+        <div className="agent-channel-system">{passFold.count} passed</div>
+      )}
+
+      {runOutcome && (runOutcome.successful_post_ids.length > 0 || runOutcome.failed_agents.length > 0) && (
+        <div className="agent-channel-system">
+          {runOutcome.successful_post_ids.length} replies
+          {runOutcome.passed_agents.length ? ` · ${runOutcome.passed_agents.length} passed` : ""}
+          {runOutcome.failed_agents.length ? ` · ${runOutcome.failed_agents.length} failed` : ""}
+        </div>
+      )}
+
+      {queuedRuns.map((queued) => (
+        <div className="agent-channel-system" key={queued.run_id}>
+          Queued #{queued.queue_position + 1}
+          {queued.speaker_plan_snapshot?.agent_ids?.length
+            ? ` · ${queued.speaker_plan_snapshot.agent_ids.length} speakers`
+            : ""}
+        </div>
+      ))}
+
+      {waitReason === "run_failed" && (
+        <div className="agent-channel-system">
+          <button type="button" className="agent-retry-turn" onClick={onRetryInterrupted}>
+            Retry interrupted turn
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

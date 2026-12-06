@@ -194,7 +194,7 @@ impl TurnSummary {
         if let Some(rest) = trimmed.strip_prefix(ROLLING_SUMMARY_PREFIX) {
             return Some(parse_context_string(rest.trim()));
         }
-        if trimmed.starts_with("[Compressed turns") {
+        if trimmed.starts_with("[Compressed turns") || trimmed.starts_with("[Context summary of ") {
             // Best-effort: treat remaining body as free text notes.
             let body = trimmed.lines().skip(1).collect::<Vec<_>>().join("\n");
             if body.trim().is_empty() {
@@ -445,16 +445,156 @@ fn merge_unique_capped(a: &[String], b: &[String], cap: usize) -> Vec<String> {
     out
 }
 
-/// Find an existing RollingSummary message at the front of the model window.
+/// Assistant acknowledgement inserted before a single-turn RollingSummary to keep
+/// User -> Assistant -> User alternation valid across all providers.
+pub const COMPACT_STEPS_ACK: &str = "[Earlier working steps compacted]";
+/// Assistant acknowledgement inserted after a leading multi-turn RollingSummary when
+/// the kept suffix starts with a User message.
+pub const COMPACT_TURNS_ACK: &str = "[Earlier conversation summarized]";
+
+/// Whether a message is a compaction summary (`[RollingSummary]`, legacy
+/// `[Compressed turns…]`, or `[Context summary of …]`) regardless of role.
+pub fn is_rolling_summary_message(msg: &Message) -> bool {
+    msg.content.as_deref().is_some_and(|c| {
+        let trimmed = c.trim_start();
+        trimmed.starts_with(ROLLING_SUMMARY_PREFIX)
+            || trimmed.starts_with("[Compressed turns")
+            || trimmed.starts_with("[Context summary of ")
+    })
+}
+
+/// Whether a message is a synthetic assistant compaction acknowledgement.
+pub fn is_compact_ack_message(msg: &Message) -> bool {
+    msg.role == crate::types::Role::Assistant
+        && msg.tool_calls.as_ref().is_none_or(|c| c.is_empty())
+        && msg.content.as_deref().is_some_and(|c| {
+            let trimmed = c.trim();
+            trimmed == COMPACT_STEPS_ACK || trimmed == COMPACT_TURNS_ACK
+        })
+}
+
+/// Whether a message is a real `Role::User` turn (not a synthetic compaction summary).
+pub fn is_real_user_message(msg: &Message) -> bool {
+    msg.role == crate::types::Role::User && !is_rolling_summary_message(msg)
+}
+
+/// Locate an existing summary message in the leading prefix of the model window.
+pub fn find_rolling_summary_index(messages: &[Message]) -> Option<usize> {
+    messages
+        .iter()
+        .take(4)
+        .position(is_rolling_summary_message)
+}
+
+/// Find an existing RollingSummary message at the front of the model window
+/// (regardless of whether it is stored as `User` or legacy `Assistant`).
 pub fn find_rolling_summary(messages: &[Message]) -> Option<TurnSummary> {
-    messages.first().and_then(|m| {
-        if m.role != crate::types::Role::Assistant {
-            return None;
-        }
-        m.content
+    find_rolling_summary_index(messages).and_then(|idx| {
+        messages[idx]
+            .content
             .as_deref()
             .and_then(TurnSummary::parse_from_message)
     })
+}
+
+/// End index of any leading summary header (either `[User(summary), Assistant(ack)?]`
+/// in multi-turn mode, or `[User(task), Assistant(ack)?, User(summary)]` in single-turn mode).
+/// Returns `0` when no summary header is present.
+pub fn summary_prefix_end(messages: &[Message]) -> usize {
+    if messages.first().is_some_and(is_rolling_summary_message) {
+        if messages.get(1).is_some_and(is_compact_ack_message) {
+            2
+        } else {
+            1
+        }
+    } else if messages.first().is_some_and(is_real_user_message) {
+        if messages.get(1).is_some_and(is_compact_ack_message)
+            && messages.get(2).is_some_and(is_rolling_summary_message)
+        {
+            3
+        } else if messages.get(1).is_some_and(is_rolling_summary_message) {
+            2
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Partition `messages` into contiguous atomic ranges so every `Role::Assistant`
+/// with non-empty `tool_calls` stays paired with all immediately following
+/// `Role::Tool` messages.
+pub fn partition_atomic_groups(messages: &[Message]) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        let has_calls = messages[i].role == crate::types::Role::Assistant
+            && messages[i]
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty());
+        if has_calls {
+            let mut end = i + 1;
+            while end < messages.len() && messages[end].role == crate::types::Role::Tool {
+                end += 1;
+            }
+            groups.push(i..end);
+            i = end;
+        } else {
+            groups.push(i..(i + 1));
+            i += 1;
+        }
+    }
+    groups
+}
+
+/// Validate conversation message topology across OpenAI, Anthropic, and Gemini:
+/// (a) if non-empty, first message is `Role::User`,
+/// (b) no orphaned `Role::Tool` without preceding `Role::Assistant` with matching `tool_call_id`,
+/// (c) every `Assistant` `tool_calls` entry is immediately satisfied by `Role::Tool` results.
+pub fn is_valid_message_topology(messages: &[Message]) -> bool {
+    if messages.is_empty() {
+        return true;
+    }
+    if messages[0].role != crate::types::Role::User {
+        return false;
+    }
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
+        match msg.role {
+            crate::types::Role::Assistant => {
+                if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                    let mut remaining: Vec<&str> =
+                        calls.iter().map(|tc| tc.id.as_str()).collect();
+                    let mut j = i + 1;
+                    while j < messages.len() && messages[j].role == crate::types::Role::Tool {
+                        let Some(id) = messages[j].tool_call_id.as_deref() else {
+                            return false;
+                        };
+                        let Some(pos) = remaining.iter().position(|&expected| expected == id)
+                        else {
+                            return false;
+                        };
+                        remaining.remove(pos);
+                        j += 1;
+                    }
+                    if !remaining.is_empty() {
+                        return false;
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+            crate::types::Role::Tool => return false,
+            crate::types::Role::User | crate::types::Role::System => {
+                i += 1;
+            }
+        }
+    }
+    true
 }
 
 // ── Compression pipeline ─────────────────────────────────────────────
@@ -485,8 +625,37 @@ pub struct Compressor {
 fn active_turn_start(messages: &[Message]) -> usize {
     messages
         .iter()
-        .rposition(|message| message.role == crate::types::Role::User)
+        .rposition(is_real_user_message)
         .unwrap_or(messages.len())
+}
+
+/// Exclusive upper index for `snip_compact` / `dedup_compact`.
+///
+/// - When no real `User` exists (synthetic unit fixtures), covers all messages.
+/// - In multi-turn history, covers everything before the latest real `User` AND
+///   any tool groups inside the active turn older than `keep_recent_groups`.
+/// - In single-turn ReAct (`active_start == 0`), covers tool groups older than
+///   the most recent `keep_recent_groups` atomic groups.
+fn snip_dedup_end(messages: &[Message], keep_recent_groups: usize) -> usize {
+    let active_start = active_turn_start(messages);
+    if active_start == messages.len() {
+        return messages.len();
+    }
+    let body_start = if active_start == 0 {
+        summary_prefix_end(messages).max(1)
+    } else {
+        active_start + 1
+    };
+    if body_start >= messages.len() {
+        return active_start;
+    }
+    let groups = partition_atomic_groups(&messages[body_start..]);
+    if groups.len() > keep_recent_groups {
+        let protect_from = groups.len() - keep_recent_groups;
+        body_start + groups[protect_from].start
+    } else {
+        active_start
+    }
 }
 
 impl Default for Compressor {
@@ -515,8 +684,8 @@ impl Compressor {
     /// Returns the number of messages modified.
     pub fn snip_compact(&self, messages: &mut Vec<Message>) -> usize {
         let mut modified = 0;
-        let active_start = active_turn_start(messages);
-        for msg in messages.iter_mut().take(active_start) {
+        let limit = snip_dedup_end(messages, self.gradient_keep_recent);
+        for msg in messages.iter_mut().take(limit) {
             if msg.role == crate::types::Role::Tool
                 && let Some(ref content) = msg.content
                 && let Some(truncated) =
@@ -537,9 +706,9 @@ impl Compressor {
     pub fn dedup_compact(&self, messages: &mut Vec<Message>) -> usize {
         let mut deduped = 0;
         let mut seen: HashMap<String, (usize, String)> = HashMap::new(); // content_hash → (msg_index, tool_name)
-        let active_start = active_turn_start(messages);
+        let limit = snip_dedup_end(messages, self.gradient_keep_recent);
 
-        for i in 0..active_start {
+        for i in 0..limit {
             let (content, tool_name) = {
                 let msg = &messages[i];
                 if msg.role != crate::types::Role::Tool {
@@ -654,60 +823,19 @@ impl Compressor {
             return None;
         }
 
-        // Find the split point: each User message starts a new turn
-        let mut turn_boundaries = Vec::new();
-        for (i, msg) in messages.iter().enumerate() {
-            if msg.role == crate::types::Role::User {
-                turn_boundaries.push(i);
-            }
-        }
+        // Find the split point: each real User message starts a new turn.
+        let turn_boundaries: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, msg)| is_real_user_message(msg).then_some(i))
+            .collect();
 
         if turn_boundaries.len() <= num_turns_to_summarize {
             return None; // not enough turns
         }
 
         let split_idx = turn_boundaries[num_turns_to_summarize];
-        let old_slice = &messages[..split_idx];
-
-        // Build a text representation of old turns
-        let mut turns_text = String::new();
-        let mut turn_num = 0;
-        for msg in old_slice {
-            match msg.role {
-                crate::types::Role::User => {
-                    turn_num += 1;
-                    turns_text.push_str(&format!(
-                        "\n--- Turn {} (User) ---\n{}\n",
-                        turn_num,
-                        msg.content.as_deref().unwrap_or("")
-                    ));
-                }
-                crate::types::Role::Assistant => {
-                    if let Some(ref content) = msg.content {
-                        let visible = crate::hygiene::strip_thinking_in_content(content);
-                        if !visible.is_empty() {
-                            turns_text.push_str(&format!("[Assistant]: {}\n", visible));
-                        }
-                    }
-                    if let Some(ref calls) = msg.tool_calls {
-                        for call in calls {
-                            turns_text.push_str(&format!("[Tool call: {}]\n", call.function.name));
-                        }
-                    }
-                }
-                crate::types::Role::Tool => {
-                    let preview = msg
-                        .content
-                        .as_deref()
-                        .map(|c| truncate_preview(c, 300))
-                        .unwrap_or_default();
-                    let name = msg.name.as_deref().unwrap_or("unknown");
-                    turns_text.push_str(&format!("[Tool result: {}] {}\n", name, preview));
-                }
-                _ => {}
-            }
-        }
-
+        let turns_text = format_messages_for_summary(&messages[..split_idx]);
         let prompt = TurnSummary::prompt_for_llm(&turns_text);
 
         Some(SummarizeRequest {
@@ -716,6 +844,116 @@ impl Compressor {
             split_index: split_idx,
             prompt,
         })
+    }
+
+    /// Budget-based LLM summary preparation that works for BOTH multi-turn
+    /// conversations (selecting oldest real user turns) and single-user-turn
+    /// ReAct episodes (preserving `messages[0]` and selecting oldest atomic
+    /// tool groups) covering roughly `target_fraction` of conversation tokens.
+    pub fn prepare_summary_by_budget(
+        &self,
+        messages: &[Message],
+        target_fraction: f64,
+        msg_tokens: impl Fn(&Message) -> usize,
+    ) -> Option<SummarizeRequest> {
+        if messages.is_empty() {
+            return None;
+        }
+
+        let real_user_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| is_real_user_message(m).then_some(i))
+            .collect();
+
+        let total_tokens: usize = messages.iter().map(&msg_tokens).sum();
+        let target_tokens =
+            ((total_tokens as f64) * target_fraction.clamp(0.1, 0.8)).ceil().max(1.0) as usize;
+
+        if real_user_indices.len() >= 2 {
+            // Multi-turn mode: summarize oldest real user turns covering target_tokens,
+            // always keeping at least the latest real user turn untouched.
+            let mut prefix_tokens = vec![0usize; messages.len() + 1];
+            for (i, msg) in messages.iter().enumerate() {
+                prefix_tokens[i + 1] = prefix_tokens[i] + msg_tokens(msg);
+            }
+
+            let mut chosen_turn_count = real_user_indices.len() - 1;
+            for (k, &split_idx) in real_user_indices.iter().enumerate().skip(1) {
+                if prefix_tokens[split_idx] >= target_tokens {
+                    chosen_turn_count = k;
+                    break;
+                }
+            }
+            let split_idx = real_user_indices[chosen_turn_count];
+            let turns_text = format_messages_for_summary(&messages[..split_idx]);
+            let prompt = TurnSummary::prompt_for_llm(&turns_text);
+            return Some(SummarizeRequest {
+                turns_text,
+                turns_to_remove: chosen_turn_count,
+                split_index: split_idx,
+                prompt,
+            });
+        }
+
+        if real_user_indices.len() == 1 {
+            // Single-user-turn ReAct mode: preserve the real user task prompt and
+            // summarize older atomic tool groups covering ~target_tokens.
+            let user_idx = real_user_indices[0];
+            let body_start = if user_idx == 0 {
+                summary_prefix_end(messages).max(1)
+            } else {
+                user_idx + 1
+            };
+            if body_start >= messages.len() {
+                return None;
+            }
+            let groups = partition_atomic_groups(&messages[body_start..]);
+            if groups.len() <= 1 {
+                return None;
+            }
+            let preferred_keep = self.gradient_keep_recent.max(1);
+            let keep_groups = if groups.len() > preferred_keep {
+                preferred_keep
+            } else {
+                1
+            };
+            let max_end_group = groups.len() - keep_groups;
+            if max_end_group == 0 {
+                return None;
+            }
+
+            let mut cumulative = 0usize;
+            let mut chosen_groups = max_end_group;
+            for (idx, group) in groups.iter().enumerate().take(max_end_group) {
+                let group_tokens: usize = messages[(body_start + group.start)..(body_start + group.end)]
+                    .iter()
+                    .map(&msg_tokens)
+                    .sum();
+                cumulative += group_tokens;
+                if cumulative >= target_tokens {
+                    chosen_groups = idx + 1;
+                    break;
+                }
+            }
+            let split_idx = body_start + groups[chosen_groups - 1].end;
+            let mut turns_text = format!(
+                "\n--- Original Task (User) ---\n{}\n",
+                messages[user_idx].content.as_deref().unwrap_or("")
+            );
+            turns_text.push_str(&format_messages_for_summary(
+                &messages[body_start..split_idx],
+            ));
+            let prompt = TurnSummary::prompt_for_llm(&turns_text);
+            return Some(SummarizeRequest {
+                turns_text,
+                turns_to_remove: chosen_groups,
+                split_index: split_idx,
+                prompt,
+            });
+        }
+
+        None
     }
 
     /// Apply a summary delta returned by the LLM, merging into any existing
@@ -731,38 +969,70 @@ impl Compressor {
     }
 
     /// Like [`apply_summary`], merging an optional file ledger into the files block.
+    ///
+    /// Never inserts a bare `Role::Assistant` `[RollingSummary]` at index 0:
+    /// - Single-user-turn mode preserves `messages[0]` (the real User task) and places
+    ///   `Assistant(COMPACT_STEPS_ACK)` + `User(RollingSummary)` right after it.
+    /// - Multi-user-turn mode places `User(RollingSummary)` at index 0 (and inserts
+    ///   `Assistant(COMPACT_TURNS_ACK)` if the next message is `Role::User`).
     pub fn apply_summary_with_ledger(
         messages: &mut Vec<Message>,
         split_idx: usize,
         delta: &TurnSummary,
         ledger: Option<&crate::runtime::FileLedger>,
     ) -> String {
-        let prior = messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .and_then(TurnSummary::parse_from_message)
-            .unwrap_or_default();
-
+        let prior = find_rolling_summary(messages).unwrap_or_default();
         let merged = merge_summary(&prior, delta, ledger);
         let summary_text = merged.to_message_content();
 
-        messages.drain(..split_idx);
-        if messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .is_some_and(|c| {
-                c.starts_with(ROLLING_SUMMARY_PREFIX) || c.starts_with("[Compressed turns")
-            })
-        {
-            messages.remove(0);
-        }
-        messages.insert(0, Message::assistant(&summary_text));
-        crate::hygiene::strip_historical_thinking(messages);
+        let real_users: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| is_real_user_message(m).then_some(i))
+            .collect();
 
+        let safe_split = split_idx.min(messages.len());
+        if real_users.len() == 1 {
+            let user_idx = real_users[0];
+            let user_msg = messages[user_idx].clone();
+            let suffix_start = safe_split.max(user_idx + 1);
+            let mut kept: Vec<Message> = messages[suffix_start..]
+                .iter()
+                .skip_while(|m| {
+                    is_rolling_summary_message(m)
+                        || is_compact_ack_message(m)
+                        || m.role == crate::types::Role::Tool
+                })
+                .cloned()
+                .collect();
+            messages.clear();
+            messages.push(user_msg);
+            messages.push(Message::assistant(COMPACT_STEPS_ACK));
+            messages.push(Message::user(&summary_text));
+            messages.append(&mut kept);
+        } else {
+            messages.drain(..safe_split);
+            while messages.first().is_some_and(|m| {
+                is_rolling_summary_message(m)
+                    || is_compact_ack_message(m)
+                    || m.role == crate::types::Role::Tool
+            }) {
+                messages.remove(0);
+            }
+            messages.insert(0, Message::user(&summary_text));
+            if messages
+                .get(1)
+                .is_some_and(|m| m.role == crate::types::Role::User)
+            {
+                messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+            }
+        }
+
+        crate::hygiene::strip_historical_thinking(messages);
         summary_text
     }
 
-    /// Ensure a RollingSummary exists at the front and merge `ledger` into it
+    /// Ensure a RollingSummary exists and merge `ledger` into it
     /// without dropping conversation turns (used before chunked_drop).
     pub fn upsert_ledger_into_rolling_summary(
         messages: &mut Vec<Message>,
@@ -771,16 +1041,41 @@ impl Compressor {
         let prior = find_rolling_summary(messages).unwrap_or_default();
         let merged = merge_summary(&prior, &TurnSummary::default(), Some(ledger));
         let text = merged.to_message_content();
-        if messages
-            .first()
-            .and_then(|m| m.content.as_deref())
-            .is_some_and(|c| {
-                c.starts_with(ROLLING_SUMMARY_PREFIX) || c.starts_with("[Compressed turns")
-            })
-        {
-            messages[0] = Message::assistant(&text);
+
+        if let Some(idx) = find_rolling_summary_index(messages) {
+            if idx == 0 {
+                messages[0] = Message::user(&text);
+                if messages
+                    .get(1)
+                    .is_some_and(|m| m.role == crate::types::Role::User)
+                {
+                    messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+                }
+            } else if idx == 1 && messages[0].role == crate::types::Role::User {
+                messages[1] = Message::assistant(COMPACT_STEPS_ACK);
+                messages.insert(2, Message::user(&text));
+            } else {
+                messages[idx] = Message::user(&text);
+            }
+            return text;
+        }
+
+        let real_users: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| is_real_user_message(m).then_some(i))
+            .collect();
+
+        if messages.is_empty() {
+            messages.push(Message::user(&text));
+        } else if real_users.len() == 1 && messages[0].role == crate::types::Role::User {
+            messages.insert(1, Message::assistant(COMPACT_STEPS_ACK));
+            messages.insert(2, Message::user(&text));
+        } else if messages[0].role == crate::types::Role::User {
+            messages.insert(0, Message::user(&text));
+            messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
         } else {
-            messages.insert(0, Message::assistant(&text));
+            messages.insert(0, Message::user(&text));
         }
         text
     }
@@ -857,6 +1152,50 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     }
     let end = text.floor_char_boundary(max_chars);
     format!("{}...", &text[..end])
+}
+
+fn format_messages_for_summary(messages: &[Message]) -> String {
+    let mut turns_text = String::new();
+    let mut turn_num = 0;
+    for msg in messages {
+        if is_compact_ack_message(msg) || is_rolling_summary_message(msg) {
+            continue;
+        }
+        match msg.role {
+            crate::types::Role::User => {
+                turn_num += 1;
+                turns_text.push_str(&format!(
+                    "\n--- Turn {} (User) ---\n{}\n",
+                    turn_num,
+                    msg.content.as_deref().unwrap_or("")
+                ));
+            }
+            crate::types::Role::Assistant => {
+                if let Some(ref content) = msg.content {
+                    let visible = crate::hygiene::strip_thinking_in_content(content);
+                    if !visible.is_empty() {
+                        turns_text.push_str(&format!("[Assistant]: {}\n", visible));
+                    }
+                }
+                if let Some(ref calls) = msg.tool_calls {
+                    for call in calls {
+                        turns_text.push_str(&format!("[Tool call: {}]\n", call.function.name));
+                    }
+                }
+            }
+            crate::types::Role::Tool => {
+                let preview = msg
+                    .content
+                    .as_deref()
+                    .map(|c| truncate_preview(c, 300))
+                    .unwrap_or_default();
+                let name = msg.name.as_deref().unwrap_or("unknown");
+                turns_text.push_str(&format!("[Tool result: {}] {}\n", name, preview));
+            }
+            _ => {}
+        }
+    }
+    turns_text
 }
 
 /// Request for LLM-based summarization.
@@ -1082,10 +1421,13 @@ mod tests {
         };
 
         let text = Compressor::apply_summary(&mut msgs, 2, &summary, 1);
-        assert_eq!(msgs.len(), 3); // summary + task2 + done2
-        assert_eq!(msgs[0].role, crate::types::Role::Assistant);
+        assert_eq!(msgs.len(), 4); // User(summary) + Assistant(ack) + User(task2) + done2
+        assert_eq!(msgs[0].role, crate::types::Role::User);
+        assert_eq!(msgs[1].role, crate::types::Role::Assistant);
+        assert_eq!(msgs[2].role, crate::types::Role::User);
+        assert!(is_valid_message_topology(&msgs));
         assert_eq!(
-            msgs[2]
+            msgs[3]
                 .reasoning
                 .as_ref()
                 .and_then(|reasoning| reasoning.encrypted_content.as_deref()),
@@ -1261,5 +1603,154 @@ mod tests {
         assert!(s.decisions.len() <= MAX_DECISIONS);
         assert!(s.facts.len() <= MAX_FACTS);
         assert!(s.decisions.contains(&"d2".into()));
+    }
+
+    #[test]
+    fn partition_atomic_groups_keeps_parallel_tool_calls_together() {
+        let mut assistant = make_tool_call_msg("c1", "read_file", "{}");
+        assistant.tool_calls.as_mut().unwrap().push(ToolCall {
+            id: "c2".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "grep".into(),
+                arguments: "{}".into(),
+            },
+        });
+        let msgs = vec![
+            Message::user("task"),
+            assistant,
+            make_tool_result("c1", "read_file", "a"),
+            make_tool_result("c2", "grep", "b"),
+            Message::assistant("done"),
+        ];
+        let groups = partition_atomic_groups(&msgs);
+        assert_eq!(groups, vec![0..1, 1..4, 4..5]);
+        assert!(is_valid_message_topology(&msgs));
+    }
+
+    #[test]
+    fn is_valid_message_topology_rejects_invalid_sequences() {
+        assert!(is_valid_message_topology(&[]));
+        assert!(!is_valid_message_topology(&[Message::assistant("summary")]));
+        assert!(!is_valid_message_topology(&[
+            Message::user("hi"),
+            make_tool_result("c1", "exec", "orphan"),
+        ]));
+        assert!(!is_valid_message_topology(&[
+            Message::user("hi"),
+            make_tool_call_msg("c1", "exec", "{}"),
+            Message::user("interrupted before tool result"),
+        ]));
+        assert!(!is_valid_message_topology(&[
+            Message::user("hi"),
+            make_tool_call_msg("c1", "exec", "{}"),
+            make_tool_result("wrong_id", "exec", "mismatch"),
+        ]));
+    }
+
+    #[test]
+    fn single_turn_react_snip_and_dedup_compact_older_steps_only() {
+        let comp = Compressor::default();
+        let mut msgs = vec![Message::user("single 12-step task")];
+        let dup_body = "identical read output ".repeat(5);
+        let big_body = "x".repeat(crate::hygiene::policy::INCIDENTAL_MAX_CHARS + 500);
+        for i in 0..12 {
+            let id = format!("call_{i}");
+            msgs.push(make_tool_call_msg(&id, "exec", "{}"));
+            let body = if i == 0 {
+                big_body.clone()
+            } else if i < 4 {
+                dup_body.clone()
+            } else {
+                format!("step-{i}-unique")
+            };
+            msgs.push(make_tool_result(&id, "exec", &body));
+        }
+
+        let snipped = comp.snip_compact(&mut msgs);
+        let deduped = comp.dedup_compact(&mut msgs);
+        assert_eq!(snipped, 1);
+        assert_eq!(deduped, 2); // call_2 and call_3 deduped against call_1
+        // Most recent 6 atomic groups (call_6..call_11) untouched
+        for i in 6..12 {
+            assert_eq!(
+                msgs[1 + i * 2 + 1].content.as_deref(),
+                Some(format!("step-{i}-unique").as_str())
+            );
+        }
+        assert!(is_valid_message_topology(&msgs));
+    }
+
+    #[test]
+    fn prepare_summary_by_budget_works_on_multi_turn_tool_heavy_and_single_turn_react() {
+        let comp = Compressor::default();
+
+        // Regression: 3 User turns + 30 tool messages (36 total msgs).
+        // Old num_turns = 36 * 2 / 5 = 14 > 3 returned None!
+        let mut multi = Vec::new();
+        for u in 0..3 {
+            multi.push(Message::user(&format!("turn {u}")));
+            for s in 0..5 {
+                let id = format!("u{u}_s{s}");
+                multi.push(make_tool_call_msg(&id, "read_file", "{}"));
+                multi.push(make_tool_result(&id, "read_file", &"z".repeat(400)));
+            }
+        }
+        let multi_req = comp
+            .prepare_summary_by_budget(&multi, 0.45, |m| {
+                m.content.as_ref().map_or(10, |c| c.len() / 4 + 10)
+            })
+            .expect("multi-turn tool-heavy must summarize");
+        assert!(multi_req.split_index < multi.len());
+        assert_eq!(multi[multi_req.split_index].role, Role::User);
+
+        // Single-turn 20-step ReAct: preserves original User task and summarizes older groups.
+        let mut single = vec![Message::user("original single task")];
+        for i in 0..20 {
+            let id = format!("s_{i}");
+            single.push(make_tool_call_msg(&id, "exec", "{}"));
+            single.push(make_tool_result(&id, "exec", &"y".repeat(400)));
+        }
+        let single_req = comp
+            .prepare_summary_by_budget(&single, 0.45, |m| {
+                m.content.as_ref().map_or(10, |c| c.len() / 4 + 10)
+            })
+            .expect("single-turn tool-heavy must summarize");
+        assert!(single_req.split_index > 1);
+        assert!(single_req.turns_text.contains("original single task"));
+
+        let delta = TurnSummary {
+            decisions: vec!["use atomic groups".into()],
+            ..Default::default()
+        };
+        Compressor::apply_summary_with_ledger(&mut single, single_req.split_index, &delta, None);
+        assert_eq!(single[0].role, Role::User);
+        assert_eq!(single[0].content.as_deref(), Some("original single task"));
+        assert_eq!(single[1].role, Role::Assistant);
+        assert_eq!(single[1].content.as_deref(), Some(COMPACT_STEPS_ACK));
+        assert_eq!(single[2].role, Role::User);
+        assert!(single[2].content.as_deref().unwrap().contains(ROLLING_SUMMARY_PREFIX));
+        assert!(is_valid_message_topology(&single));
+
+        // Second compaction on the already-compacted single-turn window still preserves [0]!
+        for i in 20..35 {
+            let id = format!("s_{i}");
+            single.push(make_tool_call_msg(&id, "exec", "{}"));
+            single.push(make_tool_result(&id, "exec", &"w".repeat(400)));
+        }
+        let second_req = comp
+            .prepare_summary_by_budget(&single, 0.45, |m| {
+                m.content.as_ref().map_or(10, |c| c.len() / 4 + 10)
+            })
+            .expect("second single-turn summary must succeed");
+        let delta2 = TurnSummary {
+            facts: vec!["second wave".into()],
+            ..Default::default()
+        };
+        Compressor::apply_summary_with_ledger(&mut single, second_req.split_index, &delta2, None);
+        assert_eq!(single[0].content.as_deref(), Some("original single task"));
+        assert!(find_rolling_summary(&single).unwrap().decisions.contains(&"use atomic groups".to_string()));
+        assert!(find_rolling_summary(&single).unwrap().facts.contains(&"second wave".to_string()));
+        assert!(is_valid_message_topology(&single));
     }
 }

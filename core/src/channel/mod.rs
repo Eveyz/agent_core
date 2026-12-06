@@ -4,18 +4,26 @@
 //! working. Direct Chat is a Channel with one membership; Team has more.
 
 mod coordinate;
+mod driver;
 mod projection;
 mod room;
 mod speakers;
 mod store;
+mod tools;
+mod workspace_lease;
 
 pub use coordinate::{
     COLLABORATION_CONTRACT, ClassifiedIntent, CoordinationDecision, CoordinationInput,
-    IntentClassifier, MemberProfile, ModelIntentClassifier, coordinate, coordinate_with,
-    infer_roles, parse_classified_intent,
+    IntentClassifier, MemberProfile, ModelIntentClassifier, ROOM_TALK_CONTRACT, coordinate,
+    coordinate_with, coordinate_with_history, coordinator_model_key, infer_roles,
+    parse_classified_intent,
+};
+pub use driver::{
+    ChannelDriver, ChannelEventSink, NoopChannelEventSink, TurnEventRegistration,
 };
 pub use projection::{
     AgentTurnContext, ChannelContext, ProjectedTurnInput, RunContext, causal_entries, project,
+    project_enriched,
 };
 pub use room::{
     AgentTurnKind, AgentTurnLedger, AgentTurnStatus, ChannelCommand, ChannelListItem,
@@ -24,13 +32,21 @@ pub use room::{
     RunView, SpeakerOutput, SystemClock,
 };
 pub use speakers::{
-    AgentTurnAssignment, ChannelRunMode, PriorSpeaker, SpeakerPlan, TurnOutcome,
-    group_room_orchestration, group_room_orchestration_with_prior, is_silent_reply,
-    parse_turn_outcome, resolve_run_mode, sequential_review_orchestration, speaker_assignment,
-    speaker_plan, speaker_plan_classified, speaker_plan_with, text_addresses_all,
-    visible_turn_text,
+    AgentTurnAssignment, ChannelRunMode, DISCUSSION_MAX_ROUNDS, PriorSpeaker, SpeakerPlan,
+    TurnOutcome, dynamic_round_brief, group_room_orchestration,
+    group_room_orchestration_with_prior, is_silent_reply, mentioned_member_ids,
+    order_round_speakers, parse_turn_outcome, resolve_responders, resolve_run_mode,
+    sequential_review_orchestration, speaker_assignment, speaker_plan, speaker_plan_classified,
+    speaker_plan_classified_with_history, speaker_plan_with, static_channel_orchestration,
+    strip_outcome_from_messages, text_addresses_all, visible_turn_text,
 };
 pub use store::ChannelStore;
+pub use tools::{
+    ChannelToolContext, ChannelTurnSignals, HandoffRequest, register_channel_tools,
+};
+pub use workspace_lease::{
+    WorkspaceAccess, WorkspaceLease, WorkspaceLeaseManager, access_for_agent,
+};
 
 /// Defaults for one ChannelRun. The workspace lease must not use a tighter cap.
 pub const CHANNEL_RUN_MAX_MESSAGES: u32 = 32;
@@ -339,6 +355,94 @@ pub struct CreateChannel {
     pub agent_ids: Vec<String>,
     #[serde(default)]
     pub lead_agent_id: String,
+}
+
+/// Shared Channel Room Board (Grok-Bots style shared working state across all agents).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RoomBoard {
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    #[serde(default)]
+    pub open_questions: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub updated_by: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl RoomBoard {
+    pub fn is_empty(&self) -> bool {
+        self.goal.trim().is_empty()
+            && self.status.trim().is_empty()
+            && self.decisions.is_empty()
+            && self.open_questions.is_empty()
+            && self.notes.is_empty()
+            && self.artifacts.is_empty()
+    }
+
+    pub fn render_markdown(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.goal.trim().is_empty() {
+            lines.push(format!("- Goal: {}", self.goal.trim()));
+        }
+        if !self.status.trim().is_empty() {
+            lines.push(format!("- Status: {}", self.status.trim()));
+        }
+        if !self.decisions.is_empty() {
+            lines.push(format!("- Decisions: {}", self.decisions.join("; ")));
+        }
+        if !self.open_questions.is_empty() {
+            lines.push(format!(
+                "- Open questions: {}",
+                self.open_questions.join("; ")
+            ));
+        }
+        if !self.notes.is_empty() {
+            lines.push(format!("- Notes: {}", self.notes.join("; ")));
+        }
+        if !self.artifacts.is_empty() {
+            lines.push(format!("- Artifacts: {}", self.artifacts.join(", ")));
+        }
+        if !self.updated_by.trim().is_empty() {
+            lines.push(format!("(Last updated by {})", self.updated_by.trim()));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Execution workspace binding mode for a Channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelWorkspaceMode {
+    /// Dedicated per-channel scratch directory under `~/.agverse/channels/<id>/workspace`.
+    #[default]
+    Isolated,
+    /// Directly bind to the linked project's canonical root directory (protected by `WorkspaceLeaseManager`).
+    Project,
+}
+
+impl ChannelWorkspaceMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::Project => "project",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "project" => Self::Project,
+            _ => Self::Isolated,
+        }
+    }
 }
 
 #[cfg(test)]

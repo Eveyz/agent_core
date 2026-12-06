@@ -85,12 +85,42 @@ impl RecallMemory {
         content: &str,
         importance: Option<f32>,
     ) -> Result<String> {
+        self.store_with_embedding(session_id, role, content, importance, None)
+    }
+
+    /// Store a memory using an optional precomputed embedding vector.
+    pub fn store_with_embedding(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        importance: Option<f32>,
+        precomputed_embedding: Option<&[f32]>,
+    ) -> Result<String> {
+        self.store_returning_embedding(session_id, role, content, importance, precomputed_embedding)
+            .map(|(id, _)| id)
+    }
+
+    pub(crate) fn store_returning_embedding(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        importance: Option<f32>,
+        precomputed_embedding: Option<&[f32]>,
+    ) -> Result<(String, Vec<f32>)> {
         let id = uuid::Uuid::new_v4().to_string();
-        let embedding_bytes = if let Some(ref model) = self.embedding_model {
-            let embedding = model.embed_single(content)?;
-            embedding_to_bytes(&embedding)
-        } else {
+        let embedding = match precomputed_embedding {
+            Some(emb) if !emb.is_empty() => emb.to_vec(),
+            _ => match self.embedding_model {
+                Some(ref model) => model.embed_single(content)?,
+                None => Vec::new(),
+            },
+        };
+        let embedding_bytes = if embedding.is_empty() {
             Vec::new()
+        } else {
+            embedding_to_bytes(&embedding)
         };
         let now = Utc::now().to_rfc3339();
 
@@ -120,7 +150,7 @@ impl RecallMemory {
         .context("failed to store recall memory")?;
         tx.commit()?;
 
-        Ok(id)
+        Ok((id, embedding))
     }
 
     /// Legacy compatibility: store with raw importance float.

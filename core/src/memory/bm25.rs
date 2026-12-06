@@ -8,19 +8,27 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use tantivy::{
-    Index, IndexWriter, TantivyDocument, collector::TopDocs, doc, query::QueryParser, schema::*,
+    Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, collector::TopDocs, doc,
+    query::QueryParser, schema::*,
 };
+
+const BM25_AUTO_COMMIT_THRESHOLD: usize = 64;
 
 /// In-memory BM25 search index wrapping tantivy.
 pub struct BM25Index {
     index: Index,
+    #[allow(dead_code)]
     schema: Schema,
     content_field: Field,
     id_field: Field,
     writer: Arc<Mutex<IndexWriter>>,
+    reader: IndexReader,
+    dirty: AtomicBool,
+    pending_writes: AtomicUsize,
 }
 
 impl BM25Index {
@@ -37,6 +45,11 @@ impl BM25Index {
                 .writer(50_000_000)
                 .context("failed to create tantivy writer")?,
         ));
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .context("failed to create tantivy reader")?;
 
         Ok(Self {
             index,
@@ -44,6 +57,9 @@ impl BM25Index {
             content_field,
             id_field,
             writer,
+            reader,
+            dirty: AtomicBool::new(false),
+            pending_writes: AtomicUsize::new(0),
         })
     }
 
@@ -62,36 +78,77 @@ impl BM25Index {
         }
         writer.commit()?;
         drop(writer);
+        this.reader
+            .reload()
+            .context("failed to reload tantivy reader")?;
         Ok(this)
     }
 
-    /// Add a single document to the index.
+    /// Add a single document to the index without forcing an immediate segment commit.
     pub fn insert(&self, id: &str, content: &str) -> Result<()> {
         let mut writer = self.writer.lock();
         writer.add_document(
             doc!(self.id_field => id.to_string(), self.content_field => content.to_string()),
         )?;
-        writer.commit()?;
+        self.dirty.store(true, Ordering::Release);
+        let pending = self.pending_writes.fetch_add(1, Ordering::AcqRel) + 1;
+        if pending >= BM25_AUTO_COMMIT_THRESHOLD {
+            writer.commit()?;
+            self.pending_writes.store(0, Ordering::Release);
+            self.dirty.store(false, Ordering::Release);
+            drop(writer);
+            self.reader
+                .reload()
+                .context("failed to reload tantivy reader")?;
+        }
         Ok(())
     }
 
-    /// Remove a document from the index by id.
+    /// Remove a document from the index by id without forcing an immediate segment commit.
     pub fn delete(&self, id: &str) -> Result<()> {
         let mut writer = self.writer.lock();
         let term = tantivy::Term::from_field_text(self.id_field, id);
         writer.delete_term(term);
+        self.dirty.store(true, Ordering::Release);
+        let pending = self.pending_writes.fetch_add(1, Ordering::AcqRel) + 1;
+        if pending >= BM25_AUTO_COMMIT_THRESHOLD {
+            writer.commit()?;
+            self.pending_writes.store(0, Ordering::Release);
+            self.dirty.store(false, Ordering::Release);
+            drop(writer);
+            self.reader
+                .reload()
+                .context("failed to reload tantivy reader")?;
+        }
+        Ok(())
+    }
+
+    /// Flush any pending buffered inserts/deletes and reload the reader.
+    pub fn commit(&self) -> Result<()> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut writer = self.writer.lock();
+        if !self.dirty.load(Ordering::Acquire) {
+            return Ok(());
+        }
         writer.commit()?;
+        self.pending_writes.store(0, Ordering::Release);
+        self.dirty.store(false, Ordering::Release);
+        drop(writer);
+        self.reader
+            .reload()
+            .context("failed to reload tantivy reader")?;
         Ok(())
     }
 
     /// Search for the top_k documents matching the query.
     /// Returns a list of ids in descending relevance order.
     pub fn search(&self, query: &str, top_k: usize) -> Result<Vec<String>> {
-        let reader = self
-            .index
-            .reader()
-            .context("failed to get tantivy reader")?;
-        let searcher = reader.searcher();
+        if self.dirty.load(Ordering::Acquire) {
+            self.commit()?;
+        }
+        let searcher = self.reader.searcher();
         let query_parser = QueryParser::for_index(&self.index, vec![self.content_field]);
         let query = query_parser
             .parse_query(query)
@@ -118,5 +175,28 @@ impl BM25Index {
     /// `root_dir` is for tantivy's mmap directory — unused since we use in-RAM index.
     pub fn rebuild(_dir: &Path, records: &[(String, String)]) -> Result<Self> {
         Self::from_records(records)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_inserts_and_deletes_flush_on_search_and_commit() {
+        let index = BM25Index::new().unwrap();
+        index.insert("doc-1", "rust async tokio runtime").unwrap();
+        index.insert("doc-2", "python pandas dataframe").unwrap();
+        assert!(index.dirty.load(Ordering::Acquire));
+
+        let hits = index.search("tokio", 5).unwrap();
+        assert_eq!(hits, vec!["doc-1".to_string()]);
+        assert!(!index.dirty.load(Ordering::Acquire));
+
+        index.delete("doc-1").unwrap();
+        assert!(index.dirty.load(Ordering::Acquire));
+        index.commit().unwrap();
+        assert!(!index.dirty.load(Ordering::Acquire));
+        assert!(index.search("tokio", 5).unwrap().is_empty());
     }
 }

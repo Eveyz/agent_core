@@ -13,38 +13,51 @@ export function AgentTurnFrame({
   entry,
   color,
   error,
+  isGroupStart = true,
 }: {
   name: string;
   working: boolean;
   entry: ChatEntry;
   color?: string;
   error?: string;
+  isGroupStart?: boolean;
 }) {
   return (
-    <div className={`agent-assistant-turn${error ? " has-error" : ""}`}>
+    <div
+      className={`agent-assistant-turn${error ? " has-error" : ""}${isGroupStart ? "" : " continued"}`}
+      data-group-start={isGroupStart || undefined}
+      data-role="assistant"
+      style={{ "--current-agent-color": color || "var(--accent)" } as React.CSSProperties}
+    >
       <div
         className={`agent-turn-avatar${working ? " working" : ""}`}
-        style={{ "--current-agent-color": color || "var(--accent)" } as React.CSSProperties}
+        aria-hidden={!isGroupStart && !working}
       >
-        <BotIcon size={14} />
-        {working && <span className="agent-presence-dot working" />}
+        {(isGroupStart || working) ? (
+          <>
+            <BotIcon size={14} />
+            {working && <span className="agent-presence-dot working" />}
+          </>
+        ) : null}
       </div>
       <div className="agent-turn-content">
-        <div className="agent-turn-meta">
-          <div className="agent-turn-author">{name}</div>
-          {working && (
-            <div className="agent-turn-status" data-testid="agent-turn-status">
-              Working
-              {entry.startTime ? (
-                <>
-                  <span aria-hidden="true"> · </span>
-                  <ElapsedTime startTime={entry.startTime} endTime={entry.endTime} />
-                </>
-              ) : null}
-            </div>
-          )}
-          {error && <div className="agent-turn-error">{error}</div>}
-        </div>
+        {(isGroupStart || working || error) ? (
+          <div className="agent-turn-meta">
+            {isGroupStart ? <div className="agent-turn-author">{name}</div> : null}
+            {working && (
+              <div className="agent-turn-status" data-testid="agent-turn-status">
+                Working
+                {entry.startTime ? (
+                  <>
+                    <span aria-hidden="true"> · </span>
+                    <ElapsedTime startTime={entry.startTime} endTime={entry.endTime} />
+                  </>
+                ) : null}
+              </div>
+            )}
+            {error && <div className="agent-turn-error">{error}</div>}
+          </div>
+        ) : null}
         {(entry.blocks?.length ?? 0) > 0 && (
           <AgentTurnUI entry={entry} variant="conversation" />
         )}

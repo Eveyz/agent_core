@@ -7,7 +7,7 @@ use super::room::{
     ChannelCommand, ChannelRoom, CommandOutcome, FakeExecutor, ListScope, ObserveCursor,
     SpeakerOutput,
 };
-use super::{AgentTurnStatus, ChannelEntryType, ChannelRunStatus, USER_AUTHOR};
+use super::{AgentTurnKind, AgentTurnStatus, ChannelEntryType, ChannelRunStatus, USER_AUTHOR};
 
 fn room_with_agents() -> (tempfile::TempDir, ChannelRoom, Arc<FakeExecutor>) {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -231,17 +231,24 @@ fn later_queued_user_post_is_not_in_prior_run_projection() {
         .join("\n");
     assert!(blob.contains("done A"), "{blob}");
     assert!(
-        projected.trusted_system_context.contains("B") || blob.contains("User:\nB"),
-        "run B goal missing:\n{}\n{blob}",
-        projected.trusted_system_context
+        projected.trailing_turn_context.contains("B")
+            || projected.trusted_system_context.contains("B")
+            || blob.contains("User:\nB"),
+        "run B goal missing:\n{}\n{}\n{blob}",
+        projected.trusted_system_context,
+        projected.trailing_turn_context
     );
     assert!(
         !blob.contains("User:\nC")
             && !projected
                 .trusted_system_context
+                .contains("Current run goal: C")
+            && !projected
+                .trailing_turn_context
                 .contains("Current run goal: C"),
-        "later queued C leaked into B projection:\n{}\n{blob}",
-        projected.trusted_system_context
+        "later queued C leaked into B projection:\n{}\n{}\n{blob}",
+        projected.trusted_system_context,
+        projected.trailing_turn_context
     );
 }
 
@@ -996,4 +1003,647 @@ fn reviewer_changes_request_queues_the_implementer_again() {
         "{:?}",
         coder_turns[1].status
     );
+}
+
+#[test]
+fn speaker_post_hides_the_trailing_outcome_token() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "@coder write a demo".into(),
+            mentions: vec!["coder".into()],
+            idempotency_key: "hide-token".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    room.finish_speaker(
+        &run_id,
+        "coder",
+        SpeakerOutput::Reply {
+            text: "I'll wait for a decision.\nCOMPLETED".into(),
+            messages: vec![crate::types::Message::assistant(
+                "I'll wait for a decision.\nCOMPLETED",
+            )],
+        },
+    )
+    .unwrap();
+    let post = room
+        .store()
+        .entries(&channel_id)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|entry| entry.entry_type == ChannelEntryType::AgentPost && entry.author == "coder")
+        .expect("coder post");
+    assert_eq!(
+        post.payload.get("text").and_then(|value| value.as_str()),
+        Some("I'll wait for a decision.")
+    );
+    let stored = post
+        .payload
+        .get("messages")
+        .and_then(|value| value.as_array())
+        .expect("messages");
+    assert_eq!(
+        stored[0].get("content").and_then(|value| value.as_str()),
+        Some("I'll wait for a decision.")
+    );
+}
+
+#[test]
+fn agent_at_mention_queues_that_member_for_a_turn() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "@coder write a demo".into(),
+            mentions: vec!["coder".into()],
+            idempotency_key: "mention-handoff".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    let before = room.turns(&run_id).unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].agent_id, "coder");
+    room.finish_speaker(
+        &run_id,
+        "coder",
+        SpeakerOutput::reply("@reviewer please review this\nCOMPLETED"),
+    )
+    .unwrap();
+    let turns = room.turns(&run_id).unwrap();
+    let reviewer = turns
+        .iter()
+        .find(|turn| turn.agent_id == "reviewer")
+        .expect("reviewer turn");
+    assert!(
+        matches!(
+            reviewer.status,
+            AgentTurnStatus::Queued | AgentTurnStatus::Running
+        ),
+        "{:?}",
+        reviewer.status
+    );
+    assert_eq!(reviewer.kind, AgentTurnKind::Optional);
+}
+
+#[test]
+fn discussion_room_lets_the_first_speaker_pass() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    room.command(ChannelCommand::UpdateSettings {
+        channel_id: channel_id.clone(),
+        title: None,
+        instructions: Some("群聊".into()),
+    })
+    .unwrap();
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "hello everyone".into(),
+            mentions: Vec::new(),
+            idempotency_key: "room-hello".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    let turns = room.turns(&run_id).unwrap();
+    assert_eq!(turns.len(), 2);
+    assert!(
+        turns
+            .iter()
+            .all(|turn| turn.kind == AgentTurnKind::Optional)
+    );
+    room.finish_speaker(&run_id, "coder", SpeakerOutput::Pass)
+        .unwrap();
+    let after = room.turns(&run_id).unwrap();
+    assert_eq!(after[0].status, AgentTurnStatus::Passed);
+    assert!(matches!(
+        after[1].status,
+        AgentTurnStatus::Queued | AgentTurnStatus::Running
+    ));
+}
+
+#[test]
+fn discussion_agent_mention_opens_another_round_after_the_wave() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    room.command(ChannelCommand::UpdateSettings {
+        channel_id: channel_id.clone(),
+        title: None,
+        instructions: Some("群聊".into()),
+    })
+    .unwrap();
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "hello everyone".into(),
+            mentions: Vec::new(),
+            idempotency_key: "room-round".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    room.finish_speaker(
+        &run_id,
+        "coder",
+        SpeakerOutput::reply("@reviewer please look"),
+    )
+    .unwrap();
+    room.finish_speaker(&run_id, "reviewer", SpeakerOutput::Pass)
+        .unwrap();
+    let turns = room.turns(&run_id).unwrap();
+    let extra = turns
+        .iter()
+        .filter(|turn| turn.agent_id == "reviewer")
+        .count();
+    assert!(
+        extra >= 2,
+        "reviewer should be invited again after being @-named; got {turns:?}"
+    );
+}
+
+#[test]
+fn record_speaker_post_and_terminal_transitions_prune_live_turns() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "implement and review".into(),
+            mentions: Vec::new(),
+            idempotency_key: "prune-live".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+
+    room.set_live_turn(
+        &channel_id,
+        super::room::LiveTurn {
+            turn_id: "live-coder".into(),
+            agent_id: "coder".into(),
+            overlay_revision: 0,
+            blocks: vec![serde_json::json!({"text": "coding..."})],
+        },
+    );
+    room.set_live_turn(
+        &channel_id,
+        super::room::LiveTurn {
+            turn_id: "live-reviewer".into(),
+            agent_id: "reviewer".into(),
+            overlay_revision: 0,
+            blocks: vec![serde_json::json!({"text": "standing by..."})],
+        },
+    );
+
+    room.finish_speaker(&run_id, "coder", SpeakerOutput::reply("implemented"))
+        .unwrap();
+    let mid = room.snapshot(&channel_id).unwrap();
+    assert_eq!(mid.live_turns.len(), 1);
+    assert_eq!(mid.live_turns[0].agent_id, "reviewer");
+
+    room.finish_speaker(&run_id, "reviewer", SpeakerOutput::Pass)
+        .unwrap();
+    let after = room.snapshot(&channel_id).unwrap();
+    assert!(after.live_turns.is_empty());
+
+    let delta = room
+        .observe(
+            &channel_id,
+            ObserveCursor {
+                entry_sequence: 0,
+                overlay_revision: 1,
+            },
+        )
+        .unwrap();
+    assert!(delta.live_turns.is_empty());
+    assert!(delta.cursor.overlay_revision > 2);
+}
+
+#[test]
+fn update_turn_only_completes_active_turn_not_queued_followup() {
+    let (dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "start".into(),
+            mentions: Vec::new(),
+            idempotency_key: "scoped-update-turn".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    // Insert a second queued turn for coder while coder already has an active running turn.
+    let db_path = dir.path().join("test.db");
+    let storage = Storage::new(db_path.to_str().expect("path")).expect("storage");
+    storage
+        .conn()
+        .execute(
+            "INSERT INTO channel_agent_turns
+             (id, run_id, agent_id, ordinal, required, status, started_at, completed_at, agent_post_id, error)
+             VALUES (?1, ?2, 'coder', 99, 1, 'queued', NULL, NULL, NULL, '')",
+            rusqlite::params!["followup-coder", run_id],
+        )
+        .unwrap();
+
+    room.finish_speaker(&run_id, "coder", SpeakerOutput::reply("round 1 done"))
+        .unwrap();
+    let turns = room.turns(&run_id).unwrap();
+    let followup = turns
+        .iter()
+        .find(|t| t.id == "followup-coder")
+        .expect("followup turn should exist");
+    assert_eq!(
+        followup.status,
+        AgentTurnStatus::Queued,
+        "completing active turn must not clobber queued followup turn"
+    );
+}
+
+#[test]
+fn kv_cache_prefix_stays_invariant_while_trailing_context_updates() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+
+    // Enable persona memory for coder and seed an entry so project_run injects real AgentMemory.
+    room.store()
+        .storage()
+        .conn()
+        .execute("UPDATE agents SET memory_enabled = 1 WHERE id = 'coder'", [])
+        .unwrap();
+    let mem_store =
+        crate::agent_registry::AgentMemoryStore::without_embedding(room.store().storage().clone());
+    let _ = mem_store.store(
+        "coder",
+        "coder",
+        "assistant",
+        "Always run cargo check before handing off Rust patches.",
+        "channel_test",
+    );
+
+    let CommandOutcome::PostAccepted { run_id: run_a, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "Implement cargo check helper".into(),
+            mentions: Vec::new(),
+            idempotency_key: "kv-run-a".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post a");
+    };
+    let proj_a = room.project_run(&run_a, "coder").unwrap();
+
+    // Update shared RoomBoard and complete run A, then start run B.
+    let mut board = super::RoomBoard::default();
+    board.goal = "Ship Grok-Bots channel".into();
+    board.decisions.push("Use native handoff_to tool".into());
+    board.updated_by = "Coder".into();
+    room.store().save_room_board(&channel_id, &board).unwrap();
+
+    room.finish_speaker(&run_a, "coder", SpeakerOutput::reply("First pass done"))
+        .unwrap();
+    room.finish_speaker(&run_a, "reviewer", SpeakerOutput::Pass)
+        .unwrap();
+
+    let CommandOutcome::PostAccepted { run_id: run_b, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "Now add tests for cargo check helper".into(),
+            mentions: Vec::new(),
+            idempotency_key: "kv-run-b".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post b");
+    };
+    let proj_b = room.project_run(&run_b, "coder").unwrap();
+
+    // Static system prefix must remain byte-for-byte identical for KV-Cache hits!
+    assert_eq!(
+        proj_a.trusted_system_context, proj_b.trusted_system_context,
+        "system prefix drifted across turns"
+    );
+    // Human-readable roster names (not raw UUIDs) appear in static system context.
+    assert!(proj_b.trusted_system_context.contains("@Coder"));
+    assert!(proj_b.trusted_system_context.contains("@Reviewer"));
+    // Dynamic state (RoomBoard, goal, recalled persona memory) lives in trailing context.
+    assert!(proj_b.trailing_turn_context.contains("Use native handoff_to tool"));
+    assert!(proj_b.trailing_turn_context.contains("Always run cargo check"));
+    assert!(proj_b.trailing_turn_context.contains("Now add tests for cargo check helper"));
+}
+
+#[test]
+fn projection_builds_rolling_summary_and_surfaces_mid_run_interjections() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+
+    // Append > RECENT_ENTRY_LIMIT (12) earlier entries to trigger rolling summary.
+    for i in 1..=15 {
+        room.store()
+            .append_entry(
+                &channel_id,
+                None,
+                super::ChannelEntryType::UserPost,
+                "user",
+                serde_json::json!({ "text": format!("Historical decision #{i}") }),
+            )
+            .unwrap();
+    }
+
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "Execute the migration".into(),
+            mentions: Vec::new(),
+            idempotency_key: "steer-run".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+
+    // Human interjects while the run is actively executing.
+    let _ = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "Wait, keep backward compatibility with SQLite v1!".into(),
+            mentions: Vec::new(),
+            idempotency_key: "steer-interject".into(),
+            ask_everyone: None,
+        })
+        .unwrap();
+
+    let projected = room.project_run(&run_id, "coder").unwrap();
+    assert!(
+        projected
+            .trailing_turn_context
+            .contains("Earlier channel summary:"),
+        "expected deterministic rolling summary when history > RECENT_ENTRY_LIMIT: {}",
+        projected.trailing_turn_context
+    );
+    assert!(
+        projected
+            .trailing_turn_context
+            .contains("Historical decision #1"),
+        "expected older entry distilled into rolling summary"
+    );
+    assert!(
+        projected
+            .trailing_turn_context
+            .contains("keep backward compatibility with SQLite v1"),
+        "mid-run human interjection must surface in trailing context: {}",
+        projected.trailing_turn_context
+    );
+}
+
+#[tokio::test]
+async fn native_channel_tools_handoff_pass_and_room_board_work_end_to_end() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "Audit the auth flow".into(),
+            mentions: vec!["coder".into()],
+            idempotency_key: "native-tools".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+
+    let members = vec![
+        super::MemberProfile {
+            agent_id: "coder".into(),
+            name: "Coder".into(),
+            roles: vec![],
+            description: "Builds code".into(),
+            prompt: String::new(),
+            skills: Vec::new(),
+            model: String::new(),
+        },
+        super::MemberProfile {
+            agent_id: "reviewer".into(),
+            name: "Reviewer".into(),
+            roles: vec![],
+            description: "Reviews security".into(),
+            prompt: String::new(),
+            skills: Vec::new(),
+            model: String::new(),
+        },
+    ];
+    let ctx = super::ChannelToolContext::new(
+        channel_id.clone(),
+        run_id.clone(),
+        "coder".into(),
+        "Coder".into(),
+        members,
+        room.clone(),
+    );
+    let mut registry = crate::tools::ToolRegistry::new();
+    super::register_channel_tools(&mut registry, ctx.clone());
+
+    // 1. Update shared RoomBoard
+    let board_out = registry
+        .get("update_room_board")
+        .unwrap()
+        .execute(serde_json::json!({
+            "goal": "Fix JWT refresh race",
+            "status": "implementing",
+            "add_decisions": ["Use atomic compare-and-swap on refresh token"],
+            "add_artifacts": ["src/auth/refresh.rs"]
+        }))
+        .await
+        .unwrap();
+    assert!(board_out.contains("Fix JWT refresh race"));
+    let persisted = room.store().load_room_board(&channel_id).unwrap();
+    assert_eq!(persisted.goal, "Fix JWT refresh race");
+    assert_eq!(persisted.artifacts, vec!["src/auth/refresh.rs"]);
+
+    // 2. Structured handoff to @Reviewer with explicit task objective
+    let handoff_out = registry
+        .get("handoff_to")
+        .unwrap()
+        .execute(serde_json::json!({
+            "target_agent": "@Reviewer",
+            "task": "Verify concurrency safety of refresh.rs",
+            "artifacts": ["src/auth/refresh.rs"]
+        }))
+        .await
+        .unwrap();
+    assert!(handoff_out.contains("@Reviewer"));
+
+    let turns = room.turns(&run_id).unwrap();
+    let rev_turn = turns
+        .iter()
+        .find(|t| t.agent_id == "reviewer")
+        .expect("reviewer turn should be queued by handoff_to");
+    assert_eq!(rev_turn.objective, "Verify concurrency safety of refresh.rs");
+
+    let entries = room.store().entries(&channel_id).unwrap();
+    assert!(
+        entries.iter().any(|e| {
+            e.entry_type == super::ChannelEntryType::DelegationCard
+                && e.text() == "Verify concurrency safety of refresh.rs"
+        }),
+        "handoff_to must persist a visible DelegationCard"
+    );
+
+    // 3. Clean silent pass via pass_turn
+    let _ = registry
+        .get("pass_turn")
+        .unwrap()
+        .execute(serde_json::json!({ "reason": "nothing to add" }))
+        .await
+        .unwrap();
+    let signals = ctx.snapshot_signals();
+    assert!(signals.passed);
+    assert_eq!(signals.handoffs.len(), 1);
+    assert!(signals.board_updated);
+}
+
+#[test]
+fn parallel_read_only_batch_claiming_and_barrier_completion() {
+    let (_dir, room, _) = room_with_agents();
+    // Register a second read-only specialist ("analyst", sorts before "coder") alongside "reviewer".
+    crate::agent_registry::create(
+        room.store().storage(),
+        &AgentDef {
+            id: "analyst".into(),
+            name: "Analyst".into(),
+            tools: vec!["read_file".into(), "grep".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let CommandOutcome::ChannelCreated { channel_id } = room
+        .command(ChannelCommand::CreateChannel {
+            title: "Parallel Room".into(),
+            agent_ids: vec!["reviewer".into(), "analyst".into(), "coder".into()],
+            lead_agent_id: "reviewer".into(),
+            project_id: Some("__adhoc_chat__".into()),
+            idempotency_key: "parallel-room".into(),
+        })
+        .unwrap()
+    else {
+        panic!("create channel");
+    };
+
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id: channel_id.clone(),
+            text: "@all investigate and implement".into(),
+            mentions: Vec::new(),
+            idempotency_key: "parallel-post".into(),
+            ask_everyone: Some(true),
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+
+    // Reviewer and Analyst are read-only; Coder is write-capable.
+    let is_ro = |id: &str| matches!(id, "reviewer" | "analyst");
+    let batch1 = room.claim_next_turn_batch(&run_id, is_ro).unwrap();
+    assert_eq!(
+        batch1.len(),
+        2,
+        "adjacent read-only speakers should be claimed together in parallel"
+    );
+    let batch_ids: Vec<&str> = batch1.iter().map(|t| t.agent_id.as_str()).collect();
+    assert!(batch_ids.contains(&"reviewer"));
+    assert!(batch_ids.contains(&"analyst"));
+
+    // Finishing only reviewer must NOT advance to coder yet while analyst is still Running.
+    room.finish_speaker(&run_id, "reviewer", SpeakerOutput::reply("Reviewed"))
+        .unwrap();
+    let turns_mid = room.turns(&run_id).unwrap();
+    let coder_mid = turns_mid.iter().find(|t| t.agent_id == "coder").unwrap();
+    assert_eq!(coder_mid.status, AgentTurnStatus::Queued);
+
+    // Finishing analyst completes the barrier and advances to coder exclusively.
+    room.finish_speaker(&run_id, "analyst", SpeakerOutput::reply("Analyzed"))
+        .unwrap();
+    let batch2 = room.claim_next_turn_batch(&run_id, is_ro).unwrap();
+    assert_eq!(batch2.len(), 1);
+    assert_eq!(batch2[0].agent_id, "coder");
+}
+
+#[test]
+fn indexed_store_queries_match_window_and_unread_semantics() {
+    let (_dir, room, _) = room_with_agents();
+    let channel_id = create_team(&room);
+
+    for i in 1..=10 {
+        let entry_type = if i % 2 == 1 {
+            super::ChannelEntryType::UserPost
+        } else {
+            super::ChannelEntryType::AgentPost
+        };
+        let author = if i % 2 == 1 { "user" } else { "coder" };
+        room.store()
+            .append_entry(
+                &channel_id,
+                None,
+                entry_type,
+                author,
+                serde_json::json!({ "text": format!("msg-{i}") }),
+            )
+            .unwrap();
+    }
+
+    let (window, next_before) = room.store().entries_window(&channel_id, 4).unwrap();
+    assert_eq!(window.len(), 4);
+    assert_eq!(window[0].text(), "msg-7");
+    assert_eq!(window[3].text(), "msg-10");
+    assert_eq!(next_before, Some(window[0].sequence));
+
+    let after = room
+        .store()
+        .entries_after(&channel_id, window[1].sequence)
+        .unwrap();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].text(), "msg-9");
+    assert_eq!(after[1].text(), "msg-10");
+
+    let (last_author, last_text) = room
+        .store()
+        .last_entry_preview(&channel_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(last_author, "coder");
+    assert_eq!(last_text, "msg-10");
+
+    // 5 AgentPosts total (2,4,6,8,10); after sequence 4, there are 3 unread (6,8,10).
+    let unread = room.store().unread_count(&channel_id, 4).unwrap();
+    assert_eq!(unread, 3);
+
+    let recent = room.store().recent_dialogue_snippets(&channel_id, 3).unwrap();
+    assert_eq!(recent.len(), 3);
+    assert_eq!(recent[0].1, "msg-8");
+    assert_eq!(recent[2].1, "msg-10");
 }

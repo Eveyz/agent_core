@@ -37,6 +37,7 @@ struct RuntimeInner<S: WorkflowStore> {
     active: Mutex<HashMap<RunId, CancellationToken>>,
     resources: Mutex<Vec<HeldResources>>,
     resource_changed: tokio::sync::Notify,
+    run_notifiers: Mutex<HashMap<RunId, Arc<tokio::sync::Notify>>>,
 }
 
 struct HeldResources {
@@ -87,8 +88,54 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                 active: Mutex::new(HashMap::new()),
                 resources: Mutex::new(Vec::new()),
                 resource_changed: tokio::sync::Notify::new(),
+                run_notifiers: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    pub fn run_notifier(&self, run_id: &RunId) -> Arc<tokio::sync::Notify> {
+        self.inner
+            .run_notifiers
+            .lock()
+            .entry(run_id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Notify::new()))
+            .clone()
+    }
+
+    fn notify_run(&self, run_id: &RunId) {
+        let notify = self.inner.run_notifiers.lock().get(run_id).cloned();
+        if let Some(notify) = notify {
+            notify.notify_waiters();
+        }
+    }
+
+    fn clear_run_notifier_if_terminal(&self, run_id: &RunId) {
+        let is_terminal = self
+            .inner
+            .store
+            .load(run_id)
+            .and_then(|run| {
+                let history = self.inner.store.history(run_id, None)?;
+                Ok(replay(&run, &history)?.status.is_terminal())
+            })
+            .unwrap_or(false);
+        if is_terminal {
+            self.inner.run_notifiers.lock().remove(run_id);
+        }
+    }
+
+    fn append_events(
+        &self,
+        run_id: &RunId,
+        expected_last_sequence: u64,
+        events: Vec<WorkflowEventKind>,
+    ) -> Result<Vec<super::model::WorkflowEvent>> {
+        let appended = self
+            .inner
+            .store
+            .append(run_id, expected_last_sequence, events)?;
+        self.notify_run(run_id);
+        Ok(appended)
     }
 
     fn spawn_drive(&self, run_id: RunId) {
@@ -108,6 +155,8 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
             }
             runtime.release_run_resources(&run_id);
             runtime.inner.active.lock().remove(&run_id);
+            runtime.notify_run(&run_id);
+            runtime.clear_run_notifier_if_terminal(&run_id);
         });
     }
 
@@ -125,7 +174,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
             }
 
             if snapshot.status == RunStatus::Pending {
-                match self.inner.store.append(
+                match self.append_events(
                     run_id,
                     snapshot.last_sequence,
                     vec![WorkflowEventKind::RunStarted],
@@ -235,7 +284,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
             }) {
                 let output = resolve_value(&run.manifest.program.result, &run, &snapshot)
                     .context("resolve workflow result")?;
-                match self.inner.store.append(
+                match self.append_events(
                     run_id,
                     snapshot.last_sequence,
                     vec![WorkflowEventKind::RunCompleted { output }],
@@ -257,7 +306,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                         super::model::NodeStatus::Failed | super::model::NodeStatus::NeedsAttention
                     )
                 }) {
-                    match self.inner.store.append(
+                    match self.append_events(
                         run_id,
                         snapshot.last_sequence,
                         vec![WorkflowEventKind::RunFailed {
@@ -404,7 +453,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                     }]
                 }
             };
-            let appended = self.inner.store.append(run_id, last_sequence, events)?;
+            let appended = self.append_events(run_id, last_sequence, events)?;
             last_sequence = appended
                 .last()
                 .map(|event| event.sequence)
@@ -467,10 +516,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
         } else {
             None
         };
-        let appended =
-            self.inner
-                .store
-                .append(&run.run_id, expected_last_sequence, scheduled_events)?;
+        let appended = self.append_events(&run.run_id, expected_last_sequence, scheduled_events)?;
 
         let input = self.resolve_inputs(&node.inputs, run, snapshot)?;
         let execution = match &node.kind {
@@ -616,7 +662,11 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                 }
                 PreparedExecution::Child { request } => {
                     let receipt = self.start(request).await?;
+                    let notifier = self.run_notifier(&receipt.run_id);
                     loop {
+                        let notified = notifier.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         let observation = self
                             .observe(ObserveRun {
                                 run_id: receipt.run_id.clone(),
@@ -656,7 +706,8 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                                 ).await;
                                 return Err(anyhow::anyhow!("parent workflow was cancelled"));
                             }
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
                         }
                     }
                 }
@@ -763,7 +814,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                     }]
                 }
             };
-            match self.inner.store.append(&run.run_id, latest, events) {
+            match self.append_events(&run.run_id, latest, events) {
                 Ok(_) => return Ok(()),
                 Err(error) if is_history_conflict(&error) => continue,
                 Err(error) => return Err(error),
@@ -795,7 +846,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
         if snapshot.status.is_terminal() {
             return Ok(());
         }
-        self.inner.store.append(
+        self.append_events(
             run_id,
             snapshot.last_sequence,
             vec![WorkflowEventKind::RunFailed { error }],
@@ -1013,11 +1064,7 @@ impl<S: WorkflowStore> WorkflowRuntime for DurableWorkflowRuntime<S> {
                     }]
                 }
             };
-            let appended = match self
-                .inner
-                .store
-                .append(run_id, snapshot.last_sequence, events)
-            {
+            let appended = match self.append_events(run_id, snapshot.last_sequence, events) {
                 Ok(appended) => appended,
                 Err(error) if is_history_conflict(&error) => continue,
                 Err(error) => return Err(error),

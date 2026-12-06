@@ -393,7 +393,34 @@ embedding_enabled = false
                 Err(_) => {
                     // idle timeout slice — check overall
                     if t0.elapsed() > timeout {
-                        let _ = manager.command(&run_id, RunCommand::Cancel).await;
+                        let _ = manager.cancel_run(&run_id).await;
+                        // Drain up to 3s for RunCancelled so timed-out live runs
+                        // are not falsely tagged `hung_no_terminal`.
+                        let drain_deadline =
+                            tokio::time::Instant::now() + Duration::from_secs(3);
+                        loop {
+                            let remaining = drain_deadline
+                                .saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            match tokio::time::timeout(remaining, rx.recv()).await {
+                                Ok(Ok(env)) => {
+                                    let terminal = matches!(
+                                        env.event,
+                                        RunEvent::RunCompleted { .. }
+                                            | RunEvent::RunCancelled { .. }
+                                            | RunEvent::RunFailed { .. }
+                                    );
+                                    events.push(env);
+                                    if terminal {
+                                        break;
+                                    }
+                                }
+                                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+                            }
+                        }
                         break;
                     }
                 }
@@ -650,20 +677,37 @@ fn derive_tokens_cost(
 ) -> (u64, u64, f64, bool) {
     let mut hit = 0u64;
     let mut miss = 0u64;
+    let mut tokens_out = 0u64;
     for e in events {
-        if let RunEvent::CacheSummary {
-            total_hit_tokens,
-            total_miss_tokens,
-            ..
-        } = &e.event
-        {
-            hit = *total_hit_tokens;
-            miss = *total_miss_tokens;
+        match &e.event {
+            RunEvent::CacheSummary {
+                total_hit_tokens,
+                total_miss_tokens,
+                ..
+            } => {
+                hit = *total_hit_tokens;
+                miss = *total_miss_tokens;
+            }
+            RunEvent::ModelCallEnded { text, .. } => {
+                if !text.is_empty() {
+                    tokens_out += crate::context::rough_token_count(text) as u64;
+                }
+            }
+            RunEvent::ToolStarted {
+                subagent_id: None,
+                name,
+                args,
+                ..
+            } => {
+                let encoded = format!("{name} {args}");
+                tokens_out += crate::context::rough_token_count(&encoded) as u64;
+            }
+            _ => {}
         }
     }
-    // Without prompt/completion usage, estimate input≈hit+miss, output≈0
+    // Without explicit wire completion usage, estimate input ≈ hit+miss and
+    // output from ModelCallEnded text + top-level ToolStarted call arguments.
     let tokens_in = hit + miss;
-    let tokens_out = 0;
     let estimated = true;
     let cost = prices
         .map(|p| estimate_cost_usd(p, &model.model_id, tokens_in, tokens_out, hit))

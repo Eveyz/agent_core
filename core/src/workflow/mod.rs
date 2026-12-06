@@ -2,8 +2,8 @@
 //!
 //! A workflow is a persisted DAG of typed nodes (`agent`, `input`, `output`,
 //! `transform`, `human_approval`) connected by edges. The [`planner`] turns the
-//! graph into parallel stages; the [`executor`] runs them stage-by-stage,
-//! routing between nodes via per-node routers and recording per-node results.
+//! graph into parallel stages; [`runtime::DurableWorkflowRuntime`] executes them
+//! durably with event sourcing and recovery.
 //!
 //! This is a *static DAG workflow orchestrator* (closer to Dify/n8n than to
 //! dynamic multi-agent orchestration): the topology is fixed before execution,
@@ -12,7 +12,6 @@
 
 pub mod context;
 pub mod definition;
-pub mod executor;
 pub mod planner;
 pub mod runtime;
 pub mod trust;
@@ -24,7 +23,6 @@ pub use definition::{
     WorkflowRunNodeResult, create, create_run, delete, finish_run, get, get_run_node_results, list,
     list_runs, record_node_result, save, set_node_status,
 };
-pub use executor::{WorkflowExecutor, WorkflowRunResult};
 pub use planner::{ExecutionPlan, Stage, plan};
 pub use runtime::{
     ActivityAdapter, ActivityDescriptor, ActivityInvocation, ActivityOutcome,

@@ -129,6 +129,18 @@ export interface AgentTurnLedger {
   completed_at?: string | null;
   agent_post_id?: string | null;
   error?: string;
+  objective?: string;
+}
+
+export interface RoomBoard {
+  goal: string;
+  status: string;
+  decisions: string[];
+  open_questions: string[];
+  notes: string[];
+  artifacts: string[];
+  updated_by: string;
+  updated_at: string;
 }
 
 export interface RunOutcome {

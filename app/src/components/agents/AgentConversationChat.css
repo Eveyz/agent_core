@@ -170,9 +170,6 @@
   background: var(--bg-hover);
 }
 
-.agent-swarm-error {
-  color: var(--warning);
-}
 
 .agent-conversation-history {
   flex: 1;
@@ -470,74 +467,21 @@
   font-size: 11px;
 }
 
-.agent-swarm-metrics {
-  width: 100%;
-  max-width: var(--conversation-column);
-  margin: 6px auto 0;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-  color: var(--text-tertiary);
-  font-size: 10px;
-}
-
-.agent-swarm-participants {
-  display: flex;
-  align-items: center;
-  padding-left: 5px;
-}
-
-.agent-swarm-participant {
-  --participant-color: var(--accent);
-  width: 25px;
-  height: 25px;
-  display: grid;
-  place-items: center;
-  margin-left: -5px;
-  border: 2px solid var(--bg-main);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--participant-color) 16%, var(--bg-main));
-  color: var(--participant-color);
-}
-
-.agent-swarm-participant-count {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  margin-left: 6px;
-  color: var(--text-tertiary);
-  font-size: 10px;
-}
-
-.agent-swarm-budgets {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  color: var(--text-tertiary);
-  font-size: 10px;
-  white-space: nowrap;
-}
-
-.agent-swarm-budgets b {
-  color: var(--text-main);
-  font-weight: 600;
-}
-
-.agent-swarm-error {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .agent-conversation-history {
-  gap: 26px;
+  gap: 8px;
   padding: 34px max(var(--conversation-gutter), calc((100% - var(--conversation-column)) / 2));
   scroll-padding-bottom: 24px;
+}
+
+.agent-conversation-user-group[data-group-start],
+.agent-turn-with-receipts:has(.agent-assistant-turn[data-group-start]),
+.agent-protocol-event {
+  margin-top: 14px;
+}
+
+.agent-conversation-history > :first-child,
+.agent-conversation-history > :first-child[data-group-start] {
+  margin-top: 0;
 }
 
 .agent-conversation-empty {
@@ -623,6 +567,23 @@
   gap: 11px;
 }
 
+.agent-assistant-turn .assistant-msg {
+  width: 100%;
+  max-width: none;
+}
+
+.agent-assistant-turn.continued {
+  margin-top: 0;
+}
+
+.agent-assistant-turn:not([data-group-start]) .agent-turn-avatar {
+  visibility: hidden;
+}
+
+.agent-assistant-turn:not([data-group-start]) .agent-turn-avatar.working {
+  visibility: visible;
+}
+
 .agent-turn-avatar,
 .agent-protocol-avatar {
   position: relative;
@@ -660,6 +621,10 @@
   align-items: baseline;
   gap: 8px;
   margin: 1px 0 6px;
+}
+
+.agent-assistant-turn:not([data-group-start]) .agent-turn-meta {
+  margin-bottom: 2px;
 }
 
 .agent-turn-author {
@@ -1156,4 +1121,78 @@
   .agent-starter-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.agent-room-board {
+  border-bottom: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
+  background: var(--bg-secondary, rgba(255, 255, 255, 0.02));
+  padding: 6px 24px;
+  font-size: 12px;
+}
+
+.agent-room-board-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: var(--text-primary);
+  cursor: pointer;
+  padding: 2px 0;
+  text-align: left;
+  font-size: 12px;
+}
+
+.agent-room-board-title {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-room-board-meta {
+  margin-left: auto;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.agent-room-board-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 0 4px 22px;
+  color: var(--text-secondary);
+}
+
+.agent-room-board-section strong {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.agent-room-board-section ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.agent-room-board-artifacts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agent-room-board-artifacts code {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-tertiary, rgba(255, 255, 255, 0.06));
+  font-size: 11px;
+}
+
+.agent-room-board-footer {
+  font-size: 11px;
+  color: var(--text-muted);
 }

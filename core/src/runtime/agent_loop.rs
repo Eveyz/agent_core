@@ -59,7 +59,7 @@ impl LoopPolicy {
     }
 
     pub fn stream_idle_timeout(&self) -> Option<Duration> {
-        self.recovery.then_some(Duration::from_secs(90))
+        Some(Duration::from_secs(90))
     }
 
     pub fn request_backoff_base_ms(&self) -> u64 {
@@ -172,12 +172,20 @@ pub async fn run_model_phase(call: ModelCall<'_>) -> Result<CollectedStream> {
     for attempt in 0..max_attempts {
         check_cancel(call.lifetime_cancel.as_ref(), call.turn_cancel.as_ref())?;
 
-        let mut attempt_messages = call.messages.clone();
-        crate::hygiene::inject_stream_retry_hint(
-            &mut attempt_messages,
-            &retry_checkpoint.thinking,
-            &retry_checkpoint.text,
-        );
+        let retry_messages;
+        let attempt_messages: &[Message] =
+            if retry_checkpoint.thinking.is_empty() && retry_checkpoint.text.is_empty() {
+                &call.messages
+            } else {
+                let mut msgs = call.messages.clone();
+                crate::hygiene::inject_stream_retry_hint(
+                    &mut msgs,
+                    &retry_checkpoint.thinking,
+                    &retry_checkpoint.text,
+                );
+                retry_messages = msgs;
+                &retry_messages
+            };
 
         let mut attempt_partial = StreamPartial::default();
         let lifetime = call.lifetime_cancel.clone();
@@ -197,7 +205,7 @@ pub async fn run_model_phase(call: ModelCall<'_>) -> Result<CollectedStream> {
                 }
             } => anyhow::bail!("interrupted by user steer"),
             result = call.client.chat_completion_stream_with_hint_and_required_tool(
-                &attempt_messages,
+                attempt_messages,
                 call.tools,
                 call.cache_hint,
                 call.required_tool,
@@ -722,7 +730,8 @@ mod tests {
         assert_eq!(nested.compact, CompactMode::TrimToFit);
         assert_eq!(nested.tool_mode, ToolExecutionMode::Sequential);
         assert_eq!(nested.max_stream_attempts(), 3);
-        assert!(nested.stream_idle_timeout().is_none());
+        assert!(nested.stream_idle_timeout().is_some());
+        assert_eq!(nested.stream_idle_timeout(), Some(Duration::from_secs(90)));
         assert!(!nested.reject_empty_response());
     }
 

@@ -6,6 +6,10 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use tracing::debug;
 
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    &s[..crate::util::floor_char_boundary(s, max_bytes)]
+}
+
 pub struct SseParser;
 
 impl SseParser {
@@ -41,7 +45,11 @@ impl SseParser {
                             if data.len() < 300 {
                                 debug!(%data, "SSE data");
                             } else {
-                                debug!(len = data.len(), prefix = %&data[..200], "SSE data (truncated)");
+                                debug!(
+                                    len = data.len(),
+                                    prefix = %truncate_utf8_prefix(data, 200),
+                                    "SSE data (truncated)"
+                                );
                             }
 
                             match parse_sse_data(data) {
@@ -66,7 +74,11 @@ impl SseParser {
                             if text.len() < 300 {
                                 debug!(chunk = %text, "SSE raw chunk");
                             } else {
-                                debug!(len = text.len(), prefix = %&text[..200], "SSE raw chunk (truncated)");
+                                debug!(
+                                    len = text.len(),
+                                    prefix = %truncate_utf8_prefix(&text, 200),
+                                    "SSE raw chunk (truncated)"
+                                );
                             }
                             buffer.push_str(&text);
                         }
@@ -80,7 +92,7 @@ impl SseParser {
                                         Err(anyhow::anyhow!(
                                             "API returned non-SSE response: {}",
                                             if trimmed.len() > 300 {
-                                                &trimmed[..300]
+                                                truncate_utf8_prefix(trimmed, 300)
                                             } else {
                                                 trimmed
                                             }
@@ -123,6 +135,21 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
                     return Ok(vec![StreamEvent::TextDelta(delta.to_string())]);
                 }
             }
+            "response.output_item.added" => {
+                let item = &v["item"];
+                if item["type"].as_str() == Some("function_call") {
+                    let index = v["output_index"].as_u64().unwrap_or(0) as usize;
+                    return Ok(vec![StreamEvent::ToolCallDelta {
+                        index,
+                        id: item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .map(|s| s.to_string()),
+                        function_name: item["name"].as_str().map(|s| s.to_string()),
+                        arguments_delta: None,
+                    }]);
+                }
+            }
             "response.output_item.done" => {
                 let item = &v["item"];
                 if item["type"].as_str() == Some("reasoning") {
@@ -139,9 +166,13 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
                     }]);
                 }
                 if item["type"].as_str() == Some("function_call") {
+                    let index = v["output_index"].as_u64().unwrap_or(0) as usize;
                     return Ok(vec![StreamEvent::ToolCallDelta {
-                        index: 0,
-                        id: item["call_id"].as_str().map(|s| s.to_string()),
+                        index,
+                        id: item["call_id"]
+                            .as_str()
+                            .or_else(|| item["id"].as_str())
+                            .map(|s| s.to_string()),
                         function_name: item["name"].as_str().map(|s| s.to_string()),
                         arguments_delta: item["arguments"].as_str().map(|s| s.to_string()),
                     }]);
@@ -236,16 +267,16 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
 
     // Providers may combine their final delta, finish_reason, and usage in a
     // single SSE object. Collect every meaningful event from that object.
-    if let Some(tool_calls) = delta["tool_calls"].as_array()
-        && let Some(tc) = tool_calls.first()
-    {
-        let index = tc["index"].as_u64().unwrap_or(0) as usize;
-        events.push(StreamEvent::ToolCallDelta {
-            index,
-            id: tc["id"].as_str().map(|s| s.to_string()),
-            function_name: tc["function"]["name"].as_str().map(|s| s.to_string()),
-            arguments_delta: tc["function"]["arguments"].as_str().map(|s| s.to_string()),
-        });
+    if let Some(tool_calls) = delta["tool_calls"].as_array() {
+        for (pos, tc) in tool_calls.iter().enumerate() {
+            let index = tc["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+            events.push(StreamEvent::ToolCallDelta {
+                index,
+                id: tc["id"].as_str().map(|s| s.to_string()),
+                function_name: tc["function"]["name"].as_str().map(|s| s.to_string()),
+                arguments_delta: tc["function"]["arguments"].as_str().map(|s| s.to_string()),
+            });
+        }
     }
 
     if let Some(thinking) = delta["reasoning_content"].as_str()
@@ -277,8 +308,17 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
 fn cache_usage_tokens(v: &Value) -> Option<(u64, u64)> {
     let usage = v
         .get("usage")
-        .or_else(|| v.get("response").and_then(|response| response.get("usage")))
-        .or_else(|| v.get("message").and_then(|message| message.get("usage")))?;
+        .filter(|u| u.is_object())
+        .or_else(|| {
+            v.get("response")
+                .and_then(|response| response.get("usage"))
+                .filter(|u| u.is_object())
+        })
+        .or_else(|| {
+            v.get("message")
+                .and_then(|message| message.get("usage"))
+                .filter(|u| u.is_object())
+        })?;
 
     let deepseek_hit = usage["prompt_cache_hit_tokens"].as_u64();
     let deepseek_miss = usage["prompt_cache_miss_tokens"].as_u64();
@@ -667,6 +707,149 @@ mod parse_sse_tests {
                 prompt_cache_miss_tokens: Some(20),
             })
         ));
+    }
+
+    #[test]
+    fn openai_responses_parallel_function_calls_keep_distinct_output_indices() {
+        let added_0 = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"read_file","arguments":""}}"#;
+        let added_1 = r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_b","name":"read_file","arguments":""}}"#;
+        let done_0 = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"read_file","arguments":"{\"path\":\"a.rs\"}"}}"#;
+        let done_1 = r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call_b","name":"read_file","arguments":"{\"path\":\"b.rs\"}"}}"#;
+
+        let mut acc = ToolCallAccumulator::new();
+        for chunk in [added_0, added_1, done_0, done_1] {
+            for ev in parse_sse_data(chunk).unwrap() {
+                acc.push(ev);
+            }
+        }
+        let calls = acc.into_tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].function.arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].function.arguments, r#"{"path":"b.rs"}"#);
+    }
+
+    #[test]
+    fn chat_completions_multiple_tool_calls_in_single_chunk_are_all_preserved() {
+        let chunk1 = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","function":{"name":"read_file","arguments":"{\"path\":"}},{"index":1,"id":"c1","function":{"name":"grep","arguments":"{\"pattern\":"}}]}}]}"#;
+        let chunk2 = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}},{"index":1,"function":{"arguments":"\"foo\"}"}}]},"finish_reason":"tool_calls"}]}"#;
+
+        let mut acc = ToolCallAccumulator::new();
+        for ev in parse_sse_data(chunk1)
+            .unwrap()
+            .into_iter()
+            .chain(parse_sse_data(chunk2).unwrap())
+        {
+            acc.push(ev);
+        }
+        let calls = acc.into_tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "c0");
+        assert_eq!(calls[0].function.name, "read_file");
+        assert_eq!(calls[0].function.arguments, r#"{"path":"a.rs"}"#);
+        assert_eq!(calls[1].id, "c1");
+        assert_eq!(calls[1].function.name, "grep");
+        assert_eq!(calls[1].function.arguments, r#"{"pattern":"foo"}"#);
+    }
+
+    #[test]
+    fn chat_completions_multiple_tool_calls_without_index_use_positional_fallback() {
+        let chunk = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"c0","function":{"name":"a","arguments":"{}"}},{"id":"c1","function":{"name":"b","arguments":"{}"}}]}}]}"#;
+        let events = parse_sse_data(chunk).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], StreamEvent::ToolCallDelta { index: 0, id: Some(id), .. } if id == "c0"));
+        assert!(matches!(&events[1], StreamEvent::ToolCallDelta { index: 1, id: Some(id), .. } if id == "c1"));
+    }
+
+    #[test]
+    fn cache_usage_tokens_supports_openai_chat_and_responses_shapes() {
+        let chat = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 120,
+                "prompt_tokens_details": { "cached_tokens": 90 }
+            }
+        });
+        assert_eq!(cache_usage_tokens(&chat), Some((90, 30)));
+
+        let chat_no_details = serde_json::json!({
+            "usage": { "prompt_tokens": 50 }
+        });
+        assert_eq!(cache_usage_tokens(&chat_no_details), Some((0, 50)));
+
+        let responses = serde_json::json!({
+            "type": "response.completed",
+            "usage": null,
+            "response": {
+                "usage": {
+                    "input_tokens": 200,
+                    "input_tokens_details": { "cached_tokens": 150 }
+                }
+            }
+        });
+        assert_eq!(cache_usage_tokens(&responses), Some((150, 50)));
+    }
+
+    #[tokio::test]
+    async fn sse_parser_multibyte_utf8_truncation_never_panics() {
+        use futures::StreamExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Construct a JSON error payload > 350 bytes where multi-byte '金' (3 bytes)
+        // and '😀' (4 bytes) sit right across byte offsets 200 and 300.
+        let prefix = r#"{"error":""#;
+        let padding_199 = "a".repeat(199 - prefix.len());
+        let padding_to_299 = "b".repeat(299 - prefix.len() - padding_199.len() - "金".len());
+        let json_err = format!(r#"{prefix}{padding_199}金{padding_to_299}😀tail"}}"#);
+        assert!(!json_err.is_char_boundary(200));
+        assert!(!json_err.is_char_boundary(300));
+
+        // Also test an SSE `data: ` line > 300 bytes with '金' straddling byte 200.
+        let sse_prefix = r#"{"choices":[{"index":0,"delta":{"content":""#;
+        let sse_pad = "x".repeat(199 - sse_prefix.len());
+        let sse_tail = "y".repeat(150);
+        let sse_payload = format!(r#"{sse_prefix}{sse_pad}金{sse_tail}"}},"finish_reason":null}}]}}"#);
+        assert!(!sse_payload.is_char_boundary(200));
+        let sse_wire = format!("data: {sse_payload}\n\ndata: [DONE]\n\n");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_err_body = json_err.clone();
+        tokio::spawn(async move {
+            // Serve 1) non-SSE JSON error body, 2) valid SSE > 300 bytes.
+            for (ct, body) in [
+                ("text/event-stream", server_err_body),
+                ("text/event-stream", sse_wire),
+            ] {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let resp1 = client.get(format!("http://{addr}/err")).send().await.unwrap();
+        let mut stream1 = Box::pin(SseParser::parse_stream(resp1));
+        let err = stream1
+            .next()
+            .await
+            .expect("expected error event")
+            .expect_err("non-SSE JSON should produce an error without panicking");
+        assert!(err.to_string().contains("API returned non-SSE response:"));
+
+        let resp2 = client.get(format!("http://{addr}/sse")).send().await.unwrap();
+        let mut stream2 = Box::pin(SseParser::parse_stream(resp2));
+        let first = stream2.next().await.unwrap().unwrap();
+        assert!(matches!(first, StreamEvent::TextDelta(ref t) if t.contains('金')));
+        let done = stream2.next().await.unwrap().unwrap();
+        assert!(matches!(done, StreamEvent::Done));
     }
 }
 

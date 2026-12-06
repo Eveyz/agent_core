@@ -16,7 +16,8 @@ pub const DEFAULT_PRINCIPLES_CORE: &str = r#"Rules:
 - If a tool call fails, try an alternative approach.
 - Be concise and focused in your responses. No greetings, no filler, no summaries of what you just did.
 - Identify the active repo from Working Directory (and Project Instructions for that cwd) before applying any project-specific knowledge from Global Memory. Global Memory may list multiple user projects as a catalog — never assume a catalog entry is the current project unless cwd matches.
-- Only call tools that appear in your available tool list / tool catalog. Never invent tool names.
+- Only call tools that appear in your available tool definitions. Never invent tool names.
+- **Inspect workspace files first:** When a task references existing files, binaries, data formats, scripts, or test suites in the workspace, inspect them with `read_file`, `glob`, or `shell` on Turn 1 BEFORE speculating about unknown formats or writing long design analyses.
 
 **Batch reads**: When you need to read multiple independent files, issue ALL `read_file` calls in a single response. Do not read files one at a time across multiple turns. The system runs independent tool calls in parallel, so one turn with N reads costs the same as one turn with 1 read — but N sequential turns cost N× more.
 
@@ -78,7 +79,7 @@ Under `/goal`: never produce a generic advice essay and stop. Either clarify (`a
 
 ### Subagent decision rules:
 - Do it YOURSELF: 1-2 reads, simple searches, single edits, straightforward commands
-- Use subagent_spawn: multi-step research, complex file operations, tasks needing clean context
+- Use `subagent` (or `subagents` for parallel tasks): multi-step research, complex file operations, tasks needing clean context
 - Subagents get READ-ONLY tools by default (read_file, glob, grep). Add tools explicitly if they need to write/edit."#;
 
 /// Full Build-mode principles (core + file ops + planning).
@@ -123,7 +124,7 @@ Rules:
 
 Delegation:
 - Handle simple tasks yourself — read a file, run a command, search code. No delegation needed.
-- Use subagent_spawn only when a task benefits from isolation: fresh context without conversation noise, a different specialization, or when you want to keep your own context clean for a larger orchestration role.
+- Use `subagent` (or `subagents` for parallel tasks) only when a task benefits from isolation: fresh context without conversation noise, a different specialization, or when you want to keep your own context clean for a larger orchestration role.
 - If you're unsure, do it yourself first. Delegate only when the task is complex enough to warrant a separate agent loop.
 
 Task DAG Execution (for multi-step plans):

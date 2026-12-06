@@ -385,6 +385,10 @@ pub struct Config {
     /// Falls back to `default_model` when unset.
     #[serde(default)]
     pub learn_model: Option<String>,
+    /// Model for the invisible Channel coordinator (provider/model).
+    /// Unset uses the Channel lead's model, then `default_model`.
+    #[serde(default)]
+    pub coordinator_model: Option<String>,
 }
 
 impl Config {
@@ -497,6 +501,7 @@ impl Config {
             reflector_enabled: false,
             btw_model: None,
             learn_model: None,
+            coordinator_model: None,
         })
     }
 
@@ -748,6 +753,7 @@ pub fn default_scaffold_config() -> Config {
         reflector_enabled: false,
         btw_model: None,
         learn_model: None,
+        coordinator_model: None,
     };
     config.rebuild_models();
     config

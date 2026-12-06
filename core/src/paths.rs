@@ -143,31 +143,34 @@ pub fn prompt_images_dir(session_id: &str, prompt_id: &str) -> PathBuf {
     prompt_dir(session_id, prompt_id).join("images")
 }
 
-/// Redirect system artifacts / generated media into the prompt folder.
+/// Redirect bare planning artifacts (`plan.md`, `implementation_plan.md`,
+/// `walkthrough.md`, `task.md`) into the prompt folder.
+///
+/// Paths with directory components (e.g. `docs/PLAN.md`, `/repo/plan.md`) and
+/// image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`) are never redirected
+/// so workspace documents and assets resolve to their real workspace locations.
 pub fn redirect_if_artifact(path: &str, session_id: &str, prompt_id: &str) -> PathBuf {
     let path_obj = std::path::Path::new(path);
-    let file_name = path_obj.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let name_lower = file_name.to_lowercase();
+    let mut components = path_obj.components();
+    let is_bare_filename = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
 
-    // System artifacts: plan.md, implementation_plan.md, walkthrough.md, task.md
-    // Or media files (.png, .jpg, .jpeg, .webp, .gif)
-    let is_artifact = name_lower == "plan.md"
-        || name_lower == "implementation_plan.md"
-        || name_lower == "walkthrough.md"
-        || name_lower == "task.md"
-        || name_lower.ends_with(".png")
-        || name_lower.ends_with(".jpg")
-        || name_lower.ends_with(".jpeg")
-        || name_lower.ends_with(".webp")
-        || name_lower.ends_with(".gif");
+    if is_bare_filename {
+        let file_name = path_obj.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let name_lower = file_name.to_lowercase();
+        let is_artifact = name_lower == "plan.md"
+            || name_lower == "implementation_plan.md"
+            || name_lower == "walkthrough.md"
+            || name_lower == "task.md";
 
-    if is_artifact {
-        let dir = prompt_dir(session_id, prompt_id);
-        let _ = std::fs::create_dir_all(&dir);
-        dir.join(file_name)
-    } else {
-        PathBuf::from(path)
+        if is_artifact {
+            let dir = prompt_dir(session_id, prompt_id);
+            let _ = std::fs::create_dir_all(&dir);
+            return dir.join(file_name);
+        }
     }
+
+    PathBuf::from(path)
 }
 
 /// Resolve a tool path under an optional working directory while preserving
@@ -250,5 +253,30 @@ mod tests {
         assert_eq!(redirected, prompt_dir(sid, pid).join("plan.md"));
         let normal = redirect_if_artifact("src/main.rs", sid, pid);
         assert_eq!(normal, PathBuf::from("src/main.rs"));
+    }
+
+    #[test]
+    fn never_hijack_repo_docs_or_images() {
+        let sid = "s1";
+        let pid = "p1";
+        assert_eq!(
+            resolve_tool_path("docs/PLAN.md", Some(sid), Some(pid), Some("/repo")),
+            PathBuf::from("/repo/docs/PLAN.md")
+        );
+        assert_eq!(
+            resolve_tool_path("/repo/plan.md", Some(sid), Some(pid), Some("/repo")),
+            PathBuf::from("/repo/plan.md")
+        );
+        assert_eq!(
+            resolve_tool_path("./plan.md", Some(sid), Some(pid), Some("/repo")),
+            PathBuf::from("/repo/./plan.md")
+        );
+        for img in ["chart.png", "a/b.jpg", "photo.jpeg", "hero.webp", "anim.gif"] {
+            assert_eq!(
+                resolve_tool_path(img, Some(sid), Some(pid), Some("/repo")),
+                PathBuf::from("/repo").join(img),
+                "image {img} must not be redirected"
+            );
+        }
     }
 }

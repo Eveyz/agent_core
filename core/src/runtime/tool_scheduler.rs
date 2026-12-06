@@ -38,11 +38,13 @@ pub(crate) struct SchedNode {
 /// A normalized handle on something a tool touches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum ResourceKey {
-    /// A filesystem path the tool writes to.
+    /// A filesystem path the tool reads or writes.
     Path(String),
-    /// A shell command — coarse-grained by the leading program so that
-    /// `git status` and `git diff` don't needlessly serialize, but two writes
-    /// to the same file via `sed` still line up.
+    /// A directory prefix searched by tools like `grep` or `glob`.
+    DirPrefix(String),
+    /// A shell command — coarse-grained by the leading program (or `"(compound)"`).
+    /// Conflicts with filesystem `Path`/`DirPrefix` resources so shell commands
+    /// never race with file reads or edits.
     BashProgram(String),
     /// A network host.
     Host(String),
@@ -95,21 +97,54 @@ impl DepGraph {
     }
 }
 
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() || prefix == "/" {
+        return true;
+    }
+    if path.starts_with(prefix) {
+        return true;
+    }
+    path == prefix.trim_end_matches('/')
+}
+
+fn resources_conflict(a: &ResourceKey, b: &ResourceKey) -> bool {
+    match (a, b) {
+        (ResourceKey::Path(p1), ResourceKey::Path(p2)) => p1 == p2,
+        (ResourceKey::Path(path), ResourceKey::DirPrefix(prefix))
+        | (ResourceKey::DirPrefix(prefix), ResourceKey::Path(path)) => {
+            path_matches_prefix(path, prefix)
+        }
+        (ResourceKey::DirPrefix(p1), ResourceKey::DirPrefix(p2)) => {
+            path_matches_prefix(p1.trim_end_matches('/'), p2)
+                || path_matches_prefix(p2.trim_end_matches('/'), p1)
+        }
+        // Shell commands and skill scripts can read/mutate arbitrary workspace files.
+        (ResourceKey::BashProgram(_), ResourceKey::Path(_) | ResourceKey::DirPrefix(_))
+        | (ResourceKey::Path(_) | ResourceKey::DirPrefix(_), ResourceKey::BashProgram(_)) => true,
+        (ResourceKey::BashProgram(p1), ResourceKey::BashProgram(p2)) => {
+            p1 == "(compound)"
+                || p2 == "(compound)"
+                || p1 == "(shell)"
+                || p2 == "(shell)"
+                || p1 == p2
+        }
+        (ResourceKey::Host(h1), ResourceKey::Host(h2)) => h1 == h2,
+        _ => false,
+    }
+}
+
 fn shares_mutable_resource(a: &SchedNode, b: &SchedNode) -> bool {
     // A mutation on either side conflicts with a mutation or read on the other
-    // side for the *same* resource. Pure read/read never conflicts.
-    //
-    // We treat (mutate, read) as a conflict too: if a writes file X and b reads
-    // file X, ordering matters (does b see the new content?). That's the safe
-    // choice and matches user expectation that calls run in listed order when
-    // they touch the same file.
+    // side for overlapping resources. Pure read/read never conflicts.
     for ma in &a.mutations {
-        if b.mutations.contains(ma) || b.reads.contains(ma) {
+        if b.mutations.iter().any(|mb| resources_conflict(ma, mb))
+            || b.reads.iter().any(|rb| resources_conflict(ma, rb))
+        {
             return true;
         }
     }
     for mb in &b.mutations {
-        if a.reads.contains(mb) {
+        if a.reads.iter().any(|ra| resources_conflict(mb, ra)) {
             return true;
         }
     }
@@ -123,9 +158,20 @@ fn shares_mutable_resource(a: &SchedNode, b: &SchedNode) -> bool {
 /// resources, which means they're free to run in parallel — they're expected to
 /// be effect-free relative to the local filesystem (e.g. pure compute / network
 /// GET). Tools with side effects should expose them via these fields.
+#[allow(dead_code)]
 pub(crate) fn classify_resources(
     tool_name: &str,
     args: &Value,
+) -> (Vec<ResourceKey>, Vec<ResourceKey>) {
+    classify_resources_in_dir(tool_name, args, None)
+}
+
+/// Like [`classify_resources`], normalizing relative paths against `working_dir`
+/// so relative and absolute paths targeting the same file resolve identically.
+pub(crate) fn classify_resources_in_dir(
+    tool_name: &str,
+    args: &Value,
+    working_dir: Option<&str>,
 ) -> (Vec<ResourceKey>, Vec<ResourceKey>) {
     let mut mutations = Vec::new();
     let mut reads = Vec::new();
@@ -145,22 +191,36 @@ pub(crate) fn classify_resources(
         // File mutators.
         "write_file" | "edit" => {
             if let Some(p) = path {
-                mutations.push(ResourceKey::Path(normalize_path(p)));
+                mutations.push(ResourceKey::Path(normalize_path_in_dir(p, working_dir)));
             }
         }
         // File readers.
         "read_file" => {
             if let Some(p) = path {
-                reads.push(ResourceKey::Path(normalize_path(p)));
+                reads.push(ResourceKey::Path(normalize_path_in_dir(p, working_dir)));
             }
         }
-        // Search tools read the whole tree (coarse-grained: directory). They
-        // conflict with writes anywhere under that directory.
+        // Search tools read the whole tree (coarse-grained: directory prefix).
+        // They conflict with writes anywhere under that directory.
         "grep" | "glob" => {
             if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
-                reads.push(ResourceKey::Path(format!("{}/", normalize_path(p))));
+                let norm = normalize_path_in_dir(p, working_dir);
+                let prefix = if norm == "/" || norm.is_empty() {
+                    norm
+                } else {
+                    format!("{norm}/")
+                };
+                reads.push(ResourceKey::DirPrefix(prefix));
+            } else if let Some(wd) = working_dir {
+                let norm = normalize_path(wd);
+                let prefix = if norm == "/" || norm.is_empty() {
+                    norm
+                } else {
+                    format!("{norm}/")
+                };
+                reads.push(ResourceKey::DirPrefix(prefix));
             } else {
-                reads.push(ResourceKey::Path("/".to_string()));
+                reads.push(ResourceKey::DirPrefix("/".to_string()));
             }
         }
         // Bash mutates the working tree (conservatively) and is keyed by program.
@@ -179,10 +239,16 @@ pub(crate) fn classify_resources(
         }
         // git_* mutate the repo.
         "git_commit" => {
-            mutations.push(ResourceKey::Path("/.git".to_string()));
+            let git_path = working_dir
+                .map(|wd| normalize_path_in_dir(".git", Some(wd)))
+                .unwrap_or_else(|| "/.git".to_string());
+            mutations.push(ResourceKey::Path(git_path));
         }
         "git_status" | "git_diff" | "git_log" | "git_show" => {
-            reads.push(ResourceKey::Path("/.git".to_string()));
+            let git_path = working_dir
+                .map(|wd| normalize_path_in_dir(".git", Some(wd)))
+                .unwrap_or_else(|| "/.git".to_string());
+            reads.push(ResourceKey::Path(git_path));
         }
         name if crate::tools::script::is_skill_script_tool_name(name) => {
             // Skill scripts execute arbitrary programs. Serialize calls per
@@ -195,7 +261,7 @@ pub(crate) fn classify_resources(
             // we never run two path-bearing unknown tools concurrently on the
             // same file.
             if let Some(p) = path {
-                mutations.push(ResourceKey::Path(normalize_path(p)));
+                mutations.push(ResourceKey::Path(normalize_path_in_dir(p, working_dir)));
             }
         }
     }
@@ -203,10 +269,29 @@ pub(crate) fn classify_resources(
     (mutations, reads)
 }
 
+fn is_absolute_path(p: &str) -> bool {
+    p.starts_with('/') || std::path::Path::new(p).is_absolute()
+}
+
+fn normalize_path_in_dir(p: &str, working_dir: Option<&str>) -> String {
+    if is_absolute_path(p) {
+        normalize_path(p)
+    } else if let Some(wd) = working_dir
+        && !wd.is_empty()
+    {
+        normalize_path(&format!("{wd}/{p}"))
+    } else {
+        normalize_path(p)
+    }
+}
+
 /// Collapse `.` / `..` and repeated slashes so that `./a/b` and `a/b` hash equal.
+/// Preserves a leading `/` for absolute paths.
 fn normalize_path(p: &str) -> String {
+    let normalized_seps = p.replace('\\', "/");
+    let leading_slash = normalized_seps.starts_with('/');
     let mut out: Vec<&str> = Vec::new();
-    for seg in p.split('/') {
+    for seg in normalized_seps.split('/') {
         match seg {
             "" | "." => continue,
             ".." => {
@@ -215,11 +300,24 @@ fn normalize_path(p: &str) -> String {
             s => out.push(s),
         }
     }
-    out.join("/")
+    let joined = out.join("/");
+    if leading_slash {
+        if joined.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{joined}")
+        }
+    } else {
+        joined
+    }
 }
 
-/// First token of a shell command, for coarse shell conflict grouping.
+/// First token of a shell command, or `"(compound)"` when operators like `&&`,
+/// `||`, `;`, or `|` appear so compound commands serialize with other shells.
 fn leading_program(cmd: &str) -> String {
+    if cmd.contains("&&") || cmd.contains("||") || cmd.contains(';') || cmd.contains('|') {
+        return "(compound)".to_string();
+    }
     let trimmed = cmd.trim_start();
     let first = trimmed.split_whitespace().next().unwrap_or("");
     // Strip a leading path: use just the basename (`/usr/bin/git` -> `git`).
@@ -338,5 +436,124 @@ mod tests {
                 "skill_reporting_export".to_string()
             )]
         );
+    }
+
+    fn make_node(idx: usize, tool_name: &str, args: Value, working_dir: Option<&str>) -> SchedNode {
+        let (mutations, reads) = classify_resources_in_dir(tool_name, &args, working_dir);
+        SchedNode {
+            idx,
+            tool_name: tool_name.into(),
+            tool_call_id: idx.to_string(),
+            args,
+            mutations,
+            reads,
+        }
+    }
+
+    #[test]
+    fn edit_and_shell_serialize_in_parallel_mode() {
+        let nodes = vec![
+            make_node(0, "edit", serde_json::json!({"path": "src/lib.rs"}), None),
+            make_node(1, "shell", serde_json::json!({"command": "cargo test"}), None),
+        ];
+        let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
+        assert_eq!(g.indegree, vec![0, 1]);
+        assert_eq!(g.dependents[0], vec![1]);
+    }
+
+    #[test]
+    fn write_file_and_grep_prefix_serialize() {
+        let nodes = vec![
+            make_node(
+                0,
+                "write_file",
+                serde_json::json!({"path": "src/a.rs"}),
+                None,
+            ),
+            make_node(
+                1,
+                "grep",
+                serde_json::json!({"pattern": "foo", "path": "src"}),
+                None,
+            ),
+        ];
+        let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
+        assert_eq!(g.indegree, vec![0, 1]);
+        assert_eq!(g.dependents[0], vec![1]);
+
+        // Sibling directory with shared string prefix must not false-conflict.
+        let disjoint = vec![
+            make_node(
+                0,
+                "write_file",
+                serde_json::json!({"path": "src_extra/a.rs"}),
+                None,
+            ),
+            make_node(
+                1,
+                "grep",
+                serde_json::json!({"pattern": "foo", "path": "src"}),
+                None,
+            ),
+        ];
+        let g_disjoint = DepGraph::build(&disjoint, ToolExecutionMode::Parallel);
+        assert_eq!(g_disjoint.indegree, vec![0, 0]);
+    }
+
+    #[test]
+    fn read_files_and_grep_stay_parallel() {
+        let nodes = vec![
+            make_node(0, "read_file", serde_json::json!({"path": "a.rs"}), None),
+            make_node(1, "read_file", serde_json::json!({"path": "b.rs"}), None),
+            make_node(
+                2,
+                "grep",
+                serde_json::json!({"pattern": "foo", "path": "src"}),
+                None,
+            ),
+        ];
+        let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
+        assert_eq!(g.indegree, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn relative_and_absolute_paths_collide_under_working_dir() {
+        let nodes = vec![
+            make_node(
+                0,
+                "write_file",
+                serde_json::json!({"path": "src/lib.rs"}),
+                Some("/repo"),
+            ),
+            make_node(
+                1,
+                "read_file",
+                serde_json::json!({"path": "/repo/src/lib.rs"}),
+                Some("/repo"),
+            ),
+        ];
+        let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
+        assert_eq!(g.indegree, vec![0, 1]);
+    }
+
+    #[test]
+    fn compound_shell_commands_serialize_with_other_shells() {
+        let (mutations, _) = classify_resources(
+            "shell",
+            &serde_json::json!({"command": "cd sub && cargo test"}),
+        );
+        assert_eq!(mutations, vec![ResourceKey::BashProgram("(compound)".into())]);
+
+        let nodes = vec![
+            make_node(
+                0,
+                "shell",
+                serde_json::json!({"command": "cd sub && cargo test"}),
+                None,
+            ),
+            make_node(1, "shell", serde_json::json!({"command": "ls"}), None),
+        ];
+        let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
+        assert_eq!(g.indegree, vec![0, 1]);
     }
 }

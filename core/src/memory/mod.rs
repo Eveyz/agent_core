@@ -302,33 +302,7 @@ impl MemoryManager {
     }
 
     pub fn store_conversation(&self, role: &str, content: &str) -> Result<String> {
-        // Use auto-rating (None = let the scorer decide)
-        let id = self.recall.store(&self.session_id, role, content, None)?;
-
-        // Sync to BM25 index if enabled
-        if let Some(ref bm25) = self.bm25 {
-            let _ = bm25.insert(&id, content);
-        }
-
-        // Sync to HNSW index if enabled (fallback pool for immutable index)
-        if let Some(ref hnsw) = self.hnsw {
-            let embedding = if let Some(ref model) = self.recall.embedding_model() {
-                model.embed_single(content).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if !embedding.is_empty() {
-                let normalized = hnsw::normalize_embedding(&embedding);
-                hnsw.add_fallback(id.clone(), normalized);
-            }
-        }
-
-        // Track insertion order for eviction
-        self.insertion_order.borrow_mut().push_back(id.clone());
-        // Evict oldest if over limit
-        self.enforce_index_limit();
-
-        Ok(id)
+        self.store_conversation_for_session_precomputed(&self.session_id, role, content, None)
     }
 
     /// Store a conversation turn using a pre-computed embedding.
@@ -360,7 +334,9 @@ impl MemoryManager {
         precomputed: Option<&[f32]>,
     ) -> Result<String> {
         // Use auto-rating (None = let the scorer decide)
-        let id = self.recall.store(session_id, role, content, None)?;
+        let (id, embedding) =
+            self.recall
+                .store_returning_embedding(session_id, role, content, None, precomputed)?;
 
         // Sync to BM25 index if enabled
         if let Some(ref bm25) = self.bm25 {
@@ -368,21 +344,11 @@ impl MemoryManager {
         }
 
         // Sync to HNSW index if enabled (fallback pool for immutable index)
-        if let Some(ref hnsw) = self.hnsw {
-            let embedding = match precomputed {
-                Some(v) if !v.is_empty() => v.to_vec(),
-                _ => {
-                    if let Some(ref model) = self.recall.embedding_model() {
-                        model.embed_single(content).unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    }
-                }
-            };
-            if !embedding.is_empty() {
-                let normalized = hnsw::normalize_embedding(&embedding);
-                hnsw.add_fallback(id.clone(), normalized);
-            }
+        if let Some(ref hnsw) = self.hnsw
+            && !embedding.is_empty()
+        {
+            let normalized = hnsw::normalize_embedding(&embedding);
+            hnsw.add_fallback(id.clone(), normalized);
         }
 
         // Track insertion order for eviction
@@ -1057,6 +1023,52 @@ mod tests {
             let r = memory.store_conversation("user", &format!("evict test {i}"));
             assert!(r.is_ok(), "store {i} should succeed during eviction");
         }
+    }
+
+    #[test]
+    fn test_store_conversation_for_session_precomputed_uses_supplied_embedding_without_recomputing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("precomp.db");
+        let mut memory =
+            MemoryManager::new(db_path.to_str().unwrap(), "BAAI/bge-small-en-v1.5", 2000, None)
+                .unwrap();
+        memory.set_hnsw(HNSWIndex::new());
+
+        let sentinel = [0.6_f32, 0.8_f32, 0.0_f32, 0.0_f32];
+        let id = memory
+            .store_conversation_for_session_precomputed(
+                "sess-precomputed",
+                "user",
+                "arbitrary conversation turn",
+                Some(&sentinel),
+            )
+            .expect("precomputed store should not load/invoke EmbeddingModel");
+
+        let stored_bytes: Vec<u8> = memory
+            .storage()
+            .conn()
+            .query_row(
+                "SELECT embedding FROM recall_memory WHERE id = ?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let decoded = embedding::bytes_to_embedding(&stored_bytes);
+        assert_eq!(decoded, sentinel);
+
+        let session_hits = memory
+            .search_conversation_for_session_precomputed(
+                "sess-precomputed",
+                &sentinel,
+                "arbitrary",
+                5,
+            )
+            .unwrap();
+        assert_eq!(session_hits.len(), 1);
+        assert_eq!(session_hits[0].id, id);
+
+        let hnsw_hits = memory.hnsw().unwrap().search(&sentinel, 5);
+        assert!(hnsw_hits.contains(&id));
     }
 }
 pub mod diff_preference;

@@ -2,7 +2,9 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
 use super::Channel;
-use super::coordinate::{CoordinationInput, IntentClassifier, MemberProfile, coordinate_with};
+use super::coordinate::{
+    CoordinationInput, IntentClassifier, MemberProfile, coordinate_with_history,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -19,7 +21,26 @@ pub struct SpeakerPlan {
     pub optional_reply: bool,
     #[serde(default)]
     pub mode: ChannelRunMode,
+    #[serde(default)]
+    pub rounds_completed: u32,
+    #[serde(default)]
+    pub wave_start_ordinal: i64,
 }
+
+impl Default for SpeakerPlan {
+    fn default() -> Self {
+        Self {
+            agent_ids: Vec::new(),
+            optional_reply: false,
+            mode: ChannelRunMode::WorkThenReview,
+            rounds_completed: 0,
+            wave_start_ordinal: 0,
+        }
+    }
+}
+
+/// Bounded room-talk rounds, matching Grok Bot's group orchestrator.
+pub const DISCUSSION_MAX_ROUNDS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTurnAssignment {
@@ -73,11 +94,12 @@ pub fn text_addresses_all(text: &str) -> bool {
 
 /// Who should take a turn after a human post, and whether silence is allowed.
 ///
-/// Unaddressed Team messages pick a collaboration mode: work-then-review when a
-/// reviewer is present, otherwise a single owner. `@` mentions those agents
-/// only. `@all` is expanded by the room before this runs, so the mentioned set
-/// is every member and a reply is required. Direct (one member) is always
-/// required.
+/// Unaddressed Team messages pick a collaboration mode: discussion invites the
+/// whole room and members may pass; work-then-review when a reviewer is present
+/// and the classifier / instructions did not choose discussion. `@` mentions
+/// those agents only and they may pass. `@all` is expanded by the room before
+/// this runs, so the mentioned set is every member and a reply is required.
+/// Direct (one member) is always required.
 pub fn speaker_plan(channel: &Channel, mentioned_agent_ids: &[String]) -> Result<SpeakerPlan> {
     speaker_plan_with(
         channel,
@@ -103,6 +125,24 @@ pub fn speaker_plan_classified(
     members: &[MemberProfile],
     classifier: Option<&dyn IntentClassifier>,
 ) -> Result<SpeakerPlan> {
+    speaker_plan_classified_with_history(
+        channel,
+        mentioned_agent_ids,
+        user_text,
+        members,
+        classifier,
+        &[],
+    )
+}
+
+pub fn speaker_plan_classified_with_history(
+    channel: &Channel,
+    mentioned_agent_ids: &[String],
+    user_text: &str,
+    members: &[MemberProfile],
+    classifier: Option<&dyn IntentClassifier>,
+    recent_history: &[(String, String)],
+) -> Result<SpeakerPlan> {
     for agent_id in mentioned_agent_ids {
         if channel.member(agent_id).is_none() {
             bail!("agent '{agent_id}' is not a member of this channel");
@@ -111,7 +151,7 @@ pub fn speaker_plan_classified(
     if channel.members.is_empty() {
         bail!("a channel needs at least one agent");
     }
-    Ok(coordinate_with(
+    Ok(coordinate_with_history(
         CoordinationInput {
             channel,
             user_text,
@@ -119,6 +159,7 @@ pub fn speaker_plan_classified(
             members,
         },
         classifier,
+        recent_history,
     )
     .plan)
 }
@@ -132,14 +173,19 @@ pub fn parse_turn_outcome(output: &str) -> TurnOutcome {
     let trimmed = strip_wrapping_fences(output.trim());
     let last = last_nonempty_line(&trimmed);
     match normalize_outcome_token(last).as_str() {
-        "NO_REPLY" | "NOREPLY" | "PASS" => TurnOutcome::Silent,
+        "NO_REPLY" | "NOREPLY" | "NO_RESPONSE" | "NORESPONSE" | "PASS" | "(PASS)" => {
+            TurnOutcome::Silent
+        }
         "VERIFIED" => TurnOutcome::Verified,
         "CHANGES_REQUESTED" => TurnOutcome::ChangesRequested,
         "BLOCKED" => TurnOutcome::Blocked,
         "COMPLETED" => TurnOutcome::Completed,
         _ => {
             let lower = trimmed.to_ascii_lowercase();
-            if matches!(lower.as_str(), "no_reply" | "noreply" | "no reply" | "pass") {
+            if matches!(
+                lower.as_str(),
+                "no_reply" | "noreply" | "no reply" | "no_response" | "no response" | "pass"
+            ) {
                 TurnOutcome::Silent
             } else {
                 TurnOutcome::Completed
@@ -157,9 +203,16 @@ fn last_nonempty_line(text: &str) -> &str {
 }
 
 fn normalize_outcome_token(line: &str) -> String {
-    line.trim_matches(|c: char| matches!(c, '.' | '!' | '*' | '`'))
-        .to_ascii_uppercase()
-        .replace(' ', "_")
+    line.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!' | '*' | '`' | '_' | ':' | '#' | '(' | ')' | '~'
+            )
+    })
+    .trim()
+    .to_ascii_uppercase()
+    .replace([' ', '-'], "_")
 }
 
 fn is_outcome_token(line: &str) -> bool {
@@ -167,7 +220,10 @@ fn is_outcome_token(line: &str) -> bool {
         normalize_outcome_token(line).as_str(),
         "NO_REPLY"
             | "NOREPLY"
+            | "NO_RESPONSE"
+            | "NORESPONSE"
             | "PASS"
+            | "(PASS)"
             | "VERIFIED"
             | "CHANGES_REQUESTED"
             | "BLOCKED"
@@ -175,22 +231,119 @@ fn is_outcome_token(line: &str) -> bool {
     )
 }
 
-/// Body of a speaker turn with the trailing outcome token removed.
+/// Body of a speaker turn with machine outcome tokens removed.
 /// Empty when the model only returned a silence/verified token.
 pub fn visible_turn_text(output: &str) -> Option<String> {
     let trimmed = strip_wrapping_fences(output.trim());
-    let mut lines: Vec<&str> = trimmed.lines().collect();
-    while lines.last().is_some_and(|line| line.trim().is_empty()) {
-        lines.pop();
-    }
-    if lines
-        .last()
-        .is_some_and(|line| is_outcome_token(line.trim()))
-    {
-        lines.pop();
-    }
-    let body = lines.join("\n").trim().to_string();
+    let body = trimmed
+        .lines()
+        .filter(|line| !is_outcome_token(line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
     if body.is_empty() { None } else { Some(body) }
+}
+
+pub fn strip_outcome_from_messages(messages: &mut [crate::types::Message]) {
+    use crate::types::Role;
+    for message in messages.iter_mut() {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        if let Some(content) = message.content.as_mut() {
+            *content = visible_turn_text(content).unwrap_or_default();
+        }
+    }
+}
+
+/// `@Name` / `@id` tokens in speaker text that address current members.
+pub fn mentioned_member_ids(text: &str, members: &[MemberProfile]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for token in mention_tokens(text) {
+        if token.eq_ignore_ascii_case("all") {
+            for member in members {
+                if !ids.iter().any(|id| id == &member.agent_id) {
+                    ids.push(member.agent_id.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(member) = members.iter().find(|member| mention_matches(token, member)) {
+            if !ids.iter().any(|id| id == &member.agent_id) {
+                ids.push(member.agent_id.clone());
+            }
+        }
+    }
+    ids
+}
+
+/// Invite set for the current room wave: everyone, or the @-named subset
+/// collected from the last human post onward (including later agent posts).
+pub fn resolve_responders(
+    members: &[MemberProfile],
+    texts_since_last_user: &[String],
+) -> Vec<String> {
+    let mut everyone = false;
+    let mut mentioned = Vec::new();
+    for text in texts_since_last_user {
+        if text_addresses_all(text) {
+            everyone = true;
+        }
+        for id in mentioned_member_ids(text, members) {
+            if !mentioned.iter().any(|existing| existing == &id) {
+                mentioned.push(id);
+            }
+        }
+    }
+    if everyone || mentioned.is_empty() {
+        members
+            .iter()
+            .map(|member| member.agent_id.clone())
+            .collect()
+    } else {
+        members
+            .iter()
+            .filter(|member| mentioned.iter().any(|id| id == &member.agent_id))
+            .map(|member| member.agent_id.clone())
+            .collect()
+    }
+}
+
+pub fn order_round_speakers(ids: &[String], round: u32) -> Vec<String> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let offset = (round as usize) % ids.len();
+    let mut ordered = ids[offset..].to_vec();
+    ordered.extend_from_slice(&ids[..offset]);
+    ordered
+}
+
+fn mention_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace().filter_map(|token| {
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | '!' | '?' | ':' | ';' | '，' | '。' | '！' | '？' | '"' | '\''
+            )
+        });
+        trimmed.strip_prefix('@').filter(|name| !name.is_empty())
+    })
+}
+
+fn mention_matches(token: &str, member: &MemberProfile) -> bool {
+    let token = token.replace(' ', "_");
+    let name = member.name.replace(' ', "_");
+    token.eq_ignore_ascii_case(&name) || token.eq_ignore_ascii_case(&member.agent_id)
+}
+
+fn at_member_list(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("@{}", name.replace(' ', "_")))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn strip_wrapping_fences(text: &str) -> String {
@@ -233,16 +386,16 @@ pub fn group_room_orchestration_with_prior(
     prior: &[PriorSpeaker],
 ) -> String {
     let members = if member_names.is_empty() {
-        speaker_name.to_string()
+        format!("@{speaker_name}")
     } else {
-        member_names.join(", ")
+        at_member_list(member_names)
     };
     let prior_line = if prior.is_empty() {
         String::new()
     } else {
         let listed = prior
             .iter()
-            .map(|speaker| format!("{} ({})", speaker.name, speaker.status))
+            .map(|speaker| format!("@{} ({})", speaker.name.replace(' ', "_"), speaker.status))
             .collect::<Vec<_>>()
             .join(", ");
         format!("Already in this round: {listed}.\n")
@@ -255,14 +408,16 @@ pub fn group_room_orchestration_with_prior(
              The human spoke to the room, not to you specifically.\n\
              Reply only if you have something useful to add that earlier speakers did not cover, \
              in your own voice, as a person in a group conversation.\n\
-             If you would stay silent, reply with exactly NO_REPLY and nothing else."
+             To ask or hand work to a teammate, write @TheirName exactly as listed; they will get a turn.\n\
+             If you would stay silent, reply with exactly (pass) and nothing else."
         )
     } else {
         format!(
             "You are {speaker_name} in channel \"{channel_title}\". Members: {members}.\n\
              {prior_line}\
              Reply in your own voice, as a person in this conversation. \
-             If you were named with @, the human is talking to you."
+             If you were named with @, that person is talking to you.\n\
+             To ask or hand work to a teammate, write @TheirName exactly as listed; they will get a turn."
         )
     }
 }
@@ -316,18 +471,103 @@ pub fn speaker_assignment(
     }
 }
 
+/// **KV-Cache-safe static** role orchestration for `system_prompt` — contains NO
+/// per-turn changing lists like `prior` speakers or dynamic artifacts.
+pub fn static_channel_orchestration(
+    mode: ChannelRunMode,
+    channel_title: &str,
+    speaker_name: &str,
+    speaker_index: usize,
+    member_names: &[String],
+    optional_reply: bool,
+) -> String {
+    let members = if member_names.is_empty() {
+        format!("@{}", speaker_name.replace(' ', "_"))
+    } else {
+        at_member_list(member_names)
+    };
+    match mode {
+        ChannelRunMode::WorkThenReview if speaker_index == 0 => format!(
+            "You are {speaker_name}, the implementer in channel \"{channel_title}\".\n\
+             Members: {members}.\n\
+             Complete the user's request in the shared workspace. Create or modify files and verify them.\n\
+             Use `handoff_to(target_agent, task, artifacts)` to hand follow-up work or review to a teammate, \
+             and `update_room_board` to share key decisions or artifacts."
+        ),
+        ChannelRunMode::WorkThenReview => {
+            let silence = if optional_reply {
+                "If previous work is correct and you have nothing concrete to add, call `pass_turn`."
+            } else {
+                "You were asked to review; report concrete verification results even if everything looks correct."
+            };
+            format!(
+                "You are {speaker_name}, a reviewer in channel \"{channel_title}\".\n\
+                 Members: {members}.\n\
+                 Inspect prior posts, the Room Board, and workspace files. Run the implementation and report only concrete issues. \
+                 Do not redo the original task from scratch.\n\
+                 Use `handoff_to(target_agent, task, artifacts)` if someone else needs to act.\n\
+                 Never invent command output.\n\
+                 {silence}"
+            )
+        }
+        ChannelRunMode::Discussion => {
+            let guidance = if optional_reply {
+                "Reply only if you have something useful to add that earlier speakers did not cover. \
+                 Otherwise call `pass_turn` (or reply `(pass)` if tools are unavailable)."
+            } else {
+                "Reply in your own voice, as a teammate in this conversation."
+            };
+            format!(
+                "{}\n\nYou are {speaker_name} in group channel \"{channel_title}\". People here: {members}, plus the human.\n\
+                 {guidance}\n\
+                 Use `handoff_to(target_agent, task, artifacts)` (or write `@TheirName`) to hand work to a teammate, \
+                 and `update_room_board` to record shared decisions or findings.",
+                super::coordinate::ROOM_TALK_CONTRACT
+            )
+        }
+        ChannelRunMode::SingleOwner => format!(
+            "You are {speaker_name} in channel \"{channel_title}\". Members: {members}.\n\
+             Reply in your own voice and complete the request. \
+             Use `handoff_to(target_agent, task, artifacts)` if you want a teammate to help or review, \
+             and `update_room_board` to persist shared notes or artifacts."
+        ),
+    }
+}
+
+/// Format dynamic per-turn round progress (`Already in this round: ...`) for
+/// injection into the **trailing user turn**, keeping `system_prompt` KV-cache warm.
+pub fn dynamic_round_brief(prior: &[PriorSpeaker]) -> String {
+    if prior.is_empty() {
+        return String::new();
+    }
+    let listed = prior
+        .iter()
+        .map(|speaker| format!("@{} ({})", speaker.name.replace(' ', "_"), speaker.status))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("Already spoke in this round: {listed}.")
+}
+
 pub fn sequential_review_orchestration(
     speaker_name: &str,
     speaker_index: usize,
     optional_reply: bool,
     prior: &[PriorSpeaker],
     artifacts: &[String],
+    member_names: &[String],
 ) -> String {
+    let members_line = if member_names.is_empty() {
+        String::new()
+    } else {
+        format!("Members: {}.\n", at_member_list(member_names))
+    };
     if speaker_index == 0 {
         return format!(
             "You are {speaker_name}, the implementer for this work-then-review turn. \
              Complete the user's request in the shared workspace. Create or modify files and run them. \
-             Later members will verify your work."
+             Later members will verify your work.\n\
+             {members_line}\
+             To ask a teammate to take a turn, write @TheirName exactly as listed; they will get a turn."
         );
     }
     let prior_line = if prior.is_empty() {
@@ -352,9 +592,10 @@ pub fn sequential_review_orchestration(
     };
     format!(
         "You are {speaker_name}, the reviewer for this work-then-review turn.\n\
-         {prior_line}{artifact_line}\
+         {prior_line}{artifact_line}{members_line}\
          Inspect prior posts and workspace files. Run the implementation. \
          Report only concrete issues. Do not redo the original task.\n\
+         To ask a teammate to take a turn, write @TheirName exactly as listed; they will get a turn.\n\
          Never invent command output.\n\
          {silence}"
     )

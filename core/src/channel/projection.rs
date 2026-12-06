@@ -1,8 +1,24 @@
+//! Channel context projection with KV-Cache preservation.
+//!
+//! Splits projected context cleanly into:
+//! - `trusted_system_context` — **STATIC** per-channel & per-speaker prefix
+//!   (agent display name, channel title, member roster with names & descriptions,
+//!   channel instructions, workspace path). Never contains per-turn counters,
+//!   prior speakers, or dynamic artifacts so provider KV-caches stay warm.
+//! - `trailing_turn_context` — **DYNAMIC** per-turn context appended alongside
+//!   the turn's user input (run goal, budgets, shared RoomBoard, rolling channel
+//!   summary, referenced artifacts, recalled AgentMemory, and live user steering).
+
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::types::Message;
 
-use super::{Channel, ChannelEntry, ChannelEntryType, ChannelRun, RECENT_ENTRY_LIMIT};
+use super::coordinate::MemberProfile;
+use super::{Channel, ChannelEntry, ChannelEntryType, ChannelRun, RECENT_ENTRY_LIMIT, RoomBoard};
+
+const ROLLING_SUMMARY_MAX_LINES: usize = 16;
+const ROLLING_SUMMARY_LINE_CHARS: usize = 140;
 
 /// Entries a run may see: history through its UserPost, plus later posts from
 /// already-completed earlier runs, plus this run's own posts. Later queued
@@ -38,6 +54,12 @@ pub struct ChannelContext {
     pub instructions: String,
     pub members: Vec<String>,
     pub current_lead: String,
+    /// Map of `agent_id -> display_name` so prompts show human-readable names instead of UUIDs.
+    #[serde(default)]
+    pub member_names: HashMap<String, String>,
+    /// Rich roster lines (`- @Name: description`) for static system identity.
+    #[serde(default)]
+    pub member_roster: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,13 +84,22 @@ pub struct AgentTurnContext {
     pub memory: Vec<String>,
     pub workspace_path: String,
     pub workspace_access: String,
+    #[serde(default)]
+    pub board: RoomBoard,
+    #[serde(default)]
+    pub user_interjections: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ProjectedTurnInput {
-    /// Runtime-owned Channel identity. Must be merged into the agent system
+    /// Runtime-owned static Channel identity. Merged into the agent system
     /// prompt — never passed through `Subagent::with_history()`.
+    /// Kept byte-for-byte invariant across turns in a channel for KV-Cache hits.
     pub trusted_system_context: String,
+    /// Dynamic per-turn context (run goal, shared RoomBoard, rolling summary,
+    /// artifacts, recalled memory, user interjections). Appended to the trailing
+    /// turn input rather than mutating the cached system prefix.
+    pub trailing_turn_context: String,
     pub history: Vec<Message>,
     pub artifacts: Vec<String>,
     pub workspace_path: String,
@@ -78,6 +109,7 @@ impl AgentTurnContext {
     pub fn to_projected_input(&self) -> ProjectedTurnInput {
         ProjectedTurnInput {
             trusted_system_context: self.system_block(),
+            trailing_turn_context: self.trailing_context_block(),
             history: self.history_messages(),
             artifacts: self.artifacts.clone(),
             workspace_path: self.workspace_path.clone(),
@@ -87,6 +119,15 @@ impl AgentTurnContext {
     /// History only. Trusted Channel identity lives in `system_block()`.
     pub fn to_messages(&self) -> Vec<Message> {
         self.history_messages()
+    }
+
+    fn display_name<'a>(&'a self, agent_id: &'a str) -> &'a str {
+        self.channel
+            .member_names
+            .get(agent_id)
+            .map(String::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(agent_id)
     }
 
     fn history_messages(&self) -> Vec<Message> {
@@ -101,58 +142,56 @@ impl AgentTurnContext {
             }
             if entry.entry_type == ChannelEntryType::AgentPost && entry.author == self.agent_id {
                 messages.push(Message::assistant(&entry.text()));
-            } else if let Some(block) = render_entry(entry) {
+            } else if let Some(block) = render_entry(entry, &self.channel.member_names) {
                 messages.push(Message::user(&block));
             }
         }
         if let Some(delegation) = &self.delegation {
+            let lead_name = self.display_name(&self.channel.current_lead);
             messages.push(Message::user(&format!(
-                "Delegation from lead {}:\n{delegation}",
-                self.channel.current_lead
+                "Delegation from {lead_name}:\n{delegation}"
             )));
         }
         messages
     }
 
+    /// **Static** per-channel system context — safe for provider KV-Cache prefix pinning.
+    /// Does NOT include per-turn volatile counters, run status, prior speakers, or artifacts.
     pub fn system_block(&self) -> String {
-        let mut lines = vec![
-            format!(
-                "You are agent {} in channel {}.",
-                self.agent_id, self.channel.title
-            ),
-            format!("Channel members: {}.", self.channel.members.join(", ")),
-            format!("Current lead: {}.", self.channel.current_lead),
-        ];
+        let self_name = self.display_name(&self.agent_id);
+        let lead_name = self.display_name(&self.channel.current_lead);
+        let mut lines = vec![format!(
+            "You are @{} (id={}) in channel \"{}\".",
+            self_name.replace(' ', "_"),
+            self.agent_id,
+            self.channel.title
+        )];
+        if !self.channel.member_roster.is_empty() {
+            lines.push(format!(
+                "Channel members:\n{}",
+                self.channel.member_roster.join("\n")
+            ));
+        } else {
+            let formatted_members: Vec<String> = self
+                .channel
+                .members
+                .iter()
+                .map(|id| format!("@{}", self.display_name(id).replace(' ', "_")))
+                .collect();
+            lines.push(format!("Channel members: {}.", formatted_members.join(", ")));
+        }
+        lines.push(format!("Current lead: @{}.", lead_name.replace(' ', "_")));
         if !self.channel.instructions.trim().is_empty() {
             lines.push(format!(
                 "Channel instructions:\n{}",
                 self.channel.instructions
             ));
         }
-        if !self.summary.trim().is_empty() {
-            lines.push(format!("Channel summary:\n{}", self.summary));
-        }
-        if !self.run.goal.trim().is_empty() {
-            lines.push(format!("Current run goal: {}", self.run.goal));
-        }
-        lines.push(format!(
-            "Run status: {}. Budgets remaining: {} messages, {} turns.",
-            self.run.status, self.run.messages_remaining, self.run.turns_remaining
-        ));
         if !self.workspace_path.is_empty() {
             lines.push(format!(
                 "Workspace: {} ({})",
                 self.workspace_path, self.workspace_access
             ));
-        }
-        if !self.artifacts.is_empty() {
-            lines.push(format!(
-                "Referenced artifacts: {}.",
-                self.artifacts.join(", ")
-            ));
-        }
-        if !self.memory.is_empty() {
-            lines.push(format!("Agent memory:\n- {}", self.memory.join("\n- ")));
         }
         lines.push(
             "Only your own previous posts in this channel are your assistant history. \
@@ -161,8 +200,50 @@ impl AgentTurnContext {
         );
         lines.join("\n")
     }
+
+    /// **Dynamic** per-turn trailing context injected alongside the current turn's user input.
+    /// Keeping volatile run state out of `system_block()` preserves provider KV-Cache hits.
+    pub fn trailing_context_block(&self) -> String {
+        let mut sections = Vec::new();
+        if !self.run.goal.trim().is_empty() {
+            sections.push(format!("Current run goal: {}", self.run.goal));
+        }
+        sections.push(format!(
+            "Run status: {}. Budgets remaining: {} messages, {} turns.",
+            self.run.status, self.run.messages_remaining, self.run.turns_remaining
+        ));
+        if !self.board.is_empty() {
+            sections.push(format!(
+                "Shared Room Board:\n{}",
+                self.board.render_markdown()
+            ));
+        }
+        if !self.summary.trim().is_empty() {
+            sections.push(format!("Earlier channel summary:\n{}", self.summary));
+        }
+        if !self.artifacts.is_empty() {
+            sections.push(format!(
+                "Referenced workspace artifacts: {}.",
+                self.artifacts.join(", ")
+            ));
+        }
+        if !self.memory.is_empty() {
+            sections.push(format!(
+                "Your persona memory:\n- {}",
+                self.memory.join("\n- ")
+            ));
+        }
+        if !self.user_interjections.is_empty() {
+            sections.push(format!(
+                "New human messages posted while this run was active (prioritize these):\n- {}",
+                self.user_interjections.join("\n- ")
+            ));
+        }
+        sections.join("\n\n")
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn project(
     channel: &Channel,
     run: &ChannelRun,
@@ -174,6 +255,54 @@ pub fn project(
     workspace_path: &str,
     workspace_access: &str,
 ) -> AgentTurnContext {
+    let profiles = MemberProfile::from_channel(channel);
+    project_enriched(
+        channel,
+        run,
+        agent_id,
+        entries,
+        request,
+        delegation,
+        memory,
+        workspace_path,
+        workspace_access,
+        &profiles,
+        RoomBoard::default(),
+        Vec::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_enriched(
+    channel: &Channel,
+    run: &ChannelRun,
+    agent_id: &str,
+    entries: &[ChannelEntry],
+    request: &str,
+    delegation: Option<&str>,
+    memory: Vec<String>,
+    workspace_path: &str,
+    workspace_access: &str,
+    profiles: &[MemberProfile],
+    board: RoomBoard,
+    user_interjections: Vec<String>,
+) -> AgentTurnContext {
+    let mut member_names = HashMap::new();
+    let mut member_roster = Vec::new();
+    for profile in profiles {
+        member_names.insert(profile.agent_id.clone(), profile.name.clone());
+        let handle = format!("@{}", profile.name.replace(' ', "_"));
+        let desc = profile.description.trim();
+        let line = if !desc.is_empty() {
+            format!("- {handle}: {}", clip_single_line(desc, 160))
+        } else if !profile.skills.is_empty() {
+            format!("- {handle} (skills: {})", profile.skills.join(", "))
+        } else {
+            format!("- {handle}")
+        };
+        member_roster.push(line);
+    }
+
     let relevant: Vec<ChannelEntry> = if delegation.is_some() {
         entries
             .iter()
@@ -187,14 +316,15 @@ pub fn project(
     } else {
         entries.to_vec()
     };
-    let timeline = relevant
-        .into_iter()
-        .rev()
-        .take(RECENT_ENTRY_LIMIT)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+
+    let split_idx = relevant.len().saturating_sub(RECENT_ENTRY_LIMIT);
+    let summary = if split_idx > 0 {
+        summarize_older_entries(&relevant[..split_idx], &member_names)
+    } else {
+        String::new()
+    };
+    let timeline = relevant.into_iter().skip(split_idx).collect();
+
     AgentTurnContext {
         agent_id: agent_id.to_string(),
         channel: ChannelContext {
@@ -207,6 +337,8 @@ pub fn project(
                 .map(|member| member.agent_id.clone())
                 .collect(),
             current_lead: run.lead_agent_id.clone(),
+            member_names,
+            member_roster,
         },
         run: RunContext {
             id: run.id.clone(),
@@ -218,11 +350,69 @@ pub fn project(
         request: request.to_string(),
         delegation: delegation.map(str::to_string),
         timeline,
-        summary: String::new(),
+        summary,
         artifacts: artifacts_from(entries),
         memory,
         workspace_path: workspace_path.to_string(),
         workspace_access: workspace_access.to_string(),
+        board,
+        user_interjections,
+    }
+}
+
+/// Deterministic, zero-cost rolling summary of older entries truncated beyond
+/// `RECENT_ENTRY_LIMIT`, preserving speaker names, intent, and key outcomes.
+fn summarize_older_entries(
+    older: &[ChannelEntry],
+    member_names: &HashMap<String, String>,
+) -> String {
+    let mut lines = Vec::new();
+    let start = older.len().saturating_sub(ROLLING_SUMMARY_MAX_LINES);
+    if start > 0 {
+        lines.push(format!("({start} earlier entries omitted)"));
+    }
+    for entry in &older[start..] {
+        let text = clip_single_line(&entry.text(), ROLLING_SUMMARY_LINE_CHARS);
+        if text.is_empty() {
+            continue;
+        }
+        match entry.entry_type {
+            ChannelEntryType::UserPost => lines.push(format!("- Human: {text}")),
+            ChannelEntryType::AgentPost => {
+                let name = member_names
+                    .get(&entry.author)
+                    .map(String::as_str)
+                    .unwrap_or(&entry.author);
+                lines.push(format!("- {name}: {text}"));
+            }
+            ChannelEntryType::DelegationCard => {
+                let from = entry
+                    .payload
+                    .get("from_agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&entry.author);
+                let to = entry
+                    .payload
+                    .get("to_agent_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("member");
+                let from_name = member_names.get(from).map(String::as_str).unwrap_or(from);
+                let to_name = member_names.get(to).map(String::as_str).unwrap_or(to);
+                lines.push(format!("- Handoff {from_name} → {to_name}: {text}"));
+            }
+            _ => {}
+        }
+    }
+    lines.join("\n")
+}
+
+fn clip_single_line(text: &str, max_chars: usize) -> String {
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.chars().count() <= max_chars {
+        compact
+    } else {
+        let truncated: String = compact.chars().take(max_chars).collect();
+        format!("{truncated}…")
     }
 }
 
@@ -246,14 +436,24 @@ fn artifacts_from(entries: &[ChannelEntry]) -> Vec<String> {
     artifacts
 }
 
-fn render_entry(entry: &ChannelEntry) -> Option<String> {
+fn render_entry(
+    entry: &ChannelEntry,
+    member_names: &HashMap<String, String>,
+) -> Option<String> {
     let text = entry.text();
     if text.trim().is_empty() && entry.entry_type != ChannelEntryType::MembershipEvent {
         return None;
     }
     match entry.entry_type {
         ChannelEntryType::UserPost => Some(format!("User:\n{text}")),
-        ChannelEntryType::AgentPost => Some(format!("Agent {}:\n{text}", entry.author)),
+        ChannelEntryType::AgentPost => {
+            let display = member_names
+                .get(&entry.author)
+                .map(String::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&entry.author);
+            Some(format!("Agent {display}:\n{text}"))
+        }
         ChannelEntryType::DelegationCard => {
             let from = entry
                 .payload
@@ -265,7 +465,9 @@ fn render_entry(entry: &ChannelEntry) -> Option<String> {
                 .get("to_agent_id")
                 .and_then(|value| value.as_str())
                 .unwrap_or("member");
-            Some(format!("Delegation {from} → {to}:\n{text}"))
+            let from_name = member_names.get(from).map(String::as_str).unwrap_or(from);
+            let to_name = member_names.get(to).map(String::as_str).unwrap_or(to);
+            Some(format!("Delegation {from_name} → {to_name}:\n{text}"))
         }
         ChannelEntryType::MembershipEvent => Some(format!("Channel event: {text}")),
         ChannelEntryType::ApprovalRequest

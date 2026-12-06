@@ -8,14 +8,15 @@ export function channelWorkStatus(
   nameOf: (agentId: string) => string,
   currentSpeaker?: string,
 ): string | null {
-  const running = turns.find((turn) => turn.status === "running");
+  const runningList = turns.filter((turn) => turn.status === "running");
   const queued = turns.filter((turn) => turn.status === "queued");
-  if (running) {
+  if (runningList.length > 0) {
+    const activeNames = runningList.map((turn) => nameOf(turn.agent_id)).join(", ");
     const waiting = queued[0];
     if (waiting) {
-      return `${nameOf(running.agent_id)} · Working · ${nameOf(waiting.agent_id)} waiting`;
+      return `${activeNames} · Working · ${nameOf(waiting.agent_id)} waiting`;
     }
-    return `${nameOf(running.agent_id)} · Working`;
+    return `${activeNames} · Working`;
   }
   const previous = [...turns]
     .reverse()

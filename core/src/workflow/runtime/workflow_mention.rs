@@ -13,9 +13,10 @@ use tokio_util::sync::CancellationToken;
 use crate::tools::Tool;
 
 use super::{
-    DurableWorkflowRuntime, NodeKey, NodeKind, NodeSpec, ObserveRun, RetryPolicy, RunScope,
-    StartRun, ValueExpr, WorkflowAuthoringService, WorkflowCommand, WorkflowPolicy,
-    WorkflowRuntime, WorkflowSource, WorkflowSpec, WorkflowStore, reducer::validate_spec,
+    DurableWorkflowRuntime, EffectPolicy, NodeKey, NodeKind, NodeSpec, ObserveRun, ResourceClaim,
+    RetryPolicy, RunScope, StartRun, ValueExpr, WorkflowAuthoringService, WorkflowCommand,
+    WorkflowPolicy, WorkflowRuntime, WorkflowSource, WorkflowSpec, WorkflowStore,
+    reducer::validate_spec,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +124,8 @@ impl WorkflowMentionCompiler {
                 );
             }
             used.insert(task.workflow_id.clone());
+            let effect = infer_child_effect_policy(child_spec);
+            let resources = infer_child_resources(child_spec, effect);
             nodes.push(NodeSpec {
                 key: task.key,
                 kind: NodeKind::ChildWorkflow {
@@ -135,8 +138,8 @@ impl WorkflowMentionCompiler {
                     backoff_ms: 0,
                 },
                 timeout_ms: None,
-                effect: super::EffectPolicy::ReadOnly,
-                resources: Vec::new(),
+                effect,
+                resources,
             });
         }
         for mention in &manifest.mentions {
@@ -156,6 +159,40 @@ impl WorkflowMentionCompiler {
         validate_spec(&spec)?;
         Ok(spec)
     }
+}
+
+fn infer_child_effect_policy(spec: &WorkflowSpec) -> EffectPolicy {
+    let rank = |effect: EffectPolicy| match effect {
+        EffectPolicy::Pure => 0,
+        EffectPolicy::ReadOnly => 1,
+        EffectPolicy::WorkspaceWrite => 2,
+        EffectPolicy::External => 3,
+    };
+    spec.nodes
+        .iter()
+        .map(|node| node.effect)
+        .max_by_key(|effect| rank(*effect))
+        .unwrap_or(EffectPolicy::ReadOnly)
+}
+
+fn infer_child_resources(spec: &WorkflowSpec, effect: EffectPolicy) -> Vec<ResourceClaim> {
+    let mut claims: BTreeMap<String, bool> = BTreeMap::new();
+    for node in &spec.nodes {
+        for claim in &node.resources {
+            let entry = claims.entry(claim.resource.clone()).or_insert(false);
+            *entry |= claim.exclusive;
+        }
+    }
+    if effect == EffectPolicy::WorkspaceWrite {
+        claims.insert("workspace".to_string(), true);
+    }
+    claims
+        .into_iter()
+        .map(|(resource, exclusive)| ResourceClaim {
+            resource,
+            exclusive,
+        })
+        .collect()
 }
 
 pub struct WorkflowMentionTool<S: WorkflowStore> {
@@ -254,7 +291,11 @@ impl<S: WorkflowStore> Tool for WorkflowMentionTool<S> {
                 scope: self.scope.clone(),
             })
             .await?;
+        let notifier = self.runtime.run_notifier(&receipt.run_id);
         loop {
+            let notified = notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let observation = self
                 .runtime
                 .observe(ObserveRun {
@@ -281,7 +322,8 @@ impl<S: WorkflowStore> Tool for WorkflowMentionTool<S> {
                     ).await;
                     bail!("parent agent run was cancelled");
                 }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
             }
         }
     }
@@ -417,5 +459,181 @@ mod tests {
             )
             .expect("compile");
         assert!(matches!(spec.nodes[0].kind, NodeKind::ChildWorkflow { .. }));
+    }
+
+    #[test]
+    fn compiles_child_workflow_effect_policy_and_resources_from_child_nodes() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let storage =
+            Storage::new(directory.path().join("db.sqlite").to_str().expect("path")).expect("db");
+        let store = Arc::new(InMemoryWorkflowStore::default());
+        let authoring = Arc::new(WorkflowAuthoringService::new(storage, store).expect("authoring"));
+
+        let ro_draft = authoring
+            .apply_draft(
+                ApplyWorkflowDraft {
+                    request_id: "create-ro".into(),
+                    draft_id: None,
+                    expected_version: None,
+                    workflow: WorkflowDraftSpec {
+                        name: "Reader".into(),
+                        description: String::new(),
+                        input_schema: json!({}),
+                        steps: vec![DraftStep {
+                            key: NodeKey::from("read"),
+                            agent: AgentBinding::Inline {
+                                blueprint: InlineAgentBlueprint {
+                                    name: "Reader".into(),
+                                    description: String::new(),
+                                    system_prompt: "Read files".into(),
+                                    model: String::new(),
+                                    skills: Vec::new(),
+                                    tools: vec!["read_file".into()],
+                                    permission_mode: "standard".into(),
+                                    max_iterations: 5,
+                                    max_context_tokens: 1000,
+                                    icon: String::new(),
+                                    color: String::new(),
+                                },
+                            },
+                            instruction: "Read output".into(),
+                            inputs: BTreeMap::new(),
+                            after: Vec::new(),
+                            retry: RetryPolicy::default(),
+                            timeout_ms: None,
+                        }],
+                        result: ValueExpr::NodeOutput {
+                            node: NodeKey::from("read"),
+                            pointer: String::new(),
+                        },
+                        policy: WorkflowPolicy::default(),
+                    },
+                },
+                &PermissionConfig::default(),
+            )
+            .expect("ro draft");
+        let ro_published = authoring
+            .publish(PublishWorkflowDraft {
+                request_id: "publish-ro".into(),
+                draft_id: ro_draft.draft_id,
+                expected_version: ro_draft.version,
+            })
+            .expect("ro publish");
+
+        let draft = authoring
+            .apply_draft(
+                ApplyWorkflowDraft {
+                    request_id: "create-writer".into(),
+                    draft_id: None,
+                    expected_version: None,
+                    workflow: WorkflowDraftSpec {
+                        name: "Writer".into(),
+                        description: String::new(),
+                        input_schema: json!({}),
+                        steps: vec![DraftStep {
+                            key: NodeKey::from("write"),
+                            agent: AgentBinding::Inline {
+                                blueprint: InlineAgentBlueprint {
+                                    name: "Writer".into(),
+                                    description: String::new(),
+                                    system_prompt: "Write file".into(),
+                                    model: String::new(),
+                                    skills: Vec::new(),
+                                    tools: vec!["write_file".into()],
+                                    permission_mode: "standard".into(),
+                                    max_iterations: 5,
+                                    max_context_tokens: 1000,
+                                    icon: String::new(),
+                                    color: String::new(),
+                                },
+                            },
+                            instruction: "Write output".into(),
+                            inputs: BTreeMap::new(),
+                            after: Vec::new(),
+                            retry: RetryPolicy::default(),
+                            timeout_ms: None,
+                        }],
+                        result: ValueExpr::NodeOutput {
+                            node: NodeKey::from("write"),
+                            pointer: String::new(),
+                        },
+                        policy: WorkflowPolicy::default(),
+                    },
+                },
+                &PermissionConfig::default(),
+            )
+            .expect("draft");
+        let published = authoring
+            .publish(PublishWorkflowDraft {
+                request_id: "publish-writer".into(),
+                draft_id: draft.draft_id,
+                expected_version: draft.version,
+            })
+            .expect("publish");
+        let compiler = WorkflowMentionCompiler::new(authoring);
+        let ro_spec = compiler
+            .compile(
+                &WorkflowMentionManifest {
+                    mentions: vec![WorkflowMention {
+                        workflow_id: ro_published.workflow_id.clone(),
+                        revision_id: ro_published.revision_id.0.clone(),
+                        scope: "user".into(),
+                        display_token: "@workflow:Reader".into(),
+                        optional: false,
+                    }],
+                },
+                WorkflowMentionPlan {
+                    tasks: vec![WorkflowMentionTask {
+                        key: NodeKey::from("read_task"),
+                        workflow_id: ro_published.workflow_id,
+                        depends_on: Vec::new(),
+                        inputs: BTreeMap::new(),
+                    }],
+                    result: ValueExpr::NodeOutput {
+                        node: NodeKey::from("read_task"),
+                        pointer: String::new(),
+                    },
+                    policy: WorkflowPolicy::default(),
+                },
+            )
+            .expect("compile ro");
+        assert_eq!(ro_spec.nodes[0].effect, EffectPolicy::ReadOnly);
+        assert!(ro_spec.nodes[0].resources.is_empty());
+
+        let spec = compiler
+            .compile(
+                &WorkflowMentionManifest {
+                    mentions: vec![WorkflowMention {
+                        workflow_id: published.workflow_id.clone(),
+                        revision_id: published.revision_id.0.clone(),
+                        scope: "user".into(),
+                        display_token: "@workflow:Writer".into(),
+                        optional: false,
+                    }],
+                },
+                WorkflowMentionPlan {
+                    tasks: vec![WorkflowMentionTask {
+                        key: NodeKey::from("write_task"),
+                        workflow_id: published.workflow_id,
+                        depends_on: Vec::new(),
+                        inputs: BTreeMap::new(),
+                    }],
+                    result: ValueExpr::NodeOutput {
+                        node: NodeKey::from("write_task"),
+                        pointer: String::new(),
+                    },
+                    policy: WorkflowPolicy::default(),
+                },
+            )
+            .expect("compile");
+        assert_eq!(spec.nodes[0].effect, EffectPolicy::WorkspaceWrite);
+        assert!(
+            spec.nodes[0]
+                .resources
+                .iter()
+                .any(|claim| claim.resource == "workspace" && claim.exclusive),
+            "expected exclusive workspace resource claim, got {:?}",
+            spec.nodes[0].resources
+        );
     }
 }

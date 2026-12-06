@@ -92,33 +92,48 @@ impl HNSWIndex {
     }
 
     /// Search for the top_k nearest neighbors to the query embedding.
-    /// Merges HNSW results with brute-force fallback results.
+    /// Merges HNSW results with brute-force fallback results by distance before truncation.
     pub fn search(&self, query: &[f32], top_k: usize) -> Vec<String> {
-        let map = self.map.read().expect("HNSW lock poisoned");
-        let query_point = NormalizedEmbedding(query.to_vec());
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let query_norm = normalize_embedding(query);
+        let query_point = NormalizedEmbedding(query_norm.clone());
 
-        let mut ids: Vec<String> = Vec::new();
+        let mut scored: Vec<(f32, String)> = Vec::new();
 
         // Search HNSW index
-        if !map.iter().next().is_none() {
-            let mut search = Search::default();
-            let results = map.search(&query_point, &mut search);
-            ids.extend(results.map(|item| item.value.clone()));
+        {
+            let map = self.map.read().expect("HNSW lock poisoned");
+            if map.iter().next().is_some() {
+                let mut search = Search::default();
+                let results = map.search(&query_point, &mut search);
+                scored.extend(results.map(|item| (item.distance, item.value.clone())));
+            }
         }
 
-        // Brute-force search fallback records
-        let fb = self.fallback.read().expect("HNSW fallback lock poisoned");
-        if !fb.is_empty() {
-            let mut scored: Vec<(f32, String)> = fb
-                .iter()
-                .map(|(id, emb)| (cosine_similarity(query, emb), id.clone()))
-                .collect();
-            scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let extra: Vec<String> = scored.into_iter().map(|(_, id)| id).collect();
-            ids.extend(extra);
+        // Brute-force search fallback records (same cosine distance metric: 1.0 - dot)
+        {
+            let fb = self.fallback.read().expect("HNSW fallback lock poisoned");
+            for (id, emb) in fb.iter() {
+                let sim = cosine_similarity(&query_norm, emb).clamp(-1.0, 1.0);
+                let distance = 1.0 - sim;
+                scored.push((distance, id.clone()));
+            }
         }
 
-        ids.truncate(top_k);
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut seen = std::collections::HashSet::with_capacity(scored.len());
+        let mut ids = Vec::with_capacity(top_k.min(scored.len()));
+        for (_, id) in scored {
+            if seen.insert(id.clone()) {
+                ids.push(id);
+                if ids.len() >= top_k {
+                    break;
+                }
+            }
+        }
         ids
     }
 }
@@ -184,5 +199,29 @@ mod tests {
         let raw = vec![0.0; 10];
         let normalized = normalize_embedding(&raw);
         assert_eq!(normalized, raw);
+    }
+
+    #[test]
+    fn test_search_returns_newly_inserted_fallback_past_160_initial_vectors() {
+        // Build an HnswMap with 180 initial records pointed away from target [1, 0, 0, 0]
+        let mut initial = Vec::with_capacity(180);
+        for i in 0..180 {
+            let angle = (i as f32) * 0.01;
+            initial.push((
+                format!("init-{i}"),
+                normalize_embedding(&[0.0, 1.0, angle.cos(), angle.sin()]),
+            ));
+        }
+        let index = HNSWIndex::from_records(initial).unwrap();
+
+        let target = vec![1.0, 0.0, 0.0, 0.0];
+        index.add_fallback("fresh-runtime-memory".to_string(), target.clone());
+
+        let results = index.search(&target, 5);
+        assert_eq!(
+            results.first().map(String::as_str),
+            Some("fresh-runtime-memory"),
+            "fallback vector must be ranked by distance ahead of distant initial graph results: {results:?}"
+        );
     }
 }

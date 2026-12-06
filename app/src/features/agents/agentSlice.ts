@@ -63,11 +63,6 @@ export const deleteAgent = createAsyncThunk<string, string>(
   },
 );
 
-export const runAgentStandalone = createAsyncThunk<string, { agentId: string; input: string; sessionId?: string }>(
-  'agents/runStandalone',
-  async ({ agentId, input, sessionId }) =>
-    invoke<string>('run_agent_standalone', { agentId, input, sessionId }),
-);
 
 export const searchAgentMemory = createAsyncThunk<
   AgentMemoryRecord[],
@@ -94,8 +89,6 @@ interface AgentState {
   history: AgentHistoryEntry[];
   memories: AgentMemoryRecord[];
   skillsLoading: boolean;
-  running: boolean;
-  runOutput: string | null;
 }
 
 const initialState: AgentState = {
@@ -107,8 +100,6 @@ const initialState: AgentState = {
   history: [],
   memories: [],
   skillsLoading: false,
-  running: false,
-  runOutput: null,
 };
 
 const agentSlice = createSlice({
@@ -120,10 +111,6 @@ const agentSlice = createSlice({
     },
     setSelectedChannel(state, action: PayloadAction<string | null>) {
       state.selectedChannelId = action.payload;
-    },
-    clearAgentRun(state) {
-      state.running = false;
-      state.runOutput = null;
     },
     clearAgentError(state) {
       state.error = null;
@@ -157,18 +144,6 @@ const agentSlice = createSlice({
           state.selectedChannelId = null;
         }
       })
-      .addCase(runAgentStandalone.pending, (state) => {
-        state.running = true;
-        state.runOutput = null;
-      })
-      .addCase(runAgentStandalone.fulfilled, (state, action) => {
-        state.running = false;
-        state.runOutput = action.payload;
-      })
-      .addCase(runAgentStandalone.rejected, (state, action) => {
-        state.running = false;
-        state.error = action.error.message ?? 'Agent run failed';
-      })
       .addCase(fetchAgentHistory.fulfilled, (state, action) => {
         state.history = action.payload;
       })
@@ -178,5 +153,5 @@ const agentSlice = createSlice({
   },
 });
 
-export const { setSelectedAgent, setSelectedChannel, clearAgentRun, clearAgentError } = agentSlice.actions;
+export const { setSelectedAgent, setSelectedChannel, clearAgentError } = agentSlice.actions;
 export default agentSlice.reducer;

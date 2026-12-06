@@ -273,7 +273,7 @@ export const Sidebar = memo(function Sidebar({
     window.addEventListener("agent-conversations-changed", refresh);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") refresh();
-    }, 2000);
+    }, 8000);
     return () => {
       window.removeEventListener("agent-conversations-changed", refresh);
       window.clearInterval(timer);

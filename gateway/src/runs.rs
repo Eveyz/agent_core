@@ -44,12 +44,28 @@ pub async fn start_run_on_agent(
     // Cursor semantics: only one active run per agent.
     ensure_agent_idle(state, record).await?;
 
-    if let Some(ref mode) = body.mode {
-        let rm = state.run_manager.lock().await;
-        if let Some(parsed) = parse_agent_mode(mode) {
-            rm.set_mode(parsed);
+    let effective_mode = body
+        .mode
+        .as_deref()
+        .or(record.mode.as_deref())
+        .and_then(parse_agent_mode);
+    let mut effective_model = record.model.clone();
+    if effective_model.is_none()
+        && let Some(storage) = state.registry_storage().await
+    {
+        let agent_id = record.id.clone();
+        if let Ok(Ok(def)) =
+            tokio::task::spawn_blocking(move || agent_core::agent_registry::get(&storage, &agent_id))
+                .await
+            && !def.model.trim().is_empty()
+        {
+            effective_model = Some(def.model);
         }
     }
+
+    let scoped_rm = state
+        .scoped_run_manager(effective_model.as_deref(), effective_mode)
+        .await?;
 
     // Resume session history.
     let sm = state.session_manager.clone();
@@ -63,7 +79,7 @@ pub async fn start_run_on_agent(
 
     let cwd = record.workspace.path.clone();
     let created = {
-        let rm = state.run_manager.lock().await;
+        let rm = scoped_rm.lock().await;
         rm.create_run_with_workdir(
             &body.prompt.text,
             Some(record.id.clone()),
@@ -76,11 +92,17 @@ pub async fn start_run_on_agent(
         .map_err(|e| ApiError::Internal(e.to_string()))?
     };
 
+    state
+        .register_run_manager(&created.run_id, scoped_rm.clone())
+        .await;
+
     {
-        let rm = state.run_manager.lock().await;
-        rm.command(&created.run_id, RunCommand::Start)
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?;
+        let rm = scoped_rm.lock().await;
+        if let Err(e) = rm.command(&created.run_id, RunCommand::Start).await {
+            drop(rm);
+            state.unregister_run_manager(&created.run_id).await;
+            return Err(ApiError::Internal(e.to_string()));
+        }
     }
 
     // Persist run metadata + spawn terminal-status watcher.
@@ -107,8 +129,9 @@ pub async fn start_run_on_agent(
 }
 
 async fn ensure_agent_idle(state: &AppState, record: &AgentRecord) -> Result<(), ApiError> {
-    let rm = state.run_manager.lock().await;
     for run_id in &record.run_ids {
+        let rm_arc = state.run_manager_for(run_id).await;
+        let rm = rm_arc.lock().await;
         if let Ok(st) = rm.run_state(run_id).await {
             if st.is_alive() {
                 return Err(ApiError::Conflict(format!(
@@ -124,13 +147,17 @@ async fn ensure_agent_idle(state: &AppState, record: &AgentRecord) -> Result<(),
 fn spawn_run_watcher(state: AppState, agent_id: String, run_id: String) {
     tokio::spawn(async move {
         let started = std::time::Instant::now();
+        let rm_arc = state.run_manager_for(&run_id).await;
         loop {
             tokio::time::sleep(Duration::from_millis(400)).await;
             let st = {
-                let rm = state.run_manager.lock().await;
+                let rm = rm_arc.lock().await;
                 rm.run_state(&run_id).await.ok()
             };
-            let Some(st) = st else { break };
+            let Some(st) = st else {
+                state.unregister_run_manager(&run_id).await;
+                break;
+            };
             if !st.is_terminal() {
                 continue;
             }
@@ -139,7 +166,7 @@ fn spawn_run_watcher(state: AppState, agent_id: String, run_id: String) {
                 RunState::Completed => {
                     // Try to pull final text from the event log.
                     let text = {
-                        let rm = state.run_manager.lock().await;
+                        let rm = rm_arc.lock().await;
                         rm.load_run_log(&run_id).ok().and_then(|envs| {
                             envs.into_iter().rev().find_map(|e| match e.event {
                                 RunEvent::RunCompleted { final_text } => Some(final_text),
@@ -152,7 +179,7 @@ fn spawn_run_watcher(state: AppState, agent_id: String, run_id: String) {
                 RunState::Cancelled => ("CANCELLED", None),
                 RunState::Failed => {
                     let text = {
-                        let rm = state.run_manager.lock().await;
+                        let rm = rm_arc.lock().await;
                         rm.load_run_log(&run_id).ok().and_then(|envs| {
                             envs.into_iter().rev().find_map(|e| match e.event {
                                 RunEvent::RunFailed { error } => Some(error),
@@ -174,6 +201,7 @@ fn spawn_run_watcher(state: AppState, agent_id: String, run_id: String) {
                     run.result = result.clone();
                 }
             });
+            state.unregister_run_manager(&run_id).await;
             break;
         }
     });
@@ -230,7 +258,8 @@ pub async fn list_runs(
 
 async fn live_run_view(state: &AppState, r: &RunRecord) -> RunView {
     let mut view = r.to_view();
-    let rm = state.run_manager.lock().await;
+    let rm_arc = state.run_manager_for(&r.id).await;
+    let rm = rm_arc.lock().await;
     if let Ok(st) = rm.run_state(&r.id).await {
         view.status = map_status(&st).to_string();
     }
@@ -267,7 +296,8 @@ pub async fn cancel_run(
     }
 
     {
-        let rm = state.run_manager.lock().await;
+        let rm_arc = state.run_manager_for(&run_id).await;
+        let rm = rm_arc.lock().await;
         let st = rm
             .run_state(&run_id)
             .await
@@ -304,13 +334,14 @@ pub async fn stream_run(
     }
 
     // Replay from event log, then live-tail.
+    let rm_arc = state.run_manager_for(&run_id).await;
     let replay = {
-        let rm = state.run_manager.lock().await;
+        let rm = rm_arc.lock().await;
         rm.load_run_log(&run_id).unwrap_or_default()
     };
 
     let live_rx = {
-        let rm = state.run_manager.lock().await;
+        let rm = rm_arc.lock().await;
         rm.subscribe(&run_id).await.ok()
     };
 
@@ -353,7 +384,8 @@ pub async fn approve(
     }
 
     let choice = parse_choice(&body.choice)?;
-    let rm = state.run_manager.lock().await;
+    let rm_arc = state.run_manager_for(&run_id).await;
+    let rm = rm_arc.lock().await;
     let ok = rm
         .resolve_approval(Some(&run_id), &body.prompt_id, choice)
         .await;
@@ -386,7 +418,8 @@ pub async fn answer(
         return Err(ApiError::NotFound(format!("run {run_id} not found")));
     }
 
-    let rm = state.run_manager.lock().await;
+    let rm_arc = state.run_manager_for(&run_id).await;
+    let rm = rm_arc.lock().await;
     rm.command(
         &run_id,
         RunCommand::Answer {

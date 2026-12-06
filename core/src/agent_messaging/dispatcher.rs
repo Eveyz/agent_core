@@ -30,7 +30,7 @@ pub struct AgentInboxDispatcher {
     executor: Arc<dyn AgentMessageExecutor>,
     active_runs: ActiveAgentRuns,
     worker_id: String,
-    wake: Notify,
+    wake: Arc<Notify>,
     recipient_workers: parking_lot::Mutex<HashSet<String>>,
     swarm: Option<crate::SwarmCoordinator>,
 }
@@ -42,12 +42,13 @@ impl AgentInboxDispatcher {
         active_runs: ActiveAgentRuns,
         worker_id: impl Into<String>,
     ) -> Self {
+        let wake = messaging.wake_notifier();
         Self {
             messaging,
             executor,
             active_runs,
             worker_id: worker_id.into(),
-            wake: Notify::new(),
+            wake,
             recipient_workers: parking_lot::Mutex::new(HashSet::new()),
             swarm: None,
         }
@@ -276,12 +277,15 @@ impl AgentInboxDispatcher {
 
     pub async fn run(self: Arc<Self>) {
         loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Err(error) = self.schedule_recipient_workers() {
                 eprintln!("[agent-messaging] dispatcher error: {error}");
             }
             tokio::select! {
-                _ = self.wake.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = &mut notified => {}
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
             }
         }
     }

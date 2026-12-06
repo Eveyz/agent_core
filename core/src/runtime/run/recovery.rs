@@ -1,6 +1,6 @@
 //! Error recovery — retry, compact, escalate, or switch models.
 
-use crate::error_recovery::{RecoveryAction, RecoveryContext};
+use crate::error_recovery::RecoveryAction;
 use crate::runtime::event::RunEvent;
 
 use super::{RecoveryOutcome, Run};
@@ -30,6 +30,7 @@ impl Run {
                     message: format!("escalating max_tokens to {new_max_tokens}"),
                 });
                 self.client.set_max_tokens(new_max_tokens);
+                self.recovery_ctx.max_tokens = new_max_tokens as usize;
                 RecoveryOutcome::Retry
             }
             RecoveryAction::Retry { delay_ms, reason } => {
@@ -63,9 +64,9 @@ impl Run {
                 match self.brain.config.get_model(&model) {
                     Some(model_config) => {
                         let new_client = crate::client::OpenAIClient::new(model_config.clone());
-                        let max_tokens = new_client.model.max_context_tokens;
+                        let recovery_ctx = super::initial_recovery_context(&new_client.model);
                         self.client = new_client;
-                        self.recovery_ctx = RecoveryContext::new(&model, max_tokens);
+                        self.recovery_ctx = recovery_ctx;
                         tracing::info!(
                             model = %model,
                             "switched model mid-run, continuing"

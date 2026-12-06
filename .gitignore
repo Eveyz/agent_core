@@ -1,5 +1,5 @@
 # Build
-/target
+target/
 
 # Config with secrets (covers both root and per-app copies)
 config.toml
@@ -41,6 +41,7 @@ __pycache__
 .agents
 .antigravitycli
 .claude
+.hermes
 .workbuddy
 
 # Node

@@ -10,31 +10,33 @@
 //! Publication happens only after the envelope has been appended and flushed.
 
 use anyhow::{Context, Result};
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
-use crate::runtime::event::Envelope;
-use crate::runtime::event::RunId;
+use crate::runtime::event::{Envelope, RunEvent, RunId};
 
 /// Append-only event log for a single Run.
 pub struct EventLog {
     run_id: RunId,
     path: PathBuf,
-    /// In-memory copy for fast queries (also serves as backup if file write fails).
-    entries: Vec<Envelope>,
-    /// Whether writes are enabled (false if the file couldn't be opened).
+    /// Persistent buffered writer, opened lazily on first append and reopened after rotation.
+    writer: Option<BufWriter<File>>,
+    /// Number of events appended through this log instance.
+    entry_count: usize,
+    /// Whether writes are enabled (false if the directory couldn't be created).
     writable: bool,
     /// Maximum file size in bytes before rotation (default: 100 MB).
     max_file_size: u64,
     /// Maximum number of rotated backup files to keep (default: 5).
     max_files: usize,
-    /// Approximate bytes written since last rotation check.
+    /// Bytes written to the active file (initialized once on open from file metadata).
     bytes_written: u64,
 }
 
 impl EventLog {
-    /// Create a new EventLog for a Run, opening the JSONL file for appending.
-    /// The directory is created if it doesn't exist.
+    /// Create a new EventLog for a Run, creating its parent directory if needed.
+    /// The JSONL file itself is opened lazily on the first append.
     pub fn new(run_id: &str, base_dir: &str) -> Self {
         let dir = PathBuf::from(base_dir);
         let path = dir.join(format!("{run_id}.jsonl"));
@@ -45,7 +47,8 @@ impl EventLog {
         Self {
             run_id: run_id.to_string(),
             path,
-            entries: Vec::new(),
+            writer: None,
+            entry_count: 0,
             writable,
             max_file_size: 100 * 1024 * 1024, // 100 MB
             max_files: 5,
@@ -60,19 +63,37 @@ impl EventLog {
         self
     }
 
-    /// Rotate log files when the current file exceeds the size limit.
+    /// Returns true for high-frequency streaming deltas that can stay buffered
+    /// in `BufWriter` until the buffer fills or a lifecycle/terminal event flushes it.
+    pub fn is_transient_stream_event(event: &RunEvent) -> bool {
+        matches!(
+            event,
+            RunEvent::ModelStreaming { .. }
+                | RunEvent::MessageUpdate { .. }
+                | RunEvent::ToolUpdate { .. }
+                | RunEvent::ToolPreparing { .. }
+        )
+    }
+
+    fn ensure_writer(&mut self) -> Result<()> {
+        if self.writer.is_some() {
+            return Ok(());
+        }
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&self.path)
+            .with_context(|| format!("failed to open event log: {}", self.path.display()))?;
+        self.bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        self.writer = Some(BufWriter::new(file));
+        Ok(())
+    }
+
+    /// Rotate log files when the current file reaches the size limit.
     /// Renames: .jsonl → .jsonl.1, .1 → .2, ..., oldest is removed.
     fn rotate_if_needed(&mut self) {
-        // Only rotate if the file actually exists and we can check its size.
-        if !self.writable {
+        if !self.writable || self.max_file_size == 0 || self.bytes_written < self.max_file_size {
             return;
-        }
-        if let Ok(metadata) = std::fs::metadata(&self.path) {
-            if metadata.len() < self.max_file_size {
-                return;
-            }
-        } else {
-            return; // file doesn't exist yet — nothing to rotate
         }
 
         tracing::info!(
@@ -81,28 +102,36 @@ impl EventLog {
             "rotating event log"
         );
 
-        // Shift rotated files: .jsonl.N-1 → .jsonl.N
-        for i in (1..self.max_files).rev() {
-            let from = self.path.with_extension(format!("jsonl.{i}"));
-            let to = self.path.with_extension(format!("jsonl.{}", i + 1));
-            if from.exists() {
-                let _ = std::fs::rename(&from, &to);
-            }
+        // Flush and close the active writer before renaming the file on disk.
+        if let Some(mut writer) = self.writer.take() {
+            let _ = writer.flush();
         }
 
-        // Rename current file: .jsonl → .jsonl.1
-        let backup = self.path.with_extension("jsonl.1");
-        let _ = std::fs::rename(&self.path, &backup);
+        if self.max_files == 0 {
+            let _ = std::fs::remove_file(&self.path);
+        } else {
+            // Shift rotated files: .jsonl.N-1 → .jsonl.N
+            for i in (1..self.max_files).rev() {
+                let from = self.path.with_extension(format!("jsonl.{i}"));
+                let to = self.path.with_extension(format!("jsonl.{}", i + 1));
+                if from.exists() {
+                    let _ = std::fs::rename(&from, &to);
+                }
+            }
+
+            // Rename current file: .jsonl → .jsonl.1
+            let backup = self.path.with_extension("jsonl.1");
+            if self.path.exists() {
+                let _ = std::fs::rename(&self.path, &backup);
+            }
+        }
 
         // Reset write tracking — a new empty file will be created on next append.
         self.bytes_written = 0;
     }
 
-    /// Append and flush an envelope. The caller must publish only after this
-    /// succeeds, otherwise replay would not be a source of truth.
-    pub fn append(&mut self, env: Envelope) -> Result<()> {
-        self.entries.push(env.clone());
-
+    /// Append an envelope, flushing the persistent writer only when `flush` is true.
+    pub fn append_with_flush(&mut self, env: Envelope, flush: bool) -> Result<()> {
         if !self.writable {
             anyhow::bail!(
                 "event log directory is not writable: {}",
@@ -110,35 +139,47 @@ impl EventLog {
             );
         }
 
-        // Rotate if the file has grown too large
+        self.ensure_writer()?;
         self.rotate_if_needed();
+        self.ensure_writer()?;
 
-        // Serialize and append to file
         let line = serde_json::to_string(&env)?;
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&self.path)
-            .with_context(|| format!("failed to open event log: {}", self.path.display()))?;
-        writeln!(file, "{line}")?;
-        file.flush()?;
+        let writer = self
+            .writer
+            .as_mut()
+            .expect("writer initialized by ensure_writer");
+        writeln!(writer, "{line}")?;
+        if flush {
+            writer.flush()?;
+        }
         self.bytes_written += line.len() as u64 + 1;
+        self.entry_count += 1;
         Ok(())
     }
 
-    /// Number of events in the log.
+    /// Append an envelope. High-frequency streaming events are buffered in the
+    /// persistent `BufWriter` and flushed on lifecycle/terminal events (or Drop).
+    pub fn append(&mut self, env: Envelope) -> Result<()> {
+        let flush = !Self::is_transient_stream_event(&env.event);
+        self.append_with_flush(env, flush)
+    }
+
+    /// Flush any buffered events to disk.
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(ref mut writer) = self.writer {
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Number of events appended to this log instance.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entry_count
     }
 
-    /// Whether the log is empty.
+    /// Whether no events have been appended to this log instance.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Get a reference to all entries.
-    pub fn entries(&self) -> &[Envelope] {
-        &self.entries
+        self.entry_count == 0
     }
 
     /// The run ID this log belongs to.
@@ -210,6 +251,14 @@ impl EventLog {
         }
         run_ids.sort();
         Ok(run_ids)
+    }
+}
+
+impl Drop for EventLog {
+    fn drop(&mut self) {
+        if let Some(ref mut writer) = self.writer {
+            let _ = writer.flush();
+        }
     }
 }
 
@@ -409,5 +458,129 @@ mod tests {
             vec![1, 2]
         );
         assert!(validate_and_sort(vec![event(1, "e1"), event(1, "different")]).is_err());
+    }
+
+    #[test]
+    fn persistent_writer_rotates_and_replays_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let make_env = |seq: u64, text: &str| Envelope {
+            seq,
+            event_id: format!("e{seq}"),
+            run_id: "run-rot".into(),
+            session_id: None,
+            turn_id: None,
+            parent_call_id: None,
+            ts: chrono::Utc::now(),
+            event: RunEvent::RunCompleted {
+                final_text: text.to_string(),
+            },
+        };
+
+        let mut log = EventLog::new("run-rot", dir.path().to_str().unwrap()).with_rotation(300, 2);
+        let payload = "x".repeat(180);
+        // Each line is > 250 bytes, so every append after the first rotates.
+        log.append(make_env(0, &payload)).unwrap();
+        log.append(make_env(1, &payload)).unwrap();
+        log.append(make_env(2, &payload)).unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(!log.is_empty());
+
+        let p0 = dir.path().join("run-rot.jsonl");
+        let p1 = dir.path().join("run-rot.jsonl.1");
+        let p2 = dir.path().join("run-rot.jsonl.2");
+        assert!(p0.exists());
+        assert!(p1.exists());
+        assert!(p2.exists());
+
+        let active_events = EventLog::load(&p0).unwrap();
+        assert_eq!(active_events.len(), 1);
+        assert_eq!(active_events[0].seq, 2);
+
+        let replayed_backup = EventLog::replay_since(&p1, 0).unwrap();
+        assert_eq!(replayed_backup.len(), 1);
+        assert_eq!(replayed_backup[0].seq, 1);
+    }
+
+    #[test]
+    fn transient_events_buffer_until_lifecycle_flush_or_explicit_flush() {
+        let dir = TempDir::new().unwrap();
+        let mut log = EventLog::new("run-buf", dir.path().to_str().unwrap());
+
+        log.append(Envelope {
+            seq: 0,
+            event_id: "e0".into(),
+            run_id: "run-buf".into(),
+            session_id: None,
+            turn_id: None,
+            parent_call_id: None,
+            ts: chrono::Utc::now(),
+            event: RunEvent::ModelStreaming {
+                subagent_id: None,
+                message_id: "m1".into(),
+                delta: crate::types::MessageDelta::Text("hello".into()),
+            },
+        })
+        .unwrap();
+        // Buffered in BufWriter (not flushed to disk yet).
+        assert_eq!(log.len(), 1);
+        let before_flush = std::fs::read_to_string(log.path()).unwrap();
+        assert!(before_flush.is_empty());
+
+        // Lifecycle event flushes both the buffered delta and itself.
+        log.append(Envelope {
+            seq: 1,
+            event_id: "e1".into(),
+            run_id: "run-buf".into(),
+            session_id: None,
+            turn_id: None,
+            parent_call_id: None,
+            ts: chrono::Utc::now(),
+            event: RunEvent::RunCompleted {
+                final_text: "hello".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(log.len(), 2);
+
+        let loaded = EventLog::load(log.path()).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].seq, 0);
+        assert_eq!(loaded[1].seq, 1);
+
+        let replayed = EventLog::replay_since(log.path(), 0).unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].seq, 1);
+    }
+
+    #[test]
+    fn reopen_existing_log_initializes_bytes_written_for_rotation() {
+        let dir = TempDir::new().unwrap();
+        let make_env = |seq: u64, text: &str| Envelope {
+            seq,
+            event_id: format!("e{seq}"),
+            run_id: "run-reopen".into(),
+            session_id: None,
+            turn_id: None,
+            parent_call_id: None,
+            ts: chrono::Utc::now(),
+            event: RunEvent::RunCompleted {
+                final_text: text.to_string(),
+            },
+        };
+
+        {
+            let mut log = EventLog::new("run-reopen", dir.path().to_str().unwrap());
+            log.append(make_env(0, &"a".repeat(250))).unwrap();
+        }
+
+        // Reopen with a small rotation cap — first append should see existing bytes >= 200 and rotate.
+        let mut log =
+            EventLog::new("run-reopen", dir.path().to_str().unwrap()).with_rotation(200, 2);
+        log.append(make_env(1, "second")).unwrap();
+
+        let p1 = dir.path().join("run-reopen.jsonl.1");
+        assert!(p1.exists());
+        assert_eq!(EventLog::load(&p1).unwrap()[0].seq, 0);
+        assert_eq!(EventLog::load(log.path()).unwrap()[0].seq, 1);
     }
 }
