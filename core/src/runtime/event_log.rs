@@ -11,10 +11,18 @@
 
 use anyhow::{Context, Result};
 use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use crate::runtime::event::{Envelope, RunEvent, RunId};
+
+/// Default retention cap for `~/.agverse/runs`: keep up to 150 newest run logs.
+pub const DEFAULT_MAX_RUN_LOG_FILES: usize = 150;
+/// Default aggregate size cap for `~/.agverse/runs`: 50 MB.
+pub const DEFAULT_MAX_RUN_LOG_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+const EVENT_LOG_BUF_CAPACITY: usize = 64 * 1024;
+const LINE_BUF_SHRINK_THRESHOLD: usize = 64 * 1024;
+const LINE_BUF_TARGET_CAPACITY: usize = 16 * 1024;
 
 /// Append-only event log for a single Run.
 pub struct EventLog {
@@ -22,13 +30,15 @@ pub struct EventLog {
     path: PathBuf,
     /// Persistent buffered writer, opened lazily on first append and reopened after rotation.
     writer: Option<BufWriter<File>>,
+    /// Reusable serialization buffer to eliminate per-event String heap allocations.
+    line_buf: Vec<u8>,
     /// Number of events appended through this log instance.
     entry_count: usize,
     /// Whether writes are enabled (false if the directory couldn't be created).
     writable: bool,
-    /// Maximum file size in bytes before rotation (default: 100 MB).
+    /// Maximum file size in bytes before rotation (default: 20 MB).
     max_file_size: u64,
-    /// Maximum number of rotated backup files to keep (default: 5).
+    /// Maximum number of rotated backup files to keep (default: 2).
     max_files: usize,
     /// Bytes written to the active file (initialized once on open from file metadata).
     bytes_written: u64,
@@ -48,10 +58,11 @@ impl EventLog {
             run_id: run_id.to_string(),
             path,
             writer: None,
+            line_buf: Vec::with_capacity(512),
             entry_count: 0,
             writable,
-            max_file_size: 100 * 1024 * 1024, // 100 MB
-            max_files: 5,
+            max_file_size: 20 * 1024 * 1024, // 20 MB
+            max_files: 2,
             bytes_written: 0,
         }
     }
@@ -85,7 +96,7 @@ impl EventLog {
             .open(&self.path)
             .with_context(|| format!("failed to open event log: {}", self.path.display()))?;
         self.bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
-        self.writer = Some(BufWriter::new(file));
+        self.writer = Some(BufWriter::with_capacity(EVENT_LOG_BUF_CAPACITY, file));
         Ok(())
     }
 
@@ -143,16 +154,24 @@ impl EventLog {
         self.rotate_if_needed();
         self.ensure_writer()?;
 
-        let line = serde_json::to_string(&env)?;
+        self.line_buf.clear();
+        serde_json::to_writer(&mut self.line_buf, &env)?;
+        self.line_buf.push(b'\n');
+        let written = self.line_buf.len() as u64;
+
         let writer = self
             .writer
             .as_mut()
             .expect("writer initialized by ensure_writer");
-        writeln!(writer, "{line}")?;
+        writer.write_all(&self.line_buf)?;
         if flush {
             writer.flush()?;
         }
-        self.bytes_written += line.len() as u64 + 1;
+        if self.line_buf.capacity() > LINE_BUF_SHRINK_THRESHOLD {
+            self.line_buf.clear();
+            self.line_buf.shrink_to(LINE_BUF_TARGET_CAPACITY);
+        }
+        self.bytes_written += written;
         self.entry_count += 1;
         Ok(())
     }
@@ -192,21 +211,81 @@ impl EventLog {
         &self.path
     }
 
-    /// Load a trace from a JSONL file (for replay).
-    pub fn load(path: &std::path::Path) -> Result<Vec<Envelope>> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read event log: {path:?}"))?;
-
+    /// Load a trace from a JSONL file (for replay), streaming line-by-line
+    /// so memory usage stays proportional to parsed events rather than holding
+    /// the entire raw file string in RAM.
+    pub fn load(path: &Path) -> Result<Vec<Envelope>> {
+        let file =
+            File::open(path).with_context(|| format!("failed to read event log: {path:?}"))?;
+        let mut reader = BufReader::with_capacity(EVENT_LOG_BUF_CAPACITY, file);
         let mut events = Vec::new();
-        for (i, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        loop {
+            line.clear();
+            let bytes = reader
+                .read_line(&mut line)
+                .with_context(|| format!("failed to read event log: {path:?}"))?;
+            if bytes == 0 {
+                break;
+            }
+            line_no += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            let env: Envelope = serde_json::from_str(line)
-                .with_context(|| format!("failed to parse event log line {}: {line}", i + 1))?;
+            let env: Envelope = serde_json::from_str(trimmed)
+                .with_context(|| format!("failed to parse event log line {line_no}: {trimmed}"))?;
             events.push(env);
         }
         validate_and_sort(events)
+    }
+
+    /// Prune oldest `.jsonl` (and rotated `.jsonl.<N>`) run logs in `base_dir`
+    /// whenever file count exceeds `max_files` or total disk usage exceeds
+    /// `max_total_bytes`. Returns the number of deleted files.
+    pub fn prune_old_logs(base_dir: &Path, max_files: usize, max_total_bytes: u64) -> usize {
+        let Ok(entries) = std::fs::read_dir(base_dir) else {
+            return 0;
+        };
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n,
+                None => continue,
+            };
+            let is_run_log = name.ends_with(".jsonl") || name.contains(".jsonl.");
+            if !is_run_log {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            files.push((modified, meta.len(), path));
+        }
+
+        // Sort newest-first so we always retain the most recent run traces.
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut kept_files = 0usize;
+        let mut kept_bytes = 0u64;
+        let mut removed = 0usize;
+        for (_, size, path) in files {
+            let within_file_cap = kept_files < max_files;
+            let within_byte_cap = kept_files == 0 || kept_bytes.saturating_add(size) <= max_total_bytes;
+            if within_file_cap && within_byte_cap {
+                kept_files += 1;
+                kept_bytes = kept_bytes.saturating_add(size);
+            } else if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Load envelopes with `seq > from_seq` from a JSONL log (for resync).
@@ -582,5 +661,28 @@ mod tests {
         assert!(p1.exists());
         assert_eq!(EventLog::load(&p1).unwrap()[0].seq, 0);
         assert_eq!(EventLog::load(log.path()).unwrap()[0].seq, 1);
+    }
+
+    #[test]
+    fn prune_old_logs_enforces_count_and_byte_caps() {
+        let dir = TempDir::new().unwrap();
+        for i in 0..6 {
+            let p = dir.path().join(format!("run-{i}.jsonl"));
+            std::fs::write(&p, vec![b'x'; 100]).unwrap();
+            // Sleep slightly so mtime ordering is distinct on fast filesystems.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Enforce file cap = 3 (byte cap generous).
+        let removed = EventLog::prune_old_logs(dir.path(), 3, 10_000);
+        assert_eq!(removed, 3);
+        let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(remaining.len(), 3);
+
+        // Enforce byte cap = 150 bytes (keeps newest 1 file of 100 bytes).
+        let removed_bytes = EventLog::prune_old_logs(dir.path(), 10, 150);
+        assert_eq!(removed_bytes, 2);
+        let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(remaining.len(), 1);
     }
 }

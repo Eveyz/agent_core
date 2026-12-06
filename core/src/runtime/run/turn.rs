@@ -797,19 +797,23 @@ impl Run {
     /// durable `session_model_windows` checkpoint alongside the crash-safe
     /// transcript file when a session is attached.
     pub(super) fn save_session_snapshot(&mut self) {
-        self.refresh_context_snapshot();
+        let needs_snapshot_file = self.session_snapshot_path.is_some();
+        let needs_checkpoint = self.session_manager.is_some() && self.session_id.is_some();
+        if !needs_snapshot_file && !needs_checkpoint {
+            self.refresh_context_snapshot();
+            return;
+        }
+
+        let transcript_clone = self.full_transcript.clone();
+        *self.context_snapshot.write() = transcript_clone.clone();
+        *self.usage_snapshot.write() = self.context.usage_snapshot();
+        let model_window_clone = self.context.raw_messages().to_vec();
+        *self.model_window_snapshot.write() = model_window_clone.clone();
 
         let generation = self.session_snapshot_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
-
-        let needs_snapshot_file = self.session_snapshot_path.is_some();
-        let needs_checkpoint = self.session_manager.is_some() && self.session_id.is_some();
-        if !needs_snapshot_file && !needs_checkpoint {
-            return;
-        }
-
-        let shared_transcript = Arc::new(self.full_transcript().to_vec());
+        let shared_transcript = Arc::new(transcript_clone);
 
         if let Some(path) = self.session_snapshot_path.clone() {
             let messages = shared_transcript.clone();
@@ -839,7 +843,7 @@ impl Run {
             });
         }
 
-        self.queue_model_window_checkpoint(generation, shared_transcript);
+        self.queue_model_window_checkpoint(generation, shared_transcript, model_window_clone);
     }
 
     /// Persist the live model window under the same generation/lock as the
@@ -848,6 +852,7 @@ impl Run {
         &mut self,
         generation: u64,
         full_transcript: Arc<Vec<Message>>,
+        model_window: Vec<Message>,
     ) {
         let (Some(session_manager), Some(session_id)) =
             (self.session_manager.clone(), self.session_id.clone())
@@ -855,7 +860,6 @@ impl Run {
             return;
         };
         let model_id = self.client.model.model_id.clone();
-        let model_window = self.context.raw_messages().to_vec();
         let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
 
@@ -896,15 +900,10 @@ fn write_snapshot_if_current(
     current_generation: &std::sync::atomic::AtomicU64,
     snapshot_lock: &std::sync::Mutex<()>,
 ) -> std::io::Result<()> {
+    use std::io::Write;
     let _guard = snapshot_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if current_generation.load(Ordering::Relaxed) != generation {
-        return Ok(());
-    }
-    let snapshot_messages = crate::session::messages_for_snapshot(messages);
-    let json = serde_json::to_string(&snapshot_messages)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     if current_generation.load(Ordering::Relaxed) != generation {
         return Ok(());
     }
@@ -912,7 +911,22 @@ fn write_snapshot_if_current(
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp_path = path.with_extension("tmp.snapshot");
-    match std::fs::write(&tmp_path, &json).and_then(|_| std::fs::rename(&tmp_path, path)) {
+    let write_res = (|| -> std::io::Result<()> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        crate::session::write_snapshot_messages(&mut writer, messages)?;
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if current_generation.load(Ordering::Relaxed) != generation {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Ok(());
+    }
+    match std::fs::rename(&tmp_path, path) {
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);

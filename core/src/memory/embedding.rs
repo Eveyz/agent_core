@@ -43,7 +43,8 @@ impl EmbeddingModel {
                     }
                     _ => fastembed::EmbeddingModel::BGESmallENV15,
                 };
-                let init_options = InitOptions::new(model_enum);
+                let cache_dir = crate::paths::get_agverse_dir().join("models");
+                let init_options = InitOptions::new(model_enum).with_cache_dir(cache_dir);
                 *guard = Some(TextEmbedding::try_new(init_options)?);
             }
             let model = guard.as_mut().unwrap();

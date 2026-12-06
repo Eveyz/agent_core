@@ -508,11 +508,6 @@ impl Run {
         self.context.messages()
     }
 
-    /// Full (uncompressed) conversation transcript for this Run.
-    pub(crate) fn full_transcript(&self) -> &[Message] {
-        &self.full_transcript
-    }
-
     /// Append a real conversation message to both the full transcript and the
     /// compactable model window. Compaction must never call this — it only
     /// mutates `context.messages` in place.

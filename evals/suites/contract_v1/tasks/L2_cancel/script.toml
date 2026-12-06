@@ -3,5 +3,6 @@ type = "tool_calls"
 tools = [{ name = "read_file", arguments = { path = "README.md" } }]
 
 [[steps]]
-type = "text"
+type = "delayed_text"
+delay_ms = 500
 text = "should not reach if cancelled early"

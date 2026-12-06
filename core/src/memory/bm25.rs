@@ -17,6 +17,9 @@ use tantivy::{
 };
 
 const BM25_AUTO_COMMIT_THRESHOLD: usize = 64;
+/// Tantivy's minimum per-thread writer heap is 15 MB; 1 writer thread avoids
+/// spawning N CPU-core background threads and cuts startup RAM from 50 MB to 15 MB.
+const BM25_WRITER_HEAP_BYTES: usize = 15_000_000;
 
 /// In-memory BM25 search index wrapping tantivy.
 pub struct BM25Index {
@@ -36,13 +39,15 @@ impl BM25Index {
     pub fn new() -> Result<Self> {
         let mut schema_builder = Schema::builder();
         let id_field = schema_builder.add_text_field("id", STRING | STORED);
-        let content_field = schema_builder.add_text_field("content", TEXT | STORED);
+        // Only index `content` without STORED: searches only retrieve `id` and
+        // load full records from SQLite, eliminating duplicate body text in RAM.
+        let content_field = schema_builder.add_text_field("content", TEXT);
         let schema = schema_builder.build();
 
         let index = Index::create_in_ram(schema.clone());
         let writer = Arc::new(Mutex::new(
             index
-                .writer(50_000_000)
+                .writer_with_num_threads(1, BM25_WRITER_HEAP_BYTES)
                 .context("failed to create tantivy writer")?,
         ));
         let reader = index
@@ -192,6 +197,9 @@ mod tests {
         let hits = index.search("tokio", 5).unwrap();
         assert_eq!(hits, vec!["doc-1".to_string()]);
         assert!(!index.dirty.load(Ordering::Acquire));
+
+        // Verify content is indexed-only (not duplicated in Tantivy docstore).
+        assert!(!index.schema.get_field_entry(index.content_field).is_stored());
 
         index.delete("doc-1").unwrap();
         assert!(index.dirty.load(Ordering::Acquire));

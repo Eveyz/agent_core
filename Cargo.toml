@@ -6,3 +6,19 @@ members = [
     "app/src-tauri"
 ]
 resolver = "2"
+
+[profile.dev]
+# Keep file:line backtraces while cutting debug info size and link times ~50%.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Optimize third-party deps (SQLite, Tantivy, HNSW, Serde, Tokio) in dev/test
+# builds and strip their DWARF debug info to slash target/debug disk usage.
+debug = false
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

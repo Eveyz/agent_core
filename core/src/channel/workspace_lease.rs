@@ -75,11 +75,26 @@ enum LeaseGuard {
 }
 
 /// Active workspace lease held for the lifetime of one Channel speaker turn.
-/// Dropping the lease immediately wakes any waiting turns.
+/// Dropping the lease immediately wakes any waiting turns and prunes idle path locks.
 pub struct WorkspaceLease {
     cwd: PathBuf,
     access: WorkspaceAccess,
-    _guard: LeaseGuard,
+    guard: Option<LeaseGuard>,
+    locks: Arc<Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>>,
+}
+
+impl Drop for WorkspaceLease {
+    fn drop(&mut self) {
+        // Drop the RwLock guard first so the strong count on the Arc reflects
+        // only active waiters + the map entry itself.
+        self.guard.take();
+        let mut locks = self.locks.lock();
+        if let Some(entry) = locks.get(&self.cwd) {
+            if Arc::strong_count(entry) == 1 {
+                locks.remove(&self.cwd);
+            }
+        }
+    }
 }
 
 impl WorkspaceLease {
@@ -153,8 +168,14 @@ impl WorkspaceLeaseManager {
         Ok(WorkspaceLease {
             cwd: canonical,
             access,
-            _guard: guard,
+            guard: Some(guard),
+            locks: self.locks.clone(),
         })
+    }
+
+    /// Number of workspace path lock entries currently tracked in RAM.
+    pub fn active_lock_count(&self) -> usize {
+        self.locks.lock().len()
     }
 
     /// Try to acquire without waiting. Useful for detecting contention so UI
@@ -260,5 +281,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(access_for_agent(&inherit_all), WorkspaceAccess::Write);
+    }
+
+    #[tokio::test]
+    async fn idle_locks_are_evicted_on_drop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = WorkspaceLeaseManager::new();
+        let cancel = CancellationToken::new();
+        {
+            let _lease = manager
+                .acquire(dir.path(), WorkspaceAccess::Write, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(manager.active_lock_count(), 1);
+        }
+        assert_eq!(
+            manager.active_lock_count(),
+            0,
+            "idle workspace lock entry should be evicted once no leases hold it"
+        );
     }
 }

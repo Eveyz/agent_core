@@ -18,6 +18,9 @@ impl MemoryManager {
         let promoted = self
             .recall()
             .promote_to_archival(self.archival(), 0.85, 50)?;
+        if let Err(e) = self.recall().storage().maintain() {
+            tracing::warn!(error = %e, "SQLite maintenance skipped during memory lifecycle");
+        }
         Ok(LifecycleReport { pruned, promoted })
     }
 }

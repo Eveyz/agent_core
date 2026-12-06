@@ -37,6 +37,9 @@ pub use self::salience::{MemoryCategory, SalienceConfig, SalienceScorer, ScoredR
 /// before folding them back into the HNSW graph via `rebuild_in_place`.
 pub const HNSW_AUTO_REBUILD_THRESHOLD: usize = 64;
 
+/// Default upper bound on in-memory BM25 / HNSW entries loaded from SQLite.
+pub const DEFAULT_MAX_INDEX_ENTRIES: usize = 10_000;
+
 pub struct MemoryManager {
     core: CoreMemory,
     recall: RecallMemory,
@@ -228,12 +231,15 @@ impl MemoryManager {
 
     /// Same as `build_bm25` but takes a `&Storage` directly — use this when
     /// you have a Storage handle and want to build without holding the
-    /// `MemoryManager` lock.
+    /// `MemoryManager` lock. Bounded to the newest `DEFAULT_MAX_INDEX_ENTRIES`
+    /// records so startup RAM stays O(1) on large databases.
     pub fn build_bm25_from(storage: &Storage) -> Result<BM25Index> {
         let db = storage.conn();
-        let mut stmt = db.prepare("SELECT id, content FROM recall_memory")?;
+        let mut stmt = db.prepare(
+            "SELECT id, content FROM recall_memory ORDER BY created_at DESC LIMIT ?1",
+        )?;
         let records: Vec<(String, String)> = stmt
-            .query_map([], |row| {
+            .query_map(rusqlite::params![DEFAULT_MAX_INDEX_ENTRIES as i64], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .filter_map(|r| r.ok())
@@ -250,16 +256,17 @@ impl MemoryManager {
         Self::build_hnsw_from(&self.recall.storage())
     }
 
-    fn load_recall_embeddings(storage: &Storage) -> Result<Vec<(String, Vec<f32>)>> {
+    fn load_recall_embeddings(storage: &Storage, limit: usize) -> Result<Vec<(String, Vec<f32>)>> {
         use crate::memory::embedding::bytes_to_embedding;
         use crate::memory::hnsw::normalize_embedding;
         let db = storage.conn();
         let mut stmt = db.prepare(
             "SELECT id, embedding FROM recall_memory \
-             WHERE embedding IS NOT NULL AND length(embedding) > 0",
+             WHERE embedding IS NOT NULL AND length(embedding) > 0 \
+             ORDER BY created_at DESC LIMIT ?1",
         )?;
         let records: Vec<(String, Vec<f32>)> = stmt
-            .query_map([], |row| {
+            .query_map(rusqlite::params![limit as i64], |row| {
                 let id: String = row.get(0)?;
                 let emb_bytes: Vec<u8> = row.get(1)?;
                 Ok((id, emb_bytes))
@@ -277,9 +284,10 @@ impl MemoryManager {
 
     /// Same as `build_hnsw` but takes a `&Storage` directly — use this when
     /// you have a Storage handle and want to build without holding the
-    /// `MemoryManager` lock.
+    /// `MemoryManager` lock. Bounded to the newest `DEFAULT_MAX_INDEX_ENTRIES`
+    /// records so startup RAM stays O(1) on large databases.
     pub fn build_hnsw_from(storage: &Storage) -> Result<HNSWIndex> {
-        let records = Self::load_recall_embeddings(storage)?;
+        let records = Self::load_recall_embeddings(storage, DEFAULT_MAX_INDEX_ENTRIES)?;
         HNSWIndex::from_records(records)
     }
 
@@ -361,7 +369,8 @@ impl MemoryManager {
             let normalized = hnsw::normalize_embedding(&embedding);
             hnsw.add_fallback(id.clone(), normalized);
             if hnsw.fallback_count() >= HNSW_AUTO_REBUILD_THRESHOLD {
-                match Self::load_recall_embeddings(&self.recall.storage()) {
+                let limit = self.max_index_entries.unwrap_or(DEFAULT_MAX_INDEX_ENTRIES);
+                match Self::load_recall_embeddings(&self.recall.storage(), limit) {
                     Ok(records) => {
                         hnsw.rebuild_in_place(records);
                     }
@@ -408,7 +417,6 @@ impl MemoryManager {
         query: &str,
         top_k: usize,
     ) -> Result<Vec<recall::RecallRecord>> {
-        let _normalized = hnsw::normalize_embedding(query_emb);
         if self.bm25.is_some() && self.hnsw.is_some() {
             return self.search_conversation_hybrid_precomputed(query_emb, query, top_k);
         }

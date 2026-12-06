@@ -303,6 +303,8 @@ pub struct ContextEngine {
     tool_definitions_fingerprint: Option<u64>,
     /// EMA calibration ratio between provider-reported prompt tokens and local estimates.
     token_calibration_ratio: f64,
+    /// Cached sum of `message_token_count` across `self.messages` for O(1) usage & budget checks.
+    cached_conversation_tokens: usize,
 }
 
 impl ContextEngine {
@@ -321,6 +323,7 @@ impl ContextEngine {
             tool_definitions_tokens: 0,
             tool_definitions_fingerprint: None,
             token_calibration_ratio: 1.0,
+            cached_conversation_tokens: 0,
         };
         engine.init_segments(system_prompt);
         engine
@@ -694,8 +697,9 @@ impl ContextEngine {
     /// This tells the inference engine which parts of the prompt are
     /// stable and can be cached across turns (llama.cpp `llama_kv_cache_seq_rm`).
     pub fn cache_hint(&self) -> CacheHint {
-        let stable_tokens = self.stable_prefix_token_count();
-        let system_tokens = rough_token_count(&self.assemble_system_prompt());
+        let system_prompt = self.assemble_system_prompt();
+        let system_tokens = rough_token_count(&system_prompt);
+        let stable_tokens = system_tokens;
 
         let strategy = if stable_tokens == 0 {
             "none"
@@ -710,7 +714,14 @@ impl ContextEngine {
         // prefix that remains byte-stable across turns and can be reused
         // by a KV cache engine.
         let injection_tokens = rough_token_count(&self.assemble_context_injection());
-        let cacheable_prefix_tokens = self.current_token_count().saturating_sub(injection_tokens);
+        let uncalibrated =
+            system_tokens + injection_tokens + self.tool_definitions_tokens + self.cached_conversation_tokens;
+        let current_tokens = if (self.token_calibration_ratio - 1.0).abs() < f64::EPSILON {
+            uncalibrated
+        } else {
+            ((uncalibrated as f64) * self.token_calibration_ratio).round() as usize
+        };
+        let cacheable_prefix_tokens = current_tokens.saturating_sub(injection_tokens);
 
         // TTL probe: measure idle gap between turns. Providers like
         // DeepSeek expire KV cache after ~5-10 min of inactivity.
@@ -772,12 +783,18 @@ impl ContextEngine {
         self.system_prefix_budget = budget;
     }
 
+    fn recompute_conversation_tokens(&mut self) {
+        self.cached_conversation_tokens = self.messages.iter().map(message_token_count).sum();
+    }
+
     pub fn add(&mut self, msg: Message) {
+        self.cached_conversation_tokens += message_token_count(&msg);
         self.messages.push(msg);
     }
 
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.cached_conversation_tokens = 0;
     }
 
     /// Truncate messages to keep only the first `keep_count` messages.
@@ -786,6 +803,7 @@ impl ContextEngine {
         let before = self.messages.len();
         if keep_count < before {
             self.messages.truncate(keep_count);
+            self.recompute_conversation_tokens();
         }
         before.saturating_sub(self.messages.len())
     }
@@ -799,6 +817,7 @@ impl ContextEngine {
     /// after a compaction boundary (chunked drop or summary).
     pub fn strip_thinking_after_compact(&mut self) {
         crate::hygiene::strip_historical_thinking(&mut self.messages);
+        self.recompute_conversation_tokens();
     }
 
     /// Build the full message array: system (frozen) + conversation history
@@ -818,16 +837,14 @@ impl ContextEngine {
     /// including tool-call turns where the last conversation message is a
     /// Tool result.
     pub fn messages(&self) -> Vec<Message> {
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(self.messages.len() + 2);
         let system_content = self.assemble_system_prompt();
         if !system_content.is_empty() {
             result.push(Message::system(&system_content));
         }
 
         // Push all conversation history messages untouched.
-        for msg in &self.messages {
-            result.push(msg.clone());
-        }
+        result.extend(self.messages.iter().cloned());
 
         // Append dynamic context injection as a separate trusted system message.
         let injection = self.assemble_context_injection();
@@ -880,11 +897,10 @@ impl ContextEngine {
     fn uncalibrated_token_count(&self) -> usize {
         let system_tokens = rough_token_count(&self.assemble_system_prompt());
         let injection_tokens = rough_token_count(&self.assemble_context_injection());
-        let mut total = system_tokens + injection_tokens + self.tool_definitions_tokens;
-        for msg in &self.messages {
-            total += message_token_count(msg);
-        }
-        total
+        system_tokens
+            + injection_tokens
+            + self.tool_definitions_tokens
+            + self.cached_conversation_tokens
     }
 
     pub fn current_token_count(&self) -> usize {
@@ -916,7 +932,7 @@ impl ContextEngine {
         let skills_tokens = seg("loaded_skills") + seg("skill_catalog");
         let plan_tokens = seg("execution_plan");
         let env_tokens = seg("environment");
-        let conversation_tokens: usize = self.messages.iter().map(message_token_count).sum();
+        let conversation_tokens = self.cached_conversation_tokens;
 
         let mut segments = Vec::new();
         let push =
@@ -980,6 +996,7 @@ impl ContextEngine {
             },
             max_tokens,
         );
+        self.recompute_conversation_tokens();
 
         CompressionResult {
             stages_ran: result.stages_ran,
@@ -1011,12 +1028,14 @@ impl ContextEngine {
         summary: &crate::compressor::TurnSummary,
         num_turns: usize,
     ) -> String {
-        crate::compressor::Compressor::apply_summary(
+        let rendered = crate::compressor::Compressor::apply_summary(
             &mut self.messages,
             split_idx,
             summary,
             num_turns,
-        )
+        );
+        self.recompute_conversation_tokens();
+        rendered
     }
 
     /// Apply summary delta merged with a file ledger (PLAN-0016).
@@ -1026,12 +1045,14 @@ impl ContextEngine {
         summary: &crate::compressor::TurnSummary,
         ledger: &crate::runtime::FileLedger,
     ) -> String {
-        crate::compressor::Compressor::apply_summary_with_ledger(
+        let rendered = crate::compressor::Compressor::apply_summary_with_ledger(
             &mut self.messages,
             split_idx,
             summary,
             Some(ledger),
-        )
+        );
+        self.recompute_conversation_tokens();
+        rendered
     }
 
     /// Merge file ledger into the leading RollingSummary without dropping turns.
@@ -1039,10 +1060,12 @@ impl ContextEngine {
         &mut self,
         ledger: &crate::runtime::FileLedger,
     ) -> String {
-        crate::compressor::Compressor::upsert_ledger_into_rolling_summary(
+        let rendered = crate::compressor::Compressor::upsert_ledger_into_rolling_summary(
             &mut self.messages,
             ledger,
-        )
+        );
+        self.recompute_conversation_tokens();
+        rendered
     }
 
     /// Snip compact — truncate large tool results.
@@ -1051,6 +1074,7 @@ impl ContextEngine {
     pub fn trim_to_fit_legacy(&mut self) {
         // Layer 1: snip compact via compressor
         self.compressor.snip_compact(&mut self.messages);
+        self.recompute_conversation_tokens();
 
         // Layer 2: auto compact
         let current = self.current_token_count();
@@ -1073,6 +1097,7 @@ impl ContextEngine {
 
         if remove_count > 0 {
             self.messages.drain(..remove_count);
+            self.recompute_conversation_tokens();
         }
     }
 
@@ -1181,6 +1206,7 @@ impl ContextEngine {
             self.messages.push(Message::assistant(COMPACT_STEPS_ACK));
             self.messages.push(Message::user(&summary));
             self.messages.append(&mut kept);
+            self.recompute_conversation_tokens();
             return Some(summary);
         }
 
@@ -1224,6 +1250,7 @@ impl ContextEngine {
         {
             self.messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
         }
+        self.recompute_conversation_tokens();
 
         Some(summary)
     }
@@ -1319,6 +1346,7 @@ impl ContextEngine {
         {
             self.messages.remove(tool_check_idx);
         }
+        self.recompute_conversation_tokens();
 
         original_len.saturating_sub(self.messages.len())
     }
@@ -1445,6 +1473,7 @@ impl ContextEngine {
             }
             self.messages.append(&mut kept);
         }
+        self.recompute_conversation_tokens();
 
         original_len.saturating_sub(self.messages.len())
     }

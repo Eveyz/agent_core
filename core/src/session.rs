@@ -138,9 +138,83 @@ fn split_ephemeral_from_metadata(
     (metadata, reasoning, images)
 }
 
+/// Borrowing serializer matching `messages_for_snapshot()` byte-for-byte without
+/// cloning message contents or tool-call arrays.
+#[derive(Serialize)]
+struct SnapshotMessageRef<'a> {
+    role: &'a crate::types::Role,
+    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<&'a [crate::types::ToolCall]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<std::borrow::Cow<'a, serde_json::Value>>,
+}
+
+impl<'a> SnapshotMessageRef<'a> {
+    fn from_message(msg: &'a Message) -> Self {
+        let has_reasoning = msg.reasoning.as_ref().is_some_and(|r| !r.is_empty());
+        let has_images = msg.images.as_ref().is_some_and(|imgs| !imgs.is_empty());
+        let metadata = if !has_reasoning && !has_images {
+            msg.metadata.as_ref().map(std::borrow::Cow::Borrowed)
+        } else {
+            merge_ephemeral_into_metadata(msg).map(std::borrow::Cow::Owned)
+        };
+        Self {
+            role: &msg.role,
+            content: msg.content.as_deref().unwrap_or(""),
+            tool_calls: msg.tool_calls.as_deref(),
+            tool_call_id: msg.tool_call_id.as_deref(),
+            name: msg.name.as_deref(),
+            model: msg.model.as_deref(),
+            metadata,
+        }
+    }
+}
+
+pub(crate) struct SnapshotMessagesRef<'a>(pub(crate) &'a [Message]);
+
+impl Serialize for SnapshotMessagesRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.collect_seq(self.0.iter().map(SnapshotMessageRef::from_message))
+    }
+}
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Stream crash-safe snapshot JSON directly into `writer` without cloning
+/// message bodies or allocating an intermediate JSON string.
+pub(crate) fn write_snapshot_messages<W: std::io::Write>(
+    writer: W,
+    messages: &[Message],
+) -> std::io::Result<()> {
+    serde_json::to_writer(writer, &SnapshotMessagesRef(messages))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
 /// Prepare messages for the crash-safe JSON snapshot. `Message::reasoning` is
 /// omitted from normal provider serialization, so use the SQLite metadata
 /// encoding here to preserve opaque blobs and signatures.
+#[cfg(test)]
 pub(crate) fn messages_for_snapshot(messages: &[Message]) -> Vec<Message> {
     messages
         .iter()
@@ -361,8 +435,9 @@ impl SessionManager {
     }
 
     fn transcript_prefix_sha256(messages: &[Message]) -> Result<String> {
-        let encoded = serde_json::to_vec(&messages_for_snapshot(messages))?;
-        Ok(hex::encode(Sha256::digest(encoded)))
+        let mut hasher = Sha256Writer(Sha256::new());
+        serde_json::to_writer(&mut hasher, &SnapshotMessagesRef(messages))?;
+        Ok(hex::encode(hasher.0.finalize()))
     }
 
     /// Persist the compactable model window separately from the canonical
@@ -377,7 +452,7 @@ impl SessionManager {
         model_window: &[Message],
     ) -> Result<()> {
         let source_prefix_sha256 = Self::transcript_prefix_sha256(full_transcript)?;
-        let messages_json = serde_json::to_string(&messages_for_snapshot(model_window))?;
+        let messages_json = serde_json::to_string(&SnapshotMessagesRef(model_window))?;
         let now = Utc::now().to_rfc3339();
         self.storage.conn().execute(
             "INSERT INTO session_model_windows
@@ -914,7 +989,7 @@ impl SessionManager {
 
         let id = if exists {
             let id = session_id.unwrap();
-            // Update existing session
+            // Update existing session metadata (messages are diffed incrementally below).
             if mark_ended {
                 tx.execute(
                     "UPDATE sessions SET message_count = ?1, prompt_count = ?2, updated_at = ?3, end_time = ?4, cwd = ?5, model_used = ?6 WHERE id = ?7",
@@ -926,11 +1001,6 @@ impl SessionManager {
                     rusqlite::params![msg_count, 0, now, cwd, model_used, id],
                 )?;
             }
-            // Delete old messages (prompts are kept — they track lifecycle independently)
-            tx.execute(
-                "DELETE FROM session_messages WHERE session_id = ?1",
-                rusqlite::params![id],
-            )?;
             id.to_string()
         } else {
             let new_id = session_id
@@ -964,9 +1034,9 @@ impl SessionManager {
         )?;
 
         // Upsert prompts (preserve lifecycle status for existing ones)
-        // and insert their messages.
-        let mut global_msg_idx = 0;
+        // and collect resolved prompt_ids for incremental message diffing.
         let last_prompt_idx = prompt_groups.len().saturating_sub(1);
+        let mut resolved_prompt_ids: Vec<String> = Vec::with_capacity(prompt_groups.len());
         for (prompt_idx, group) in prompt_groups.iter().enumerate() {
             let turn_idx = prompt_idx as i64;
             let prompt_model = group
@@ -975,18 +1045,19 @@ impl SessionManager {
                 .unwrap_or(model_used);
 
             // Check if a prompt already exists at this (session_id, turn_index).
-            let existing_id: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM prompts WHERE session_id = ?1 AND turn_index = ?2",
-                    rusqlite::params![id, turn_idx],
-                    |row| row.get(0),
-                )
-                .ok();
+            let existing_prompt: Option<(String, String)> = tx
+                .prepare_cached(
+                    "SELECT id, COALESCE(model, '') FROM prompts WHERE session_id = ?1 AND turn_index = ?2",
+                )?
+                .query_row(rusqlite::params![id, turn_idx], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?;
 
             let prompt_id = if prompt_idx == last_prompt_idx {
                 if let Some(bound) = binding_prompt_id {
                     // Canonical lifecycle id wins over turn_index guessing.
-                    if let Some(ref existing) = existing_id {
+                    if let Some((ref existing, _)) = existing_prompt {
                         if existing != bound {
                             tx.execute(
                                 "DELETE FROM prompts WHERE id = ?1",
@@ -995,11 +1066,8 @@ impl SessionManager {
                         }
                     }
                     let bound_exists: bool = tx
-                        .query_row(
-                            "SELECT 1 FROM prompts WHERE id = ?1",
-                            rusqlite::params![bound],
-                            |_| Ok(true),
-                        )
+                        .prepare_cached("SELECT 1 FROM prompts WHERE id = ?1")?
+                        .query_row(rusqlite::params![bound], |_| Ok(true))
                         .unwrap_or(false);
                     if bound_exists {
                         tx.execute(
@@ -1014,11 +1082,13 @@ impl SessionManager {
                         )?;
                     }
                     bound.to_string()
-                } else if let Some(pid) = existing_id {
-                    tx.execute(
-                        "UPDATE prompts SET model = ?1 WHERE id = ?2",
-                        rusqlite::params![prompt_model, pid],
-                    )?;
+                } else if let Some((pid, existing_model)) = existing_prompt {
+                    if existing_model != prompt_model {
+                        tx.execute(
+                            "UPDATE prompts SET model = ?1 WHERE id = ?2",
+                            rusqlite::params![prompt_model, pid],
+                        )?;
+                    }
                     pid
                 } else {
                     let pid = uuid::Uuid::new_v4().to_string();
@@ -1029,12 +1099,14 @@ impl SessionManager {
                     )?;
                     pid
                 }
-            } else if let Some(pid) = existing_id {
-                // Update existing prompt (keep its lifecycle status + timestamps).
-                tx.execute(
-                    "UPDATE prompts SET model = ?1 WHERE id = ?2",
-                    rusqlite::params![prompt_model, pid],
-                )?;
+            } else if let Some((pid, existing_model)) = existing_prompt {
+                // Skip redundant write when existing historical prompt model is unchanged.
+                if existing_model != prompt_model {
+                    tx.execute(
+                        "UPDATE prompts SET model = ?1 WHERE id = ?2",
+                        rusqlite::params![prompt_model, pid],
+                    )?;
+                }
                 pid
             } else {
                 // New prompt (legacy or fresh session without pre-created prompts).
@@ -1046,24 +1118,143 @@ impl SessionManager {
                 )?;
                 pid
             };
+            resolved_prompt_ids.push(prompt_id);
+        }
 
+        // Incremental message persistence: compare against existing persisted rows
+        // and only delete/write from the first differing msg_index. On normal append
+        // turns, this writes O(delta) rows instead of DELETE+INSERT of all N rows.
+        type ExistingMsgRow = (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        );
+        let existing_rows: Vec<ExistingMsgRow> = if exists {
+            let mut stmt = tx.prepare_cached(
+                "SELECT msg_index, COALESCE(prompt_id, ''), role, COALESCE(content, ''), \
+                        COALESCE(tool_calls, '[]'), COALESCE(tool_call_id, ''), \
+                        COALESCE(name, ''), COALESCE(model, ''), COALESCE(metadata, '{}') \
+                 FROM session_messages WHERE session_id = ?1 ORDER BY msg_index ASC",
+            )?;
+            let rows: rusqlite::Result<Vec<_>> = stmt
+                .query_map(rusqlite::params![id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                })?
+                .collect();
+            rows?
+        } else {
+            Vec::new()
+        };
+
+        let mut planned: Vec<(&str, i64, String, &str, String, &str, &str, &str, String)> =
+            Vec::with_capacity(messages.len());
+        let mut global_msg_idx = 0i64;
+        for (prompt_idx, group) in prompt_groups.iter().enumerate() {
+            let prompt_id = resolved_prompt_ids[prompt_idx].as_str();
             for msg in group {
                 let role = msg.role.to_string();
                 let content = msg.content.as_deref().unwrap_or("");
-                let tool_calls =
-                    serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".to_string());
+                let tool_calls = if msg.tool_calls.is_none() {
+                    "null".to_string()
+                } else {
+                    serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".to_string())
+                };
                 let tool_call_id = msg.tool_call_id.as_deref().unwrap_or("");
                 let name = msg.name.as_deref().unwrap_or("");
                 let model = msg.model.as_deref().unwrap_or("");
-                let metadata = serde_json::to_string(&merge_ephemeral_into_metadata(msg))
-                    .unwrap_or_else(|_| "{}".to_string());
-
-                tx.execute(
-                    "INSERT OR REPLACE INTO session_messages (session_id, prompt_id, msg_index, role, content, tool_calls, tool_call_id, name, model, metadata, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    rusqlite::params![id, prompt_id, global_msg_idx, role, content, tool_calls, tool_call_id, name, model, metadata, now],
-                )?;
+                let metadata = if msg.metadata.is_none()
+                    && msg.reasoning.as_ref().is_none_or(|r| r.is_empty())
+                    && msg.images.as_ref().is_none_or(|imgs| imgs.is_empty())
+                {
+                    "null".to_string()
+                } else {
+                    serde_json::to_string(&merge_ephemeral_into_metadata(msg))
+                        .unwrap_or_else(|_| "{}".to_string())
+                };
+                planned.push((
+                    prompt_id,
+                    global_msg_idx,
+                    role,
+                    content,
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                    model,
+                    metadata,
+                ));
                 global_msg_idx += 1;
+            }
+        }
+
+        let mut first_diff = 0usize;
+        while first_diff < planned.len() && first_diff < existing_rows.len() {
+            let (idx, ep, er, ec, etc, etid, en, em, emeta) = &existing_rows[first_diff];
+            let (pp, pidx, pr, pc, ptc, ptid, pn, pm, pmeta) = &planned[first_diff];
+            if idx == pidx
+                && ep == pp
+                && er == pr
+                && ec == pc
+                && etc == ptc
+                && etid == ptid
+                && en == pn
+                && em == pm
+                && emeta == pmeta
+            {
+                first_diff += 1;
+            } else {
+                break;
+            }
+        }
+
+        let has_stale_tail = existing_rows.len() > first_diff
+            || existing_rows
+                .last()
+                .is_some_and(|(last_idx, ..)| *last_idx >= planned.len() as i64);
+        if exists && has_stale_tail {
+            tx.prepare_cached(
+                "DELETE FROM session_messages WHERE session_id = ?1 AND msg_index >= ?2",
+            )?
+            .execute(rusqlite::params![id, first_diff as i64])?;
+        }
+
+        if first_diff < planned.len() {
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO session_messages \
+                 (session_id, prompt_id, msg_index, role, content, tool_calls, tool_call_id, name, model, metadata, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (prompt_id, msg_idx, role, content, tool_calls, tool_call_id, name, model, metadata)
+                in &planned[first_diff..]
+            {
+                insert_stmt.execute(rusqlite::params![
+                    id,
+                    prompt_id,
+                    msg_idx,
+                    role,
+                    content,
+                    tool_calls,
+                    tool_call_id,
+                    name,
+                    model,
+                    metadata,
+                    now
+                ])?;
             }
         }
 
@@ -1076,7 +1267,7 @@ impl SessionManager {
 
         if let Some((checkpoint_model_id, model_window)) = model_window_checkpoint {
             let source_prefix_sha256 = Self::transcript_prefix_sha256(messages)?;
-            let messages_json = serde_json::to_string(&messages_for_snapshot(model_window))?;
+            let messages_json = serde_json::to_string(&SnapshotMessagesRef(model_window))?;
             tx.execute(
                 "INSERT INTO session_model_windows
                     (session_id, source_message_count, source_prefix_sha256, model_id, messages_json, updated_at)
@@ -2893,5 +3084,78 @@ mod tests {
             )
             .unwrap();
         assert!(msg_count >= 2);
+    }
+
+    #[test]
+    fn snapshot_ref_serialization_matches_owned_messages_byte_for_byte() {
+        let mut msg_with_extras = Message::assistant("answer");
+        msg_with_extras.model = Some("deepseek-chat".into());
+        msg_with_extras.reasoning = Some(ReasoningState::from_text("chain of thought"));
+        msg_with_extras.metadata = Some(serde_json::json!({ "k": "v" }));
+        let msgs = vec![
+            Message::user("hello"),
+            msg_with_extras,
+            Message::tool("call_1".into(), "result".into(), Some("read_file".into())),
+        ];
+        let owned_bytes = serde_json::to_vec(&messages_for_snapshot(&msgs)).unwrap();
+        let mut streamed = Vec::new();
+        write_snapshot_messages(&mut streamed, &msgs).unwrap();
+        assert_eq!(streamed, owned_bytes);
+    }
+
+    #[test]
+    fn incremental_session_save_preserves_prefix_and_handles_rewinds_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage =
+            crate::memory::storage::Storage::new(dir.path().join("inc.db").to_str().unwrap())
+                .unwrap();
+        let mgr = SessionManager::new(storage);
+        let mut msgs = vec![Message::user("first"), Message::assistant("reply 1")];
+        let sid = mgr.save(None, &msgs, "/tmp", "m1").unwrap();
+
+        // Capture rowid of msg_index=0 before appending a second turn.
+        let initial_rowid: i64 = mgr
+            .storage
+            .conn()
+            .query_row(
+                "SELECT id FROM session_messages WHERE session_id = ?1 AND msg_index = 0",
+                rusqlite::params![sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Append turn 2: msg_index=0..2 should NOT be deleted/rewritten!
+        msgs.push(Message::user("second"));
+        msgs.push(Message::assistant("reply 2"));
+        mgr.save(Some(&sid), &msgs, "/tmp", "m1").unwrap();
+
+        let after_append_rowid: i64 = mgr
+            .storage
+            .conn()
+            .query_row(
+                "SELECT id FROM session_messages WHERE session_id = ?1 AND msg_index = 0",
+                rusqlite::params![sid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            after_append_rowid, initial_rowid,
+            "unchanged prefix rows must not be deleted & reinserted on append"
+        );
+        let resumed = mgr.resume(&sid).unwrap().unwrap();
+        assert_eq!(resumed.messages.len(), 4);
+        assert_eq!(resumed.messages[3].content.as_deref(), Some("reply 2"));
+
+        // Edit in-place + rewind should accurately update only the changed tail.
+        msgs.truncate(2);
+        msgs[1] = Message::assistant("reply 1 edited");
+        mgr.save(Some(&sid), &msgs, "/tmp", "m1").unwrap();
+        let resumed2 = mgr.resume(&sid).unwrap().unwrap();
+        assert_eq!(resumed2.messages.len(), 2);
+        assert_eq!(resumed2.messages[0].content.as_deref(), Some("first"));
+        assert_eq!(
+            resumed2.messages[1].content.as_deref(),
+            Some("reply 1 edited")
+        );
     }
 }

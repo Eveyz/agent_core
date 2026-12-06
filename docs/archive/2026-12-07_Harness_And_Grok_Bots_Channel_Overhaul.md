@@ -90,3 +90,32 @@
 - **`cargo test --workspace --lib --bins` + `core/tests`**: **1,033 Rust tests passed, 0 failed** (`agent_core` 962 lib + 28 integration, `app` 23, `agent-cli` 17, `agverse-gateway` 3)
 - **`cd app && npx tsc --noEmit && npm test && npm run build`**: **0 TS errors**, **34/34 active test files (236/236 tests) passed**, Vite production bundle built in 3.50s
 - **`./evals/run_contract.sh`**: **10/10 (`pass@1=100%`, `harness_fail=0%`, `p50=636ms`, `p90=3482ms`)**
+
+---
+
+## 7. Wave 3: CPU, RAM & Disk Footprint Optimization
+
+1. **Memory, Index & Lease Bounds** (`core/src/memory/bm25.rs`, `core/src/memory/mod.rs`, `core/src/memory/embedding.rs`, `core/src/channel/workspace_lease.rs`)
+   - Dropped `STORED` from Tantivy `content_field` (eliminating duplicate message bodies in RAM) and changed writer from `50 MB / num_cpus threads` to `15 MB / 1 thread` (**-70% writer RAM**).
+   - Bounded startup `build_bm25_from` and `load_recall_embeddings` queries with `ORDER BY created_at DESC LIMIT 10000`.
+   - Pointed `fastembed::InitOptions` to shared `~/.agverse/models` so CWD `.fastembed_cache` (127 MB each) is never duplicated; reclaimed **255 MB** of duplicate repo caches.
+   - Evicted idle `Arc<RwLock<()>>` path entries on `WorkspaceLease::drop` (`O(active)` RAM).
+2. **SQLite Engine & Incremental `O(delta)` Session Persistence** (`core/src/memory/storage.rs`, `core/src/memory/lifecycle.rs`, `core/src/session.rs`)
+   - Added `PRAGMA mmap_size=67108864`, `journal_size_limit=67108864`, `auto_vacuum=INCREMENTAL`, `PRAGMA user_version` startup fast-path, and `Storage::maintain()` hooked into `MemoryManager::run_lifecycle()`.
+   - Replaced full `DELETE + INSERT` in `SessionManager::save_full` with prefix-diff incremental writes (`O(delta)` rows per append turn) using `prepare_cached`.
+   - Added zero-copy borrowing `SnapshotMessagesRef` + `Sha256Writer` for `O(1)` transcript hashing and streaming snapshot writes.
+3. **Zero-Copy Context & Streaming EventLog Retention** (`core/src/context.rs`, `core/src/runtime/run/turn.rs`, `core/src/runtime/event_log.rs`, `core/src/runtime/manager.rs`)
+   - Added `O(1)` incrementally maintained `cached_conversation_tokens` and removed duplicate `assemble_system_prompt()` calls in `ContextEngine`.
+   - Eliminated per-event `String` allocations in `EventLog` via a reusable `Vec<u8>` buffer + 64 KB `BufWriter`, switched `EventLog::load` to streaming `BufReader`, and added throttled background run-log pruning (`EventLog::prune_old_logs`, capped at 150 files / 50 MB).
+4. **Cargo Build Profiles & Frontend Shiki Bundle Slimming** (`Cargo.toml`, `app/src/components/chat/codeHighlighting.ts`)
+   - Added `[profile.dev]` (`debug = "line-tables-only"`), `[profile.dev.package."*"]` (`debug = false, opt-level = 1`), and `[profile.release]` (`opt-level = 3, lto = "thin", codegen-units = 1, strip = "symbols"`).
+   - Migrated Shiki from full bundle (`import('shiki')` + 622 KB Oniguruma WASM) to `shiki/core` + pure-JS `createJavaScriptRegexEngine` + curated lazy grammars + 200-entry LRU cache.
+
+### Wave 3 Verified Before / After
+
+- **`agent_core` unit tests (967 tests)**: `23.87s` → **`5.12s`** (**4.7× faster**)
+- **`core/tests/integration.rs` (5 tests)**: `0.57s` → **`0.09s`** (**6.3× faster**)
+- **Contract Eval (`./evals/run_contract.sh`)**: `10/10 (pass@1=100%, harness_fail=0%)`; `p50` `636ms` → **`133ms`** (**4.8× faster**; `permission` `613ms → 65ms` = **9.4× faster**; `steer` `631ms → 90ms` = **7.0× faster**)
+- **Total Rust tests**: **1,038 passed, 0 failed**, `cargo check --workspace --tests` **0 errors, 0 warnings**
+- **Frontend**: `tsc --noEmit` **0 errors**, Vitest **34/34 active files (238/238 tests) passed**, `app/dist/` **`13 MB / 399 files` → `6.1 MB / 138 files` (-53% disk, 0 KB WASM)**
+- **Workspace disk**: `target/debug` **`19 GB` → `7.6 GB` (-60%)**, `core/` **`132 MB` → `3.6 MB` (-97.3%)**

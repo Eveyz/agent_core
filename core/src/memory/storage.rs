@@ -4,6 +4,8 @@ use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Arc;
 
+const CURRENT_SCHEMA_VERSION: i64 = 1;
+
 #[derive(Clone)]
 pub struct Storage {
     db: Arc<Mutex<Connection>>,
@@ -34,100 +36,111 @@ impl Storage {
              PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-16000;
+             PRAGMA mmap_size=67108864;
+             PRAGMA journal_size_limit=67108864;
+             PRAGMA auto_vacuum=INCREMENTAL;
              PRAGMA foreign_keys=ON;",
         )?;
 
-        // ── Scheme B Schema Migration ────────────────────────────────
-        // Older databases may lack the prompt/model/metadata columns on
-        // session_messages. Migrate in place; never drop user session tables
-        // during startup.
-        let table_exists: bool = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_messages'",
-                [],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap_or(0);
 
-        if table_exists {
-            let mut stmt = conn.prepare("PRAGMA table_info(session_messages)")?;
-            let existing: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-            drop(stmt);
+        if user_version < CURRENT_SCHEMA_VERSION {
+            // ── Scheme B Schema Migration ────────────────────────────────
+            // Older databases may lack the prompt/model/metadata columns on
+            // session_messages. Migrate in place; never drop user session tables
+            // during startup.
+            let table_exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_messages'",
+                    [],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
 
-            for (column, definition) in [
-                ("prompt_id", "TEXT NOT NULL DEFAULT ''"),
-                ("model", "TEXT DEFAULT ''"),
-                ("metadata", "TEXT DEFAULT '{}'"),
-            ] {
-                if !existing.iter().any(|c| c == column) {
-                    conn.execute(
-                        &format!("ALTER TABLE session_messages ADD COLUMN {column} {definition}"),
-                        [],
-                    )
-                    .with_context(|| format!("failed to add {column} to session_messages"))?;
+            if table_exists {
+                let mut stmt = conn.prepare("PRAGMA table_info(session_messages)")?;
+                let existing: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                drop(stmt);
+
+                for (column, definition) in [
+                    ("prompt_id", "TEXT NOT NULL DEFAULT ''"),
+                    ("model", "TEXT DEFAULT ''"),
+                    ("metadata", "TEXT DEFAULT '{}'"),
+                ] {
+                    if !existing.iter().any(|c| c == column) {
+                        conn.execute(
+                            &format!(
+                                "ALTER TABLE session_messages ADD COLUMN {column} {definition}"
+                            ),
+                            [],
+                        )
+                        .with_context(|| format!("failed to add {column} to session_messages"))?;
+                    }
                 }
             }
-        }
 
-        // Session-level pinned goal (survives Stop / resume).
-        let sessions_exist: bool = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'",
-                [],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-        if sessions_exist {
-            let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
-            let existing: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-            drop(stmt);
-            for (column, definition) in [
-                ("pinned_goal", "TEXT NOT NULL DEFAULT ''"),
-                ("goal_completed", "INTEGER NOT NULL DEFAULT 0"),
-                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
-                ("pinned_at", "TEXT NOT NULL DEFAULT ''"),
-            ] {
-                if !existing.iter().any(|c| c == column) {
-                    conn.execute(
-                        &format!("ALTER TABLE sessions ADD COLUMN {column} {definition}"),
-                        [],
-                    )
-                    .with_context(|| format!("failed to add {column} to sessions"))?;
+            // Session-level pinned goal (survives Stop / resume).
+            let sessions_exist: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'",
+                    [],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if sessions_exist {
+                let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+                let existing: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                drop(stmt);
+                for (column, definition) in [
+                    ("pinned_goal", "TEXT NOT NULL DEFAULT ''"),
+                    ("goal_completed", "INTEGER NOT NULL DEFAULT 0"),
+                    ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                    ("pinned_at", "TEXT NOT NULL DEFAULT ''"),
+                ] {
+                    if !existing.iter().any(|c| c == column) {
+                        conn.execute(
+                            &format!("ALTER TABLE sessions ADD COLUMN {column} {definition}"),
+                            [],
+                        )
+                        .with_context(|| format!("failed to add {column} to sessions"))?;
+                    }
                 }
             }
-        }
 
-        // Sidebar pin for projects.
-        let projects_exist: bool = conn
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'",
-                [],
-                |_| Ok(true),
-            )
-            .unwrap_or(false);
-        if projects_exist {
-            let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
-            let existing: Vec<String> = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-            drop(stmt);
-            for (column, definition) in [
-                ("pinned", "INTEGER NOT NULL DEFAULT 0"),
-                ("pinned_at", "TEXT NOT NULL DEFAULT ''"),
-            ] {
-                if !existing.iter().any(|c| c == column) {
-                    conn.execute(
-                        &format!("ALTER TABLE projects ADD COLUMN {column} {definition}"),
-                        [],
-                    )
-                    .with_context(|| format!("failed to add {column} to projects"))?;
+            // Sidebar pin for projects.
+            let projects_exist: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='projects'",
+                    [],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if projects_exist {
+                let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
+                let existing: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                drop(stmt);
+                for (column, definition) in [
+                    ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+                    ("pinned_at", "TEXT NOT NULL DEFAULT ''"),
+                ] {
+                    if !existing.iter().any(|c| c == column) {
+                        conn.execute(
+                            &format!("ALTER TABLE projects ADD COLUMN {column} {definition}"),
+                            [],
+                        )
+                        .with_context(|| format!("failed to add {column} to projects"))?;
+                    }
                 }
             }
         }
@@ -136,109 +149,127 @@ impl Storage {
             db: Arc::new(Mutex::new(conn)),
         };
 
-        storage.init_tables()?;
-        storage.add_column_if_not_exists(
-            "agent_message_tasks",
-            "attempt_count",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_messages",
-            "priority",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_swarm_runs",
-            "max_hops",
-            "INTEGER NOT NULL DEFAULT 12",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_swarm_runs",
-            "hops_used",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        storage.add_column_if_not_exists("agent_swarm_runs", "completion_task_id", "TEXT")?;
-        storage.add_column_if_not_exists("agent_swarm_runs", "completion_turn_id", "TEXT")?;
-        storage.add_column_if_not_exists(
-            "agent_swarm_runs",
-            "workspace_id",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_message_tasks",
-            "worker_id",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "recall_memory",
-            "reflection_sequence",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        storage.add_column_if_not_exists(
-            "reflection_state",
-            "last_reflected_sequence",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        storage.add_column_if_not_exists(
-            "reflection_state",
-            "claim_token",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "reflection_state",
-            "last_error_at",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "reflection_facts",
-            "agverse_owned",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        // P2 fact metadata: scope / status / provenance for lifecycle.
-        storage.add_column_if_not_exists(
-            "reflection_facts",
-            "scope",
-            "TEXT NOT NULL DEFAULT 'global'",
-        )?;
-        storage.add_column_if_not_exists(
-            "reflection_facts",
-            "status",
-            "TEXT NOT NULL DEFAULT 'active'",
-        )?;
-        storage.add_column_if_not_exists(
-            "reflection_facts",
-            "source_session",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "reflection_facts",
-            "updated_at",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_conversations",
-            "title",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_conversations",
-            "instructions",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_conversations",
-            "last_read_sequence",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        storage.add_column_if_not_exists(
-            "agent_swarm_runs",
-            "channel_id",
-            "TEXT NOT NULL DEFAULT ''",
-        )?;
-        storage.migrate_channel_schema()?;
-        storage.initialize_reflection_sequence()?;
+        if user_version < CURRENT_SCHEMA_VERSION {
+            storage.init_tables()?;
+            storage.add_column_if_not_exists(
+                "agent_message_tasks",
+                "attempt_count",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_messages",
+                "priority",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_swarm_runs",
+                "max_hops",
+                "INTEGER NOT NULL DEFAULT 12",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_swarm_runs",
+                "hops_used",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            storage.add_column_if_not_exists("agent_swarm_runs", "completion_task_id", "TEXT")?;
+            storage.add_column_if_not_exists("agent_swarm_runs", "completion_turn_id", "TEXT")?;
+            storage.add_column_if_not_exists(
+                "agent_swarm_runs",
+                "workspace_id",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_message_tasks",
+                "worker_id",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "recall_memory",
+                "reflection_sequence",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_state",
+                "last_reflected_sequence",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_state",
+                "claim_token",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_state",
+                "last_error_at",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_facts",
+                "agverse_owned",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            // P2 fact metadata: scope / status / provenance for lifecycle.
+            storage.add_column_if_not_exists(
+                "reflection_facts",
+                "scope",
+                "TEXT NOT NULL DEFAULT 'global'",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_facts",
+                "status",
+                "TEXT NOT NULL DEFAULT 'active'",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_facts",
+                "source_session",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_facts",
+                "updated_at",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_conversations",
+                "title",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_conversations",
+                "instructions",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_conversations",
+                "last_read_sequence",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            storage.add_column_if_not_exists(
+                "agent_swarm_runs",
+                "channel_id",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.migrate_channel_schema()?;
+            storage.initialize_reflection_sequence()?;
+            storage
+                .db
+                .lock()
+                .execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
+        }
         storage.recover_reflection_file_operations()?;
         Ok(storage)
+    }
+
+    /// Run lightweight, non-blocking SQLite maintenance: refresh query-planner
+    /// statistics, reclaim incremental freelist pages, and passively checkpoint WAL.
+    pub fn maintain(&self) -> Result<()> {
+        let db = self.db.lock();
+        db.execute_batch(
+            "PRAGMA optimize;
+             PRAGMA incremental_vacuum(200);
+             PRAGMA wal_checkpoint(PASSIVE);",
+        )?;
+        Ok(())
     }
 
     fn init_tables(&self) -> Result<()> {
@@ -1307,5 +1338,27 @@ mod tests {
 
         assert_eq!(content, "hello");
         assert!(has_metadata);
+    }
+
+    #[test]
+    fn storage_stamps_user_version_and_maintain_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("versioned.db");
+        let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
+        let version: i64 = storage
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        storage.maintain().unwrap();
+        drop(storage);
+
+        // Re-opening hits the fast path and retains schema integrity.
+        let reopened = Storage::new(db_path.to_str().unwrap()).unwrap();
+        let version2: i64 = reopened
+            .conn()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version2, CURRENT_SCHEMA_VERSION);
     }
 }

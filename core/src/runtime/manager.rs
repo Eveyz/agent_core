@@ -51,6 +51,42 @@ const FINISHED_RUN_RETENTION: std::time::Duration = std::time::Duration::from_se
 /// Hard cap on retained finished RunHandles so long-lived processes bound memory.
 const MAX_RETAINED_FINISHED_RUNS: usize = 32;
 
+/// Minimum interval between automatic run-log retention sweeps (10 minutes).
+#[cfg(not(test))]
+const RUN_LOG_PRUNE_INTERVAL_SECS: u64 = 10 * 60;
+
+fn maybe_schedule_run_log_prune() {
+    #[cfg(not(test))]
+    {
+        static LAST_PRUNE_SECS: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = LAST_PRUNE_SECS.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < RUN_LOG_PRUNE_INTERVAL_SECS {
+            return;
+        }
+        if LAST_PRUNE_SECS
+            .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::paths::get_runs_dir();
+        tokio::task::spawn_blocking(move || {
+            let removed = EventLog::prune_old_logs(
+                &dir,
+                crate::runtime::event_log::DEFAULT_MAX_RUN_LOG_FILES,
+                crate::runtime::event_log::DEFAULT_MAX_RUN_LOG_TOTAL_BYTES,
+            );
+            if removed > 0 {
+                tracing::info!(removed, path = %dir.display(), "pruned old run logs");
+            }
+        });
+    }
+}
+
 /// Arguments for [`RunManager::create_run_from`].
 ///
 /// Slash strings must be parsed into [`UserIntent`] before they reach a Run.
@@ -618,6 +654,7 @@ impl RunManager {
         let writer_session_id = session_id.clone();
         let writer_prompt_id = prompt_id.clone();
         let writer_handle = tokio::spawn(async move {
+            maybe_schedule_run_log_prune();
             let mut event_log = EventLog::new(&writer_run_id, &default_runs_dir());
             let mut next_seq = 0u64;
             while let Some(mut env) = producer_rx.recv().await {
