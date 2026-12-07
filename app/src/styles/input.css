@@ -106,7 +106,7 @@
   caret-color: var(--text-main);
   padding: 16px 16px 8px;
   font-family: var(--font-prose);
-  font-size: 14.5px;
+  font-size: calc(0.90625rem * var(--prose-font-scale, 1));
   line-height: 1.5;
   font-optical-sizing: auto;
   font-kerning: normal;
@@ -129,7 +129,7 @@
   right: 0;
   padding: 16px 16px 8px;
   font-family: var(--font-prose);
-  font-size: 14.5px;
+  font-size: calc(0.90625rem * var(--prose-font-scale, 1));
   line-height: 1.5;
   font-optical-sizing: auto;
   font-kerning: normal;

@@ -148,9 +148,10 @@
   --font-mono: 'Geist Mono', 'SF Mono', 'Menlo', 'Consolas', monospace;
 
   /* ── Prose Typographic Scale (Editorial Serif default) ── */
-  --prose-font-size: 0.96875rem;
-  --prose-user-font-size: 0.9375rem;
-  --prose-line-height: 1.82;
+  --prose-font-size: 0.90625rem;
+  --prose-user-font-size: 0.875rem;
+  --prose-font-scale: 1;
+  --prose-line-height: 1.76;
   --prose-heading-weight: 500;
   --prose-heading-tracking: -0.02em;
   --prose-blockquote-style: italic;
@@ -646,9 +647,9 @@
 [data-font-preset="claude-hybrid"] {
   --font-display: 'CJK Prose Punctuation', 'Newsreader Variable', ui-serif, 'New York', Georgia, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', serif;
   --font-prose: 'CJK Prose Punctuation', 'Newsreader Variable', ui-serif, 'New York', Georgia, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', serif;
-  --prose-font-size: 0.9375rem;
-  --prose-user-font-size: 0.90625rem;
-  --prose-line-height: 1.78;
+  --prose-font-size: 0.875rem;
+  --prose-user-font-size: 0.875rem;
+  --prose-line-height: 1.75;
   --prose-heading-weight: 500;
   --prose-heading-tracking: -0.018em;
   --prose-blockquote-style: italic;
@@ -659,7 +660,7 @@
   --font-prose: 'CJK Prose Punctuation', 'Geist Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
   --prose-font-size: 0.875rem;
   --prose-user-font-size: 0.875rem;
-  --prose-line-height: 1.75;
+  --prose-line-height: 1.74;
   --prose-heading-weight: 600;
   --prose-heading-tracking: -0.01em;
   --prose-blockquote-style: normal;
@@ -668,12 +669,29 @@
 [data-font-preset="terminal-mono"] {
   --font-display: 'CJK Prose Punctuation', 'Geist Mono', 'SF Mono', 'Menlo', 'PingFang SC', monospace;
   --font-prose: 'CJK Prose Punctuation', 'Geist Mono', 'SF Mono', 'Menlo', 'PingFang SC', monospace;
-  --prose-font-size: 0.84375rem;
-  --prose-user-font-size: 0.84375rem;
-  --prose-line-height: 1.72;
+  --prose-font-size: 0.8125rem;
+  --prose-user-font-size: 0.8125rem;
+  --prose-line-height: 1.7;
   --prose-heading-weight: 600;
   --prose-heading-tracking: -0.015em;
   --prose-blockquote-style: normal;
+}
+
+/* ── Font Size Scale (user-adjustable in Settings -> General) ──── */
+[data-font-size="compact"] {
+  --prose-font-scale: 0.9;
+}
+
+[data-font-size="default"] {
+  --prose-font-scale: 1;
+}
+
+[data-font-size="comfortable"] {
+  --prose-font-scale: 1.08;
+}
+
+[data-font-size="large"] {
+  --prose-font-scale: 1.18;
 }
 
 /* ── CJK punctuation override ─────────────────────────────────────

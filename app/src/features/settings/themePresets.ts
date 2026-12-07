@@ -12,6 +12,13 @@ export type FontPresetId =
   | 'modern-sans'
   | 'terminal-mono';
 
+export type FontSizeId = 'compact' | 'default' | 'comfortable' | 'large';
+
+export interface FontSizeMeta {
+  id: FontSizeId;
+  labelKey: string;
+}
+
 export interface FontPresetMeta {
   id: FontPresetId;
   nameKey: string;
@@ -36,6 +43,15 @@ export const THEME_PRESET_STORAGE_KEY = 'agent_core_theme_preset';
 export const APPEARANCE_STORAGE_KEY = 'agent_core_appearance';
 export const DEFAULT_FONT_PRESET: FontPresetId = 'editorial-serif';
 export const FONT_PRESET_STORAGE_KEY = 'agent_core_font_preset';
+export const DEFAULT_FONT_SIZE: FontSizeId = 'default';
+export const FONT_SIZE_STORAGE_KEY = 'agent_core_font_size';
+
+export const FONT_SIZES: readonly FontSizeMeta[] = [
+  { id: 'compact', labelKey: 'settings.general.fontSizes.compact' },
+  { id: 'default', labelKey: 'settings.general.fontSizes.default' },
+  { id: 'comfortable', labelKey: 'settings.general.fontSizes.comfortable' },
+  { id: 'large', labelKey: 'settings.general.fontSizes.large' },
+] as const;
 
 export const FONT_PRESETS: readonly FontPresetMeta[] = [
   {
@@ -113,6 +129,7 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
 
 const VALID_THEME_PRESETS = new Set<string>(THEME_PRESETS.map((p) => p.id));
 const VALID_FONT_PRESETS = new Set<string>(FONT_PRESETS.map((p) => p.id));
+const VALID_FONT_SIZES = new Set<string>(FONT_SIZES.map((s) => s.id));
 
 export function normalizeThemePreset(raw: unknown): ThemePresetId {
   if (typeof raw === 'string' && VALID_THEME_PRESETS.has(raw)) {
@@ -126,6 +143,13 @@ export function normalizeFontPreset(raw: unknown): FontPresetId {
     return raw as FontPresetId;
   }
   return DEFAULT_FONT_PRESET;
+}
+
+export function normalizeFontSize(raw: unknown): FontSizeId {
+  if (typeof raw === 'string' && VALID_FONT_SIZES.has(raw)) {
+    return raw as FontSizeId;
+  }
+  return DEFAULT_FONT_SIZE;
 }
 
 export function normalizeAppearance(raw: unknown): AppearanceMode {
@@ -148,6 +172,14 @@ export function loadFontPreset(): FontPresetId {
     return normalizeFontPreset(localStorage.getItem(FONT_PRESET_STORAGE_KEY));
   } catch {
     return DEFAULT_FONT_PRESET;
+  }
+}
+
+export function loadFontSize(): FontSizeId {
+  try {
+    return normalizeFontSize(localStorage.getItem(FONT_SIZE_STORAGE_KEY));
+  } catch {
+    return DEFAULT_FONT_SIZE;
   }
 }
 

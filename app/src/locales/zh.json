@@ -17,6 +17,7 @@
       "appearance": "深浅模式",
       "themeStyle": "主题风格",
       "fontStyle": "字体排版",
+      "fontSize": "字号大小",
       "language": "语言",
       "showThinking": "显示思考过程",
       "showThinkingEnabled": "在对话时间线中显示思考过程",
@@ -67,6 +68,12 @@
           "name": "终端等宽",
           "description": "Geist Mono 等宽排版，Claude Code CLI 风格"
         }
+      },
+      "fontSizes": {
+        "compact": "小",
+        "default": "标准",
+        "comfortable": "偏大",
+        "large": "大号"
       }
     }
   },

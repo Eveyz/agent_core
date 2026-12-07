@@ -3,15 +3,19 @@ import { invoke } from '@tauri-apps/api/core';
 import {
   APPEARANCE_STORAGE_KEY,
   FONT_PRESET_STORAGE_KEY,
+  FONT_SIZE_STORAGE_KEY,
   THEME_PRESET_STORAGE_KEY,
   loadAppearance,
   loadFontPreset,
+  loadFontSize,
   loadThemePreset,
   normalizeAppearance,
   normalizeFontPreset,
+  normalizeFontSize,
   normalizeThemePreset,
   type AppearanceMode,
   type FontPresetId,
+  type FontSizeId,
   type ThemePresetId,
 } from './themePresets';
 
@@ -126,6 +130,7 @@ interface SettingsState {
   appearance: AppearanceMode;
   themePreset: ThemePresetId;
   fontPreset: FontPresetId;
+  fontSize: FontSizeId;
   agentTrace: AgentTraceMode;
 }
 
@@ -139,6 +144,7 @@ const initialState: SettingsState = {
   appearance: loadAppearance(),
   themePreset: loadThemePreset(),
   fontPreset: loadFontPreset(),
+  fontSize: loadFontSize(),
   agentTrace: loadAgentTrace(),
 };
 
@@ -376,6 +382,15 @@ export const settingsSlice = createSlice({
         // Storage may be unavailable in restricted contexts; keep in-memory state.
       }
     },
+    setFontSize: (state, action: PayloadAction<FontSizeId>) => {
+      const next = normalizeFontSize(action.payload);
+      state.fontSize = next;
+      try {
+        localStorage.setItem(FONT_SIZE_STORAGE_KEY, next);
+      } catch {
+        // Storage may be unavailable in restricted contexts; keep in-memory state.
+      }
+    },
     setAgentTrace: (state, action: PayloadAction<AgentTraceMode>) => {
       state.agentTrace = action.payload;
       localStorage.setItem('agent_core_agent_trace', action.payload);
@@ -492,5 +507,5 @@ export const settingsSlice = createSlice({
   },
 });
 
-export const { setAppearance, setThemePreset, setFontPreset, setAgentTrace, openSettings, closeSettings, setActiveTab, upsertProvider, deleteProvider, setDefaultModel, updateProvider, upsertMcpServer, deleteMcpServer, toggleMcpServer } = settingsSlice.actions;
+export const { setAppearance, setThemePreset, setFontPreset, setFontSize, setAgentTrace, openSettings, closeSettings, setActiveTab, upsertProvider, deleteProvider, setDefaultModel, updateProvider, upsertMcpServer, deleteMcpServer, toggleMcpServer } = settingsSlice.actions;
 export default settingsSlice.reducer;

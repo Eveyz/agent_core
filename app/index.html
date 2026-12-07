@@ -13,6 +13,9 @@
         var fontPreset = localStorage.getItem('agent_core_font_preset') || 'editorial-serif';
         var validFonts = { 'editorial-serif': 1, 'claude-hybrid': 1, 'modern-sans': 1, 'terminal-mono': 1 };
         document.documentElement.setAttribute('data-font-preset', validFonts[fontPreset] ? fontPreset : 'editorial-serif');
+        var fontSize = localStorage.getItem('agent_core_font_size') || 'default';
+        var validSizes = { 'compact': 1, 'default': 1, 'comfortable': 1, 'large': 1 };
+        document.documentElement.setAttribute('data-font-size', validSizes[fontSize] ? fontSize : 'default');
         var appearance = localStorage.getItem('agent_core_appearance');
         var meta = document.querySelector('meta[name="color-scheme"]');
         if (appearance === 'light' || appearance === 'dark') {

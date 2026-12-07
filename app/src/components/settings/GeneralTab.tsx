@@ -10,10 +10,12 @@ import {
   setAppearance,
   setThemePreset,
   setFontPreset,
+  setFontSize,
   setAgentTrace,
 } from '../../features/settings/settingsSlice';
 import {
   FONT_PRESETS,
+  FONT_SIZES,
   THEME_PRESETS,
   type AppearanceMode,
 } from '../../features/settings/themePresets';
@@ -44,6 +46,7 @@ export default function GeneralTab() {
   const appearance = useSelector((state: RootState) => state.settings.appearance);
   const themePreset = useSelector((state: RootState) => state.settings.themePreset);
   const fontPreset = useSelector((state: RootState) => state.settings.fontPreset);
+  const fontSize = useSelector((state: RootState) => state.settings.fontSize);
   const agentTrace = useSelector((state: RootState) => state.settings.agentTrace);
   const dispatch = useDispatch();
   const systemPrefersDark = useSystemPrefersDark();
@@ -220,6 +223,31 @@ export default function GeneralTab() {
                     </span>
                     <span className="theme-preset-desc">{t(preset.descriptionKey)}</span>
                   </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="settings-field">
+          <label className="settings-label">{t('settings.general.fontSize')}</label>
+          <div
+            className="settings-segmented"
+            role="radiogroup"
+            aria-label={t('settings.general.fontSize')}
+          >
+            {FONT_SIZES.map(({ id, labelKey }) => {
+              const active = fontSize === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`settings-segmented-btn${active ? ' active' : ''}`}
+                  onClick={() => dispatch(setFontSize(id))}
+                >
+                  <span>{t(labelKey)}</span>
                 </button>
               );
             })}

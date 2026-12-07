@@ -17,6 +17,7 @@
       "appearance": "Appearance",
       "themeStyle": "Theme Style",
       "fontStyle": "Typography",
+      "fontSize": "Font Size",
       "language": "Language",
       "showThinking": "Show thinking",
       "showThinkingEnabled": "Show thinking process in the chat timeline",
@@ -67,6 +68,12 @@
           "name": "Terminal Mono",
           "description": "Geist Mono prose for a focused Claude Code CLI feel"
         }
+      },
+      "fontSizes": {
+        "compact": "Compact",
+        "default": "Default",
+        "comfortable": "Comfortable",
+        "large": "Large"
       }
     }
   },

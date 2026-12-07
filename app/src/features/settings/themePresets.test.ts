@@ -3,19 +3,24 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   APPEARANCE_STORAGE_KEY,
   DEFAULT_FONT_PRESET,
+  DEFAULT_FONT_SIZE,
   DEFAULT_THEME_PRESET,
   FONT_PRESETS,
   FONT_PRESET_STORAGE_KEY,
+  FONT_SIZES,
+  FONT_SIZE_STORAGE_KEY,
   THEME_PRESETS,
   THEME_PRESET_STORAGE_KEY,
   loadAppearance,
   loadFontPreset,
+  loadFontSize,
   loadThemePreset,
   normalizeAppearance,
   normalizeFontPreset,
+  normalizeFontSize,
   normalizeThemePreset,
 } from './themePresets';
-import settingsReducer, { setAppearance, setFontPreset, setThemePreset } from './settingsSlice';
+import settingsReducer, { setAppearance, setFontPreset, setFontSize, setThemePreset } from './settingsSlice';
 
 describe('themePresets', () => {
   beforeEach(() => {
@@ -87,5 +92,15 @@ describe('themePresets', () => {
     expect(withHybrid.fontPreset).toBe('claude-hybrid');
     expect(localStorage.getItem(FONT_PRESET_STORAGE_KEY)).toBe('claude-hybrid');
     expect(loadFontPreset()).toBe('claude-hybrid');
+
+    expect(FONT_SIZES.map((s) => s.id)).toEqual(['compact', 'default', 'comfortable', 'large']);
+    expect(normalizeFontSize('compact')).toBe('compact');
+    expect(normalizeFontSize('bogus-size')).toBe(DEFAULT_FONT_SIZE);
+    expect(initial.fontSize).toBe('default');
+
+    const withCompact = settingsReducer(withHybrid, setFontSize('compact'));
+    expect(withCompact.fontSize).toBe('compact');
+    expect(localStorage.getItem(FONT_SIZE_STORAGE_KEY)).toBe('compact');
+    expect(loadFontSize()).toBe('compact');
   });
 });

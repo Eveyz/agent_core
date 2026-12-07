@@ -2,12 +2,15 @@ import { useEffect } from 'react';
 import {
   APPEARANCE_STORAGE_KEY,
   FONT_PRESET_STORAGE_KEY,
+  FONT_SIZE_STORAGE_KEY,
   THEME_PRESET_STORAGE_KEY,
   normalizeAppearance,
   normalizeFontPreset,
+  normalizeFontSize,
   normalizeThemePreset,
   type AppearanceMode,
   type FontPresetId,
+  type FontSizeId,
   type ThemePresetId,
 } from '../features/settings/themePresets';
 
@@ -22,10 +25,12 @@ export function useThemeEffect(
   appearance: AppearanceMode,
   themePreset: ThemePresetId,
   fontPreset: FontPresetId,
+  fontSize: FontSizeId,
   onExternalSync?: (next: {
     appearance?: AppearanceMode;
     themePreset?: ThemePresetId;
     fontPreset?: FontPresetId;
+    fontSize?: FontSizeId;
   }) => void,
 ) {
   useEffect(() => {
@@ -37,6 +42,11 @@ export function useThemeEffect(
     const root = document.documentElement;
     root.setAttribute('data-font-preset', normalizeFontPreset(fontPreset));
   }, [fontPreset]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-font-size', normalizeFontSize(fontSize));
+  }, [fontSize]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -68,6 +78,8 @@ export function useThemeEffect(
         onExternalSync({ themePreset: normalizeThemePreset(e.newValue) });
       } else if (e.key === FONT_PRESET_STORAGE_KEY) {
         onExternalSync({ fontPreset: normalizeFontPreset(e.newValue) });
+      } else if (e.key === FONT_SIZE_STORAGE_KEY) {
+        onExternalSync({ fontSize: normalizeFontSize(e.newValue) });
       }
     };
     window.addEventListener('storage', handleStorage);

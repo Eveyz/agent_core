@@ -25,7 +25,7 @@ import {
   goalCleared,
   plansHydrated,
 } from './features/chat/chatSlice';
-import { openSettings, fetchConfig, setAppearance, setThemePreset, setFontPreset } from './features/settings/settingsSlice';
+import { openSettings, fetchConfig, setAppearance, setThemePreset, setFontPreset, setFontSize } from './features/settings/settingsSlice';
 import { fetchAgents } from './features/agents/agentSlice';
 import {
   fetchProjects,
@@ -134,6 +134,7 @@ function App() {
   const appearance = useSelector((state: RootState) => state.settings.appearance);
   const themePreset = useSelector((state: RootState) => state.settings.themePreset);
   const fontPreset = useSelector((state: RootState) => state.settings.fontPreset);
+  const fontSize = useSelector((state: RootState) => state.settings.fontSize);
   const settingsIsOpen = useSelector((state: RootState) => state.settings.isOpen);
   
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
@@ -208,14 +209,16 @@ function App() {
       appearance?: 'system' | 'dark' | 'light';
       themePreset?: 'warm-paper' | 'swiss-hairline' | 'precision-graphite' | 'nordic-mist';
       fontPreset?: 'editorial-serif' | 'claude-hybrid' | 'modern-sans' | 'terminal-mono';
+      fontSize?: 'compact' | 'default' | 'comfortable' | 'large';
     }) => {
       if (next.appearance) dispatch(setAppearance(next.appearance));
       if (next.themePreset) dispatch(setThemePreset(next.themePreset));
       if (next.fontPreset) dispatch(setFontPreset(next.fontPreset));
+      if (next.fontSize) dispatch(setFontSize(next.fontSize));
     },
     [dispatch],
   );
-  useThemeEffect(appearance, themePreset, fontPreset, handleExternalThemeSync);
+  useThemeEffect(appearance, themePreset, fontPreset, fontSize, handleExternalThemeSync);
 
   const runId = useSelector((state: RootState) => {
     const sid = state.project.activeSessionId;
