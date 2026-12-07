@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
-import { extractMath, restoreMath } from './markdownMath';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { ensureKatexLoaded, extractMath, restoreMath } from './markdownMath';
 import { parseMarkdown } from './MarkdownContent';
+
+beforeAll(async () => {
+  await ensureKatexLoaded();
+});
 
 describe('markdownMath', () => {
   it('renders inline and display TeX', () => {

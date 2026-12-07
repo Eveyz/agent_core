@@ -1,3 +1,4 @@
+import { memo } from "react";
 import ZapIcon from "lucide-react/dist/esm/icons/zap.mjs";
 import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
 import { AgentTurnUI } from "../chat/AgentTurn";
@@ -8,7 +9,7 @@ import { stripContextStatus } from "../../utils/chatUtils";
 import { AgentMonogram } from "./AgentAvatar";
 import { resolveAgentColor } from "./agentIdentity";
 
-export function AgentTurnFrame({
+export const AgentTurnFrame = memo(function AgentTurnFrame({
   name,
   working,
   entry,
@@ -63,9 +64,9 @@ export function AgentTurnFrame({
       </div>
     </div>
   );
-}
+});
 
-export function PeerMessageCard({
+export const PeerMessageCard = memo(function PeerMessageCard({
   senderName,
   senderColor,
   content,
@@ -102,9 +103,9 @@ export function PeerMessageCard({
       </div>
     </div>
   );
-}
+});
 
-export function ReplyReceipt({
+export const ReplyReceipt = memo(function ReplyReceipt({
   fromName,
   toName,
   status,
@@ -124,9 +125,9 @@ export function ReplyReceipt({
       </div>
     </div>
   );
-}
+});
 
-export function ChannelEntryCard({
+export const ChannelEntryCard = memo(function ChannelEntryCard({
   kind,
   title,
   body,
@@ -142,4 +143,4 @@ export function ChannelEntryCard({
       {body ? <p>{body}</p> : null}
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import ChevronDownIcon from "lucide-react/dist/esm/icons/chevron-down.mjs";
 import ChevronRightIcon from "lucide-react/dist/esm/icons/chevron-right.mjs";
 import ClipboardListIcon from "lucide-react/dist/esm/icons/clipboard-list.mjs";
@@ -20,7 +20,7 @@ export interface RoomBoardBarProps {
   board: RoomBoard | null;
 }
 
-export function RoomBoardBar({ board }: RoomBoardBarProps) {
+export const RoomBoardBar = memo(function RoomBoardBar({ board }: RoomBoardBarProps) {
   const [expanded, setExpanded] = useState(false);
 
   if (!roomBoardHasContent(board)) {
@@ -100,4 +100,4 @@ export function RoomBoardBar({ board }: RoomBoardBarProps) {
       )}
     </section>
   );
-}
+});

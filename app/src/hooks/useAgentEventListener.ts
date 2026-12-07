@@ -4,15 +4,8 @@ import { useAppDispatch } from './useAppDispatch';
 import { agentEventsBatch, btwDelta, btwDone, btwError } from '../features/chat/chatSlice';
 
 /**
- * Subscribe to the backend `agent-event` stream and dispatch events into the
- * chat slice in batches.
- *
- * Events arriving within one animation frame are collected and dispatched as
- * a single `agentEventsBatch` action. This means the reducer runs once (not
- * N times), and all downstream selectors evaluate once per frame — a critical
- * optimization for streaming where dozens of tokens arrive per second.
- *
- * Gap detection / resync is handled by the listenerMiddleware in store.ts.
+ * Subscribe to the backend `agent-event` and `btw-event` streams and dispatch
+ * updates into the chat slice coalesced to at most one Redux pass per animation frame.
  */
 export function useAgentEventListener(): void {
   const dispatch = useAppDispatch();
@@ -22,15 +15,25 @@ export function useAgentEventListener(): void {
     let unlistenFn: (() => void) | undefined;
     let btwUnlisten: (() => void) | undefined;
     let buffer: Array<string | Record<string, unknown>> = [];
+    // Coalesce high-frequency /btw text deltas per (sessionId, btwId) per frame.
+    let btwDeltaBuffer = new Map<string, { sessionId: string; id: string; text: string }>();
     let rafId: number | null = null;
 
     const flush = (): void => {
       rafId = null;
-      if (!isMounted || buffer.length === 0) return;
-      const batch = buffer;
-      buffer = [];
-      // Single dispatch — reducer processes all events in one pass.
-      dispatch(agentEventsBatch(batch));
+      if (!isMounted) return;
+      if (buffer.length > 0) {
+        const batch = buffer;
+        buffer = [];
+        dispatch(agentEventsBatch(batch));
+      }
+      if (btwDeltaBuffer.size > 0) {
+        const pending = btwDeltaBuffer;
+        btwDeltaBuffer = new Map();
+        for (const item of pending.values()) {
+          dispatch(btwDelta(item));
+        }
+      }
     };
 
     const scheduleFlush = (): void => {
@@ -50,16 +53,27 @@ export function useAgentEventListener(): void {
         unlistenFn = fn;
       }
 
-      // /btw side-channel stream (independent channel — not persisted, no seq)
       const btwFn = await listen<{ btw_id: string; event_type: string; text: string; session_id?: string }>('btw-event', (event) => {
         if (!isMounted) return;
         const e = event.payload;
-        if (!e) return;
+        if (!e || !e.session_id) return;
         const sessionId = e.session_id;
-        if (!sessionId) return;
-        if (e.event_type === 'delta') dispatch(btwDelta({ sessionId, id: e.btw_id, text: e.text }));
-        else if (e.event_type === 'done') dispatch(btwDone({ sessionId, id: e.btw_id }));
-        else if (e.event_type === 'error') dispatch(btwError({ sessionId, id: e.btw_id, text: e.text }));
+        if (e.event_type === 'delta') {
+          const key = `${sessionId}\0${e.btw_id}`;
+          const existing = btwDeltaBuffer.get(key);
+          if (existing) {
+            existing.text += e.text;
+          } else {
+            btwDeltaBuffer.set(key, { sessionId, id: e.btw_id, text: e.text });
+          }
+          scheduleFlush();
+        } else if (e.event_type === 'done') {
+          flush();
+          dispatch(btwDone({ sessionId, id: e.btw_id }));
+        } else if (e.event_type === 'error') {
+          flush();
+          dispatch(btwError({ sessionId, id: e.btw_id, text: e.text }));
+        }
       });
       if (!isMounted) {
         btwFn();
@@ -68,7 +82,7 @@ export function useAgentEventListener(): void {
       }
     };
 
-    setupListener();
+    void setupListener();
 
     return () => {
       isMounted = false;
@@ -77,6 +91,12 @@ export function useAgentEventListener(): void {
       if (buffer.length > 0) {
         dispatch(agentEventsBatch(buffer));
         buffer = [];
+      }
+      if (btwDeltaBuffer.size > 0) {
+        for (const item of btwDeltaBuffer.values()) {
+          dispatch(btwDelta(item));
+        }
+        btwDeltaBuffer.clear();
       }
       if (unlistenFn) unlistenFn();
       if (btwUnlisten) btwUnlisten();

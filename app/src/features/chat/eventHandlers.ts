@@ -190,10 +190,23 @@ function upsertToolPreparing(
   });
 }
 
+const MAX_STREAMING_TOOL_RESULT_CHARS = 64_000;
+const STREAMING_TOOL_HEAD_CHARS = 16_000;
+const STREAMING_TOOL_TAIL_CHARS = 44_000;
+
 function applyToolUpdate(blocks: AnyBlock[], callId: string, partialResult: unknown): void {
   const block = findToolBlock(blocks, callId);
   if (block && block.type === 'tool') {
-    block.result += typeof partialResult === 'string' ? partialResult : JSON.stringify(partialResult);
+    const chunk = typeof partialResult === 'string' ? partialResult : JSON.stringify(partialResult);
+    const next = block.result + chunk;
+    if (next.length > MAX_STREAMING_TOOL_RESULT_CHARS) {
+      block.result =
+        next.slice(0, STREAMING_TOOL_HEAD_CHARS)
+        + '\n… [streaming output truncated] …\n'
+        + next.slice(-STREAMING_TOOL_TAIL_CHARS);
+    } else {
+      block.result = next;
+    }
   }
 }
 
@@ -527,6 +540,10 @@ export function handleAgentEnd(state: ChatState, sessionId: string): void {
   state.entries[sessionId] = state.entries[sessionId].filter(
     (e) => !(e.type === 'user' && e.isSteer && e.steerStatus === 'pending')
   );
+  // Release per-message think buffers (including fallback `_nomsg` and `_sa_*` keys).
+  if (state._thinkBuffers[sessionId]) {
+    state._thinkBuffers[sessionId] = {};
+  }
   for (const entry of state.entries[sessionId]) {
     if (entry.type !== 'turn') continue;
     if (!entry.endTime) {
@@ -807,6 +824,22 @@ export function resolveApprovalBlock(state: ChatState, sessionId: string, prompt
 // ── Core event processing ────────────────────────────────────────────
 
 export function processSingleEvent(state: ChatState, payload: string | Record<string, unknown>): string | null {
+  let current: string | Record<string, unknown> | undefined = payload;
+  let lastSessionId: string | null = null;
+  // Iterative drain avoids call-stack blowup when replaying large reorder buffers.
+  while (current !== undefined) {
+    const result = processOneEvent(state, current);
+    if (!result) break;
+    lastSessionId = result.sessionId;
+    current = result.nextPending;
+  }
+  return lastSessionId;
+}
+
+function processOneEvent(
+  state: ChatState,
+  payload: string | Record<string, unknown>,
+): { sessionId: string; nextPending?: Record<string, unknown> } | null {
   let raw: Record<string, unknown>;
   if (typeof payload === 'string') {
     try {
@@ -861,20 +894,28 @@ export function processSingleEvent(state: ChatState, payload: string | Record<st
   (state.isResuming ??= {})[sessionId] ??= false;
   (state._pendingTurnId ??= {})[sessionId] ??= undefined;
 
-  (state.appliedEventIdsByRun ??= {})[ev.run_id] ??= {};
-  (state.pendingEventsByRun ??= {})[ev.run_id] ??= {};
-  const trackedRuns = Object.keys(state.appliedEventIdsByRun);
-  if (trackedRuns.length > 128) {
-    for (const oldRunId of trackedRuns.slice(0, trackedRuns.length - 128)) {
-      delete state.appliedEventIdsByRun[oldRunId];
-      delete state.pendingEventsByRun[oldRunId];
-      delete state.pendingGapByRun[oldRunId];
-      delete state.resyncingByRun[oldRunId];
-      delete state.cacheMetricsByRun[oldRunId];
-      delete state.lastSeqByRun[oldRunId];
-      delete state.runIdToSessionId[oldRunId];
+  state.appliedEventIdsByRun ??= {};
+  state._appliedEventCountByRun ??= {};
+  state.pendingEventsByRun ??= {};
+  const isNewRun = !state.appliedEventIdsByRun[ev.run_id];
+  if (isNewRun) {
+    state.appliedEventIdsByRun[ev.run_id] = {};
+    state._appliedEventCountByRun[ev.run_id] = 0;
+    const trackedRuns = Object.keys(state.appliedEventIdsByRun);
+    if (trackedRuns.length > 128) {
+      for (const oldRunId of trackedRuns.slice(0, trackedRuns.length - 128)) {
+        delete state.appliedEventIdsByRun[oldRunId];
+        delete state._appliedEventCountByRun[oldRunId];
+        delete state.pendingEventsByRun[oldRunId];
+        delete state.pendingGapByRun[oldRunId];
+        delete state.resyncingByRun[oldRunId];
+        delete state.cacheMetricsByRun[oldRunId];
+        delete state.lastSeqByRun[oldRunId];
+        delete state.runIdToSessionId[oldRunId];
+      }
     }
   }
+  state.pendingEventsByRun[ev.run_id] ??= {};
 
   // Events are folded exactly once and only in contiguous sequence order.
   // Live events beyond a gap wait in the per-run reorder buffer until replay
@@ -903,11 +944,16 @@ export function processSingleEvent(state: ChatState, payload: string | Record<st
   }
   if (ev.event_id) {
     state.appliedEventIdsByRun[ev.run_id][ev.event_id] = true;
-    const appliedIds = Object.keys(state.appliedEventIdsByRun[ev.run_id]);
-    if (appliedIds.length > 4096) {
-      for (const oldId of appliedIds.slice(0, appliedIds.length - 4096)) {
-        delete state.appliedEventIdsByRun[ev.run_id][oldId];
+    const nextCount = (state._appliedEventCountByRun[ev.run_id] ?? 0) + 1;
+    state._appliedEventCountByRun[ev.run_id] = nextCount;
+    // Prune in batches of 512 so steady-state token events do O(1) work with zero allocations.
+    if (nextCount > 4608) {
+      const appliedIds = Object.keys(state.appliedEventIdsByRun[ev.run_id]);
+      const dropCount = Math.max(0, appliedIds.length - 4096);
+      for (let i = 0; i < dropCount; i++) {
+        delete state.appliedEventIdsByRun[ev.run_id][appliedIds[i]];
       }
+      state._appliedEventCountByRun[ev.run_id] = appliedIds.length - dropCount;
     }
   }
 
@@ -935,6 +981,9 @@ export function processSingleEvent(state: ChatState, payload: string | Record<st
     state.processing[sessionId] = false;
     state.runId[sessionId] = null;
     handleError(state, sessionId, ev.error ?? 'run failed');
+    if (state._thinkBuffers[sessionId]) {
+      state._thinkBuffers[sessionId] = {};
+    }
     for (const entry of state.entries[sessionId]) {
       if (entry.type === 'turn' && !entry.endTime) {
         entry.endTime = Date.now();
@@ -1179,17 +1228,18 @@ export function processSingleEvent(state: ChatState, payload: string | Record<st
       break;
   }
 
+  let nextPending: Record<string, unknown> | undefined;
   const lastApplied = state.lastSeqByRun[ev.run_id];
   if (lastApplied !== undefined) {
     const next = state.pendingEventsByRun[ev.run_id]?.[lastApplied + 1];
     if (next) {
       delete state.pendingEventsByRun[ev.run_id][lastApplied + 1];
-      processSingleEvent(state, next as unknown as Record<string, unknown>);
+      nextPending = next as unknown as Record<string, unknown>;
     }
     const gap = state.pendingGapByRun[ev.run_id];
     if (gap && (state.lastSeqByRun[ev.run_id] ?? -1) >= gap.toSeq) {
       delete state.pendingGapByRun[ev.run_id];
     }
   }
-  return sessionId;
+  return { sessionId, nextPending };
 }

@@ -1,9 +1,14 @@
-import { useMemo, memo } from 'react';
+import { useEffect, useMemo, useState, memo } from 'react';
 import DOMPurify from 'dompurify';
 import { Marked, type Links, type Token, type TokensList } from 'marked';
 import { CodeBlock } from './CodeBlock';
-import { extractMath, restoreMath } from './markdownMath';
-import 'katex/dist/katex.min.css';
+import {
+  extractMath,
+  hasPotentialMathDelimiters,
+  isKatexLoaded,
+  restoreMath,
+  subscribeKatexLoaded,
+} from './markdownMath';
 
 // ── Marked configuration ──────────────────────────────────────────────
 const markedInstance = new Marked({
@@ -42,6 +47,9 @@ function sanitizeMarkdownHtml(html: string, mathHtmls: string[] = []): { __html:
 
 /** Wrap tables for scroll/frame, and softly tint signed % cells. */
 function enhanceMarkdownTables(html: string): string {
+  if (!html.includes('<table') && !html.includes('<td')) {
+    return html;
+  }
   let out = html
     .replace(/<table(\s[^>]*)?>/gi, '<div class="md-table-wrap"><table$1>')
     .replace(/<\/table>/gi, '</table></div>');
@@ -79,6 +87,7 @@ interface StreamingBlockProps {
   block: StreamingMarkdownBlock;
   links: Links;
   index: number;
+  katexReady: boolean;
 }
 
 function formatLinkDefinitions(links: Links): string {
@@ -128,6 +137,7 @@ const StreamingBlock = memo(function StreamingBlock({
   block,
   links,
   index,
+  katexReady: _katexReady,
 }: StreamingBlockProps) {
   if (block.type === 'code') {
     const code = 'text' in block.token && typeof block.token.text === 'string'
@@ -178,6 +188,7 @@ const StreamingBlock = memo(function StreamingBlock({
   && prev.block.active === next.block.active
   && prev.block.definitionsSignature === next.block.definitionsSignature
   && prev.index === next.index
+  && prev.katexReady === next.katexReady
 ));
 
 function normalizeReferenceLabel(label: string): string {
@@ -193,6 +204,14 @@ function referenceLabel(raw: string): string | null {
 }
 
 function referencedDefinitionsSignature(token: Token, links: Links): string {
+  // Fast path: skip full AST walk + JSON serialization when the document defines no ref links.
+  let hasAnyLink = false;
+  for (const _ in links) {
+    hasAnyLink = true;
+    break;
+  }
+  if (!hasAnyLink) return '';
+
   const referenced = new Set<string>();
   markedInstance.walkTokens([token], (child) => {
     if (child.type !== 'link' && child.type !== 'image') return;
@@ -206,7 +225,7 @@ function referencedDefinitionsSignature(token: Token, links: Links): string {
   );
 }
 
-function StreamingMarkdownContent({ content }: { content: string }) {
+function StreamingMarkdownContent({ content, katexReady }: { content: string; katexReady: boolean }) {
   const parsed = useMemo(() => {
     try {
       const tokens = markedInstance.lexer(content);
@@ -245,16 +264,20 @@ function StreamingMarkdownContent({ content }: { content: string }) {
           block={block}
           links={parsed.links}
           index={index}
+          katexReady={katexReady}
         />
       ))}
     </>
   );
 }
 
-function StaticMarkdownContent({ content }: { content: string }) {
-  // Parse markdown and extract code blocks for custom rendering
+function StaticMarkdownContent({ content, katexReady }: { content: string; katexReady: boolean }) {
+  // Parse markdown and extract code blocks (memoizing HTML per text segment).
   const segments = useMemo(() => {
-    const segments: Array<{ type: 'text' | 'code'; content: string; language?: string }> = [];
+    const segments: Array<
+      | { type: 'text'; html: { __html: string } }
+      | { type: 'code'; content: string; language?: string }
+    > = [];
     const codeBlockRegex = /```(\w*)\n([\s\S]*?)```/g;
     let lastIndex = 0;
     let match;
@@ -263,7 +286,7 @@ function StaticMarkdownContent({ content }: { content: string }) {
       if (match.index > lastIndex) {
         const textContent = content.substring(lastIndex, match.index);
         if (textContent.trim()) {
-          segments.push({ type: 'text', content: textContent });
+          segments.push({ type: 'text', html: parseMarkdown(textContent) });
         }
       }
 
@@ -282,22 +305,20 @@ function StaticMarkdownContent({ content }: { content: string }) {
       if (unclosedMatch) {
         const textBefore = remaining.substring(0, unclosedMatch.index);
         if (textBefore.trim()) {
-          segments.push({ type: 'text', content: textBefore });
+          segments.push({ type: 'text', html: parseMarkdown(textBefore) });
         }
         segments.push({
           type: 'code',
           content: unclosedMatch[2],
           language: unclosedMatch[1] || 'plaintext',
         });
-      } else {
-        if (remaining.trim()) {
-          segments.push({ type: 'text', content: remaining });
-        }
+      } else if (remaining.trim()) {
+        segments.push({ type: 'text', html: parseMarkdown(remaining) });
       }
     }
 
     return segments;
-  }, [content]);
+  }, [content, katexReady]);
 
   return (
     <>
@@ -310,10 +331,8 @@ function StaticMarkdownContent({ content }: { content: string }) {
               language={segment.language || 'plaintext'}
             />
           );
-        } else {
-          const html = parseMarkdown(segment.content);
-          return <div key={`text-${idx}`} dangerouslySetInnerHTML={html} />;
         }
+        return <div key={`text-${idx}`} dangerouslySetInnerHTML={segment.html} />;
       })}
     </>
   );
@@ -334,6 +353,17 @@ export const MarkdownContent = memo(function MarkdownContent({
   isStreaming = false,
 }: MarkdownContentProps) {
   const trimmedContent = useMemo(() => content.trimEnd(), [content]);
+  const maybeHasMath = !plainText && hasPotentialMathDelimiters(trimmedContent);
+  const [katexReady, setKatexReady] = useState(() => isKatexLoaded());
+
+  useEffect(() => {
+    if (!maybeHasMath || katexReady) return;
+    if (isKatexLoaded()) {
+      setKatexReady(true);
+      return;
+    }
+    return subscribeKatexLoaded(() => setKatexReady(true));
+  }, [maybeHasMath, katexReady]);
 
   const handleClick = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
@@ -361,8 +391,8 @@ export const MarkdownContent = memo(function MarkdownContent({
   return (
     <div className={className} onClick={handleClick}>
       {isStreaming
-        ? <StreamingMarkdownContent content={trimmedContent} />
-        : <StaticMarkdownContent content={trimmedContent} />}
+        ? <StreamingMarkdownContent content={trimmedContent} katexReady={katexReady} />
+        : <StaticMarkdownContent content={trimmedContent} katexReady={katexReady} />}
     </div>
   );
 });

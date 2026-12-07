@@ -269,6 +269,27 @@ function scheduleDrain(): void {
   else setTimeout(runDrain, 16);
 }
 
+export function getCachedHighlightedCode(code: string, lang: string): string | undefined {
+  const normalizedCode = normalizeHighlightSource(code);
+  const canonical = resolveHighlightLanguage(lang);
+  if (isPlainLanguage(canonical) || !LANGUAGE_LOADERS[canonical]) {
+    return plainHtml(normalizedCode);
+  }
+  if (normalizedCode.length <= MAX_CACHEABLE_CODE_LEN) {
+    return cacheGet(htmlCache, `${canonical}\0${normalizedCode}`);
+  }
+  return undefined;
+}
+
+export function getCachedHighlightedTokens(code: string, lang: string): TokensResult | undefined {
+  const normalizedCode = normalizeHighlightSource(code);
+  const canonical = resolveHighlightLanguage(lang);
+  if (normalizedCode.length <= MAX_CACHEABLE_CODE_LEN) {
+    return cacheGet(tokensCache, `${canonical}\0${normalizedCode}`);
+  }
+  return undefined;
+}
+
 export function highlightCode(code: string, lang: string): Promise<string> {
   const normalizedCode = normalizeHighlightSource(code);
   const canonical = resolveHighlightLanguage(lang);

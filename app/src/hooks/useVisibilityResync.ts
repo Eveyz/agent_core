@@ -10,30 +10,25 @@ export function useVisibilityResync() {
 
   useEffect(() => {
     const handleFocusOrVisibility = () => {
-      const state = store.getState();
       if (document.visibilityState === 'hidden') return;
+      const state = store.getState();
 
       const sid = state.project.activeSessionId;
-      const { isProcessing, runId } = sid ? {
-        isProcessing: state.chat.processing[sid],
-        runId: state.chat.runId[sid],
-      } : { isProcessing: false, runId: null };
-      const { lastSeqByRun } = state.chat;
-      
+      const isProcessing = sid ? !!state.chat.processing[sid] : false;
+      const runId = sid ? state.chat.runId[sid] : null;
+
       if (isProcessing && runId) {
-        const fromSeq = lastSeqByRun[runId] ?? 0;
+        const fromSeq = state.chat.lastSeqByRun[runId] ?? 0;
         dispatch(resyncRun({ runId, fromSeq }));
       }
     };
 
     document.addEventListener('visibilitychange', handleFocusOrVisibility);
     window.addEventListener('focus', handleFocusOrVisibility);
-    window.addEventListener('pagehide', handleFocusOrVisibility);
 
     return () => {
       document.removeEventListener('visibilitychange', handleFocusOrVisibility);
       window.removeEventListener('focus', handleFocusOrVisibility);
-      window.removeEventListener('pagehide', handleFocusOrVisibility);
     };
   }, [dispatch, store]);
 }

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import SettingsIcon from "lucide-react/dist/esm/icons/settings.mjs";
 import type { AgentDef } from "../../../features/agents/types";
 import { AgentMonogram, ChannelMark } from "../AgentAvatar";
@@ -17,7 +18,7 @@ export interface ConversationHeaderProps {
   onOpenSettings: () => void;
 }
 
-export function ConversationHeader({
+export const ConversationHeader = memo(function ConversationHeader({
   title,
   status,
   meta,
@@ -100,4 +101,4 @@ export function ConversationHeader({
       </div>
     </header>
   );
-}
+});

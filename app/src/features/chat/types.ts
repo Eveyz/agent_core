@@ -236,6 +236,8 @@ export interface ChatState {
   pendingGapByRun: Record<string, { fromSeq: number; toSeq: number }>;
   cacheMetricsByRun: Record<string, CacheMetrics>;
   appliedEventIdsByRun: Record<string, Record<string, true>>;
+  _appliedEventCountByRun?: Record<string, number>;
+  _sessionLruOrder?: string[];
   pendingEventsByRun: Record<string, Record<number, RunEventPayload>>;
 }
 

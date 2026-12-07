@@ -1,51 +1,56 @@
 import { createSelector } from '@reduxjs/toolkit';
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
+import { useStore } from 'react-redux';
+import type { RootState } from '../store';
 import { useAppSelector } from './useAppDispatch';
 import { roughTokenCount } from '../utils/tokens';
 import { selectActiveSessionEntries } from '../features/chat/selectors';
 
-const selectTokenCount = createSelector(
-  [selectActiveSessionEntries],
-  (entries) => {
-    return entries.reduce((sum, e) => {
-      if (e.type === 'user' && e.text) return sum + roughTokenCount(e.text);
-      if (e.type === 'turn' && e.blocks)
-        return sum + e.blocks.reduce((s, b) => {
-          if (b.type === 'assistant' || b.type === 'thinking') return s + roughTokenCount(b.text || '');
-          if (b.type === 'tool') return s + roughTokenCount(b.result || '');
-          return s;
-        }, 0);
-      return sum;
-    }, 0);
+function computeTokenCount(state: RootState): number {
+  const entries = selectActiveSessionEntries(state);
+  let sum = 0;
+  for (const e of entries) {
+    if (e.type === 'user' && e.text) {
+      sum += roughTokenCount(e.text);
+    } else if (e.type === 'turn' && e.blocks) {
+      for (const b of e.blocks) {
+        if (b.type === 'assistant' || b.type === 'thinking') {
+          sum += roughTokenCount(b.text || '');
+        } else if (b.type === 'tool') {
+          sum += roughTokenCount(b.result || '');
+        }
+      }
+    }
   }
-);
+  return sum;
+}
 
 /**
- * PERF-2: Throttled token count.
- *
- * The selector itself is memoized, but Immer creates a new `entries` array on
- * every token delta, so the memoization misses. To avoid blocking the main
- * thread with O(total text) computation on every token, we sample the selector
- * at most once every 500ms via a timer-based throttle.
+ * Truly throttled token count: never subscribes to `entries` at 60fps.
+ * Samples `store.getState()` at most once every 500ms while streaming, and
+ * recomputes immediately on session switch or when streaming finishes.
  */
 export function useTokenCount(): number {
-  const rawCount = useAppSelector(selectTokenCount);
-  const [displayCount, setDisplayCount] = useState(rawCount);
-  const lastUpdateRef = useRef(0);
+  const store = useStore<RootState>();
+  const activeSessionId = useAppSelector((state) => state.project.activeSessionId);
+  const isProcessing = useAppSelector((state) => {
+    const sid = state.project.activeSessionId;
+    return sid ? !!state.chat.processing[sid] : false;
+  });
+  const entryCount = useAppSelector((state) => {
+    const sid = state.project.activeSessionId;
+    return sid ? (state.chat.entries[sid]?.length ?? 0) : 0;
+  });
+  const [displayCount, setDisplayCount] = useState(() => computeTokenCount(store.getState()));
 
   useEffect(() => {
-    const now = Date.now();
-    if (now - lastUpdateRef.current >= 500) {
-      lastUpdateRef.current = now;
-      setDisplayCount(rawCount);
-    } else {
-      const timer = setTimeout(() => {
-        lastUpdateRef.current = Date.now();
-        setDisplayCount(rawCount);
-      }, 500 - (now - lastUpdateRef.current));
-      return () => clearTimeout(timer);
-    }
-  }, [rawCount]);
+    setDisplayCount(computeTokenCount(store.getState()));
+    if (!isProcessing) return;
+    const id = window.setInterval(() => {
+      setDisplayCount(computeTokenCount(store.getState()));
+    }, 500);
+    return () => window.clearInterval(id);
+  }, [store, activeSessionId, isProcessing, entryCount]);
 
   return displayCount;
 }
@@ -102,4 +107,3 @@ const selectLatestCacheHitRate = createSelector(
 export function useCacheHitRate(): number | null {
   return useAppSelector(selectLatestCacheHitRate);
 }
-

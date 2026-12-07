@@ -1287,12 +1287,10 @@
 @keyframes recovery-notice-pulse {
   0%,
   100% {
-    border-color: var(--warning-border);
-    box-shadow: 0 0 0 0 transparent;
+    opacity: 0.86;
   }
   50% {
-    border-color: color-mix(in srgb, var(--warning) 55%, var(--warning-border));
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--warning) 12%, transparent);
+    opacity: 1;
   }
 }
 

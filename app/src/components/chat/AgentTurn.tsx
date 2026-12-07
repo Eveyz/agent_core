@@ -282,8 +282,8 @@ export const AgentTurnUI = memo(function AgentTurnUI({
     return -1;
   }, [renderItems]);
 
-  const turnFilesChanged = useMemo(() => {
-    if (!entry.blocks) return [];
+  const turnFilesChanged = useMemo<FileChangeItem[]>(() => {
+    if (!isDone || !entry.blocks) return [];
     const files = new Map<string, FileChangeItem>();
     
     const getParsedArgs = (rawArgs: any) => {
@@ -364,16 +364,16 @@ export const AgentTurnUI = memo(function AgentTurnUI({
       }
     }
     return Array.from(files.values()).filter(f => f.additions > 0 || f.deletions > 0);
-  }, [entry.blocks]);
+  }, [isDone, entry.blocks]);
 
   const webSources = useMemo(
-    () => extractWebSourcesFromBlocks(entry.blocks || []),
-    [entry.blocks],
+    () => (isDone && entry.blocks ? extractWebSourcesFromBlocks(entry.blocks) : []),
+    [isDone, entry.blocks],
   );
 
   const mapFeatures = useMemo(
-    () => extractMapFeaturesFromBlocks(entry.blocks || []),
-    [entry.blocks],
+    () => (isDone && entry.blocks ? extractMapFeaturesFromBlocks(entry.blocks) : []),
+    [isDone, entry.blocks],
   );
 
   // Swarm conversations own the in-flight chrome (name + Working · elapsed).

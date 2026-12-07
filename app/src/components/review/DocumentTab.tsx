@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
 import FileTextIcon from 'lucide-react/dist/esm/icons/file-text.mjs';
@@ -14,15 +14,19 @@ interface DocumentTabProps {
 export function DocumentTab({ projectPath, relativePaths, title, placeholderMessage }: DocumentTabProps) {
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const pathsKey = relativePaths.join('\0');
+  const pathsRef = useRef(relativePaths);
+  pathsRef.current = relativePaths;
 
   useEffect(() => {
     let isMounted = true;
     setLoading(true);
+    const paths = pathsRef.current;
 
     const tryReadPaths = async () => {
-      for (let i = 0; i < relativePaths.length; i++) {
+      for (let i = 0; i < paths.length; i++) {
         if (!isMounted) return;
-        const candidate = relativePaths[i];
+        const candidate = paths[i];
         const isAbsolute =
           candidate.startsWith('~/') ||
           candidate.startsWith('/') ||
@@ -54,7 +58,7 @@ export function DocumentTab({ projectPath, relativePaths, title, placeholderMess
     return () => {
       isMounted = false;
     };
-  }, [projectPath, relativePaths]);
+  }, [projectPath, pathsKey]);
 
   if (loading) {
     return (

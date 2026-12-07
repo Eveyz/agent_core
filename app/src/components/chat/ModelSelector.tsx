@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { memo, useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { RootState } from '../../store';
@@ -213,7 +213,7 @@ function ModelSubmenu({
   );
 }
 
-export function ModelSelector({
+export const ModelSelector = memo(function ModelSelector({
   currentModel,
 }: {
   currentModel: string;
@@ -458,4 +458,4 @@ export function ModelSelector({
       {saving && <span className="model-save-indicator">{t('chat.modelSelector.saving')}</span>}
     </div>
   );
-}
+});

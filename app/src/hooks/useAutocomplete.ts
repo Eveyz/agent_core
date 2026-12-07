@@ -91,8 +91,18 @@ export function useAutocomplete(
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [triggerInfo, setTriggerInfo] = useState<{ start: number; end: number; type: '@' | '/' } | null>(null);
   const refreshedForAtSessionRef = useRef(false);
+  const workflowsCacheRef = useRef<{ scopeKey: string; items: WorkflowLibraryEntry[] } | null>(null);
+  const fetchSeqRef = useRef(0);
+  const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const fetchDirectoryEntries = useCallback(async (query: string) => {
+  useEffect(() => {
+    return () => {
+      if (searchDebounceRef.current !== null) clearTimeout(searchDebounceRef.current);
+    };
+  }, []);
+
+  const fetchDirectoryEntries = useCallback((query: string) => {
+    const seq = ++fetchSeqRef.current;
     const q = query.toLowerCase();
     const matchedSkills = skills.filter(
       (skill) =>
@@ -118,14 +128,10 @@ export function useAutocomplete(
         agentId: agent.id,
         revisionId: agent.updated_at,
       }));
-    let workflowItems: AutocompleteItem[] = [];
-    try {
-      const workflows = await invoke<WorkflowLibraryEntry[]>('list_workflow_library', {
-        projectId: projectId || null,
-        workspace: projectPath || null,
-        includeWorkflow: false,
-      });
-      workflowItems = workflows
+
+    const scopeKey = `${projectId ?? ''}\0${projectPath ?? ''}`;
+    const mapWorkflows = (workflows: WorkflowLibraryEntry[]): AutocompleteItem[] =>
+      workflows
         .filter((workflow) => workflow.latest_revision)
         .filter((workflow) =>
           workflow.name.toLowerCase().includes(q)
@@ -140,34 +146,74 @@ export function useAutocomplete(
           workflowId: workflow.workflow_id,
           workflowScope: workflow.scope.kind,
         }));
-    } catch {
-      workflowItems = [];
+
+    // Render instant local matches immediately (zero typing lag).
+    const cachedWorkflowItems =
+      workflowsCacheRef.current?.scopeKey === scopeKey
+        ? mapWorkflows(workflowsCacheRef.current.items)
+        : [];
+    setAutocompleteItems([...cachedWorkflowItems, ...agentItems, ...skillItems]);
+    setSelectedIndex(0);
+
+    if (searchDebounceRef.current !== null) {
+      clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
     }
 
-    if (isChatMode) {
-      setAutocompleteItems([...workflowItems, ...agentItems, ...skillItems]);
-      setSelectedIndex(0);
-      return;
-    }
+    const runAsyncLookup = async () => {
+      let workflowItems = cachedWorkflowItems;
+      if (workflowsCacheRef.current?.scopeKey !== scopeKey) {
+        try {
+          const workflows = await invoke<WorkflowLibraryEntry[]>('list_workflow_library', {
+            projectId: projectId || null,
+            workspace: projectPath || null,
+            includeWorkflow: false,
+          });
+          workflowsCacheRef.current = { scopeKey, items: workflows };
+          workflowItems = mapWorkflows(workflows);
+        } catch {
+          workflowItems = [];
+        }
+      }
+      if (seq !== fetchSeqRef.current) return;
 
-    try {
-      const entries = await invoke<Array<{ name: string; type: string }>>('search_files', { 
-        query, 
-        path: projectPath || null 
-      });
-      const mapped = entries.map((e) => {
-        const basename = e.name.split('/').pop() || e.name;
-        return {
-          label: e.name,
-          value: basename,
-          icon: e.type === 'dir' ? 'folder' : getFileIcon(e.name),
-        };
-      });
-      setAutocompleteItems([...workflowItems, ...agentItems, ...skillItems, ...mapped]);
-      setSelectedIndex(0);
-    } catch {
-      setAutocompleteItems([...workflowItems, ...agentItems, ...skillItems]);
-      setSelectedIndex(0);
+      if (isChatMode) {
+        setAutocompleteItems([...workflowItems, ...agentItems, ...skillItems]);
+        setSelectedIndex(0);
+        return;
+      }
+
+      try {
+        const entries = await invoke<Array<{ name: string; type: string }>>('search_files', {
+          query,
+          path: projectPath || null,
+        });
+        if (seq !== fetchSeqRef.current) return;
+        const mapped = entries.map((e) => {
+          const basename = e.name.split('/').pop() || e.name;
+          return {
+            label: e.name,
+            value: basename,
+            icon: e.type === 'dir' ? 'folder' : getFileIcon(e.name),
+          };
+        });
+        setAutocompleteItems([...workflowItems, ...agentItems, ...skillItems, ...mapped]);
+        setSelectedIndex(0);
+      } catch {
+        if (seq !== fetchSeqRef.current) return;
+        setAutocompleteItems([...workflowItems, ...agentItems, ...skillItems]);
+        setSelectedIndex(0);
+      }
+    };
+
+    // Debounce file search IPC by 100ms while typing; run immediately on empty `@`.
+    if (query.length === 0) {
+      void runAsyncLookup();
+    } else {
+      searchDebounceRef.current = setTimeout(() => {
+        searchDebounceRef.current = null;
+        void runAsyncLookup();
+      }, 100);
     }
   }, [projectPath, projectId, skills, isChatMode, agents]);
 
@@ -345,9 +391,10 @@ export function useAutocomplete(
     [fetchDirectoryEntries, closeAutocomplete, refreshFromDisk]
   );
 
+  const highlightedTokens = useMemo(() => parseMentions(input), [input]);
+
   const highlightedHTML = useMemo(() => {
-    const tokens = parseMentions(input);
-    return tokens
+    return highlightedTokens
       .map((t) => {
         if (t.type === 'mention') {
           const escaped = t.value
@@ -362,7 +409,7 @@ export function useAutocomplete(
           .replace(/>/g, '&gt;');
       })
       .join('');
-  }, [input]);
+  }, [highlightedTokens]);
 
   return {
     showAutocomplete,
@@ -375,5 +422,6 @@ export function useAutocomplete(
     handleMentionBackspace,
     handleChange,
     highlightedHTML,
+    highlightedTokens,
   };
 }

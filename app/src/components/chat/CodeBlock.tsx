@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { memo, useState, useEffect, useCallback, useMemo } from 'react';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
-import { highlightCode, normalizeHighlightSource } from './codeHighlighting';
+import { getCachedHighlightedCode, highlightCode, normalizeHighlightSource } from './codeHighlighting';
 
 // Language display name mapping
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -65,17 +65,24 @@ interface CodeBlockProps {
   className?: string;
 }
 
-export const CodeBlock: React.FC<CodeBlockProps> = ({ code, language, className = '' }) => {
-  const [highlightedCode, setHighlightedCode] = useState<string>('');
-  const [copied, setCopied] = useState(false);
-  const [loading, setLoading] = useState(true);
+export const CodeBlock: React.FC<CodeBlockProps> = memo(function CodeBlock({ code, language, className = '' }) {
   const displayCode = useMemo(() => normalizeHighlightSource(code), [code]);
+  const lang = language.toLowerCase() || 'plaintext';
+  const cachedHtml = useMemo(() => getCachedHighlightedCode(displayCode, lang), [displayCode, lang]);
+
+  const [highlightedCode, setHighlightedCode] = useState<string>(() => cachedHtml ?? '');
+  const [copied, setCopied] = useState(false);
+  const [loading, setLoading] = useState<boolean>(() => cachedHtml === undefined);
 
   useEffect(() => {
+    if (cachedHtml !== undefined) {
+      setHighlightedCode(cachedHtml);
+      setLoading(false);
+      return;
+    }
     let mounted = true;
     setLoading(true);
 
-    const lang = language.toLowerCase() || 'plaintext';
     highlightCode(displayCode, lang).then((html) => {
       if (mounted) {
         setHighlightedCode(html);
@@ -86,7 +93,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ code, language, className 
     return () => {
       mounted = false;
     };
-  }, [displayCode, language]);
+  }, [cachedHtml, displayCode, lang]);
 
   const handleCopy = useCallback(async () => {
     try {
@@ -135,4 +142,4 @@ export const CodeBlock: React.FC<CodeBlockProps> = ({ code, language, className 
       />
     </div>
   );
-};
+});

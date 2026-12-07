@@ -1,15 +1,33 @@
-import { configureStore, createListenerMiddleware } from '@reduxjs/toolkit';
+import { configureStore, createListenerMiddleware, isAnyOf } from '@reduxjs/toolkit';
 import chatReducer, { agentEventsBatch, resyncRun, clearPendingGap, userMessageSent } from './features/chat/chatSlice';
-import settingsReducer from './features/settings/settingsSlice';
+import settingsReducer, {
+  upsertProvider,
+  deleteProvider,
+  updateProvider,
+  setAppearance,
+  saveConfig,
+  upsertMcpServer,
+  deleteMcpServer,
+  toggleMcpServer,
+} from './features/settings/settingsSlice';
 import projectReducer, { findProjectIdForSession, fetchProjectSessions, touchSessionActivity } from './features/project/projectSlice';
 import agentReducer from './features/agents/agentSlice';
 import workflowReducer from './features/workflow/workflowSlice';
-import previewReducer from './features/preview/previewSlice';
+import previewReducer, { openPreviewPanel, previewOpenedFromTool } from './features/preview/previewSlice';
+import type { PreviewDescriptor } from './features/preview/previewApi';
 
-// ── Listener middleware (P2-1) ────────────────────────────────────────
-// Replaces the Promise.resolve().then() side-effect that was inside the
-// agentEventReceived reducer. The reducer now stores gap info in
-// per-run pending gaps; this listener starts independent replay operations.
+function tryParsePreviewResult(result: string): PreviewDescriptor | null {
+  try {
+    const parsed = JSON.parse(result) as PreviewDescriptor;
+    if (parsed?.id && parsed?.url) {
+      return parsed;
+    }
+  } catch {
+    // not JSON
+  }
+  return null;
+}
+
 const listenerMiddleware = createListenerMiddleware();
 
 listenerMiddleware.startListening({
@@ -33,19 +51,35 @@ listenerMiddleware.startListening({
       }
     }
 
-    // Runtime snapshots and the terminal canonical commit own persistence.
     const events = action.payload;
-    // ── Refresh session list from DB on run completion (final consistency) ──
-    const completionEvents = events.filter((ev) => {
-      if (typeof ev !== 'object' || ev === null) return false;
-      const name = (ev as Record<string, unknown>).event;
-      return name === 'run_completed' || name === 'run_cancelled' || name === 'run_failed';
-    });
-    if (completionEvents.length > 0) {
-      const currentState = listenerApi.getState() as RootState;
-      const projectIds = new Set<string>();
-      for (const ev of completionEvents) {
-        const record = ev as Record<string, unknown>;
+    let completionProjectIds: Set<string> | null = null;
+
+    for (const raw of events) {
+      if (typeof raw !== 'object' || raw === null) continue;
+      const record = raw as Record<string, unknown>;
+      const eventName = record.event as string | undefined;
+
+      // Handle `preview` tool completion directly here (eliminates duplicate Tauri `listen('agent-event')`).
+      if (
+        eventName === 'tool_ended'
+        && record.name === 'preview'
+        && !record.is_error
+        && typeof record.result === 'string'
+        && record.result.length > 0
+      ) {
+        const descriptor = tryParsePreviewResult(record.result);
+        if (descriptor) {
+          listenerApi.dispatch(previewOpenedFromTool(descriptor));
+          listenerApi.dispatch(openPreviewPanel());
+          window.dispatchEvent(
+            new CustomEvent('open-right-sidebar', { detail: { tab: 'preview' } }),
+          );
+        }
+        continue;
+      }
+
+      if (eventName === 'run_completed' || eventName === 'run_cancelled' || eventName === 'run_failed') {
+        const currentState = listenerApi.getState() as RootState;
         const runId = record.run_id as string | undefined;
         const sessionId =
           (record.session_id as string | undefined)
@@ -56,31 +90,35 @@ listenerMiddleware.startListening({
         const projectId =
           findProjectIdForSession(currentState.project.sessions, sessionId)
           ?? currentState.project.activeProjectId;
-        if (projectId) projectIds.add(projectId);
+        if (projectId) {
+          (completionProjectIds ??= new Set()).add(projectId);
+        }
       }
-      for (const projectId of projectIds) {
+    }
+
+    if (completionProjectIds) {
+      for (const projectId of completionProjectIds) {
         listenerApi.dispatch(fetchProjectSessions(projectId));
       }
     }
   },
 });
 
-import { upsertProvider, deleteProvider, updateProvider, setAppearance, saveConfig, upsertMcpServer, deleteMcpServer, toggleMcpServer } from './features/settings/settingsSlice';
+const isConfigPersistingAction = isAnyOf(
+  upsertProvider,
+  deleteProvider,
+  updateProvider,
+  setAppearance,
+  upsertMcpServer,
+  deleteMcpServer,
+  toggleMcpServer,
+);
 
 listenerMiddleware.startListening({
-  predicate: (action) => 
-    upsertProvider.match(action) || 
-    deleteProvider.match(action) || 
-    updateProvider.match(action) ||
-    setAppearance.match(action) ||
-    upsertMcpServer.match(action) ||
-    deleteMcpServer.match(action) ||
-    toggleMcpServer.match(action),
+  matcher: isConfigPersistingAction,
   effect: async (_, listenerApi) => {
     const state = listenerApi.getState() as RootState;
     if (state.settings.config) {
-      // Auto-save whenever config-altering actions are dispatched.
-      // Notice we don't await here to avoid blocking, the thunk handles the async call.
       listenerApi.dispatch(saveConfig(state.settings.config));
     }
   },
@@ -96,7 +134,12 @@ export const store = configureStore({
     preview: previewReducer,
   },
   middleware: (getDefaultMiddleware) =>
-    getDefaultMiddleware().prepend(listenerMiddleware.middleware),
+    getDefaultMiddleware({
+      // Disable deep per-dispatch recursive store walks in dev — streaming
+      // dispatches up to 60 batches/sec over large chat/prompt histories.
+      immutableCheck: false,
+      serializableCheck: false,
+    }).prepend(listenerMiddleware.middleware),
 });
 
 export type RootState = ReturnType<typeof store.getState>;

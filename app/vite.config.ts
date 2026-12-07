@@ -17,7 +17,14 @@ export default defineConfig(async () => ({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return undefined;
-          if (id.includes('/react/') || id.includes('/react-dom/')) return 'react-vendor';
+          if (
+            id.includes('/node_modules/react/') ||
+            id.includes('/node_modules/react-dom/') ||
+            id.includes('/node_modules/scheduler/') ||
+            id.includes('/node_modules/use-sync-external-store/')
+          ) {
+            return 'react-vendor';
+          }
           if (id.includes('/@reduxjs/') || id.includes('/react-redux/')) return 'state-vendor';
           if (id.includes('/streamdown/node_modules/marked/')) return 'streamdown-marked';
           if (id.includes('/react-markdown/') || id.includes('/marked/')) return 'markdown-vendor';

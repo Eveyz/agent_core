@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -59,7 +59,7 @@ function ringColor(pct: number): string {
   return 'var(--accent)';
 }
 
-export function ContextUsagePopover() {
+export const ContextUsagePopover = memo(function ContextUsagePopover() {
   const { t } = useTranslation();
   const activeSessionId = useSelector(
     (state: RootState) => state.project.activeSessionId
@@ -138,7 +138,9 @@ export function ContextUsagePopover() {
     if (isProcessing) {
       wasProcessingRef.current = true;
       const id = setInterval(() => {
-        void fetchUsage();
+        if (document.visibilityState === 'visible') {
+          void fetchUsage();
+        }
       }, 4000);
       return () => clearInterval(id);
     }
@@ -302,4 +304,4 @@ export function ContextUsagePopover() {
       )}
     </div>
   );
-}
+});

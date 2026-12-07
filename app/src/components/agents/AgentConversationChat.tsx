@@ -9,6 +9,7 @@ import type {
   AgentConversationView,
   AgentDef,
   AgentMessageEvent,
+  QueuedRunView,
   RoomBoard,
 } from "../../features/agents/types";
 import {
@@ -66,6 +67,27 @@ function isMessageReceivedEvent(
 
 function isMessageSentEvent(event: AgentMessageEvent): event is AgentMessageSentEvent {
   return event.event_type === "message_sent";
+}
+
+const EMPTY_QUEUED_RUNS: QueuedRunView[] = [];
+const EMPTY_REPLY_RECEIPTS: AgentMessageSentEvent[] = [];
+
+function approvalsSignature(approvals: AgentConversationApprovalRequired[]): string {
+  if (approvals.length === 0) return "";
+  return approvals.map((a) => `${a.turn_id}:${a.prompt_id}`).join(",");
+}
+
+function roomBoardSignature(board: RoomBoard | null): string {
+  if (!board) return "";
+  return [
+    board.goal ?? "",
+    board.status ?? "",
+    board.updated_by ?? "",
+    board.decisions.join("\0"),
+    board.open_questions.join("\0"),
+    board.notes.join("\0"),
+    board.artifacts.join("\0"),
+  ].join("|");
 }
 
 function channelViewSignature(view: AgentConversationView): string {
@@ -267,13 +289,24 @@ export function AgentConversationChat({
 
   const showStop = runIsActive || waitReasonIsWorking(view?.wait_reason) || agentIsWorking;
 
+  const latestTaskEventByMessageId = useMemo(() => {
+    const map = new Map<string, AgentTaskEvent>();
+    const events = view?.messaging.events;
+    if (!events) return map;
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const candidate = events[i];
+      if (candidate.message_id && isTaskEvent(candidate) && !map.has(candidate.message_id)) {
+        map.set(candidate.message_id, candidate);
+      }
+    }
+    return map;
+  }, [view?.messaging.events]);
+
   const deliveryStatus = useCallback(
     (messageId?: string, completedLabel = "Completed") => {
-      if (!messageId || !view) return null;
-      const event = [...view.messaging.events]
-        .reverse()
-        .find((candidate) => candidate.message_id === messageId && isTaskEvent(candidate));
-      if (!event || !isTaskEvent(event)) return null;
+      if (!messageId) return null;
+      const event = latestTaskEventByMessageId.get(messageId);
+      if (!event) return null;
       if (event.event_type === "task_working") return "Working…";
       if (event.event_type === "task_completed") return completedLabel;
       if (event.event_type === "task_failed") {
@@ -284,7 +317,7 @@ export function AgentConversationChat({
       }
       return null;
     },
-    [view],
+    [latestTaskEventByMessageId],
   );
 
   const loadConversation = useCallback(async () => {
@@ -335,6 +368,8 @@ export function AgentConversationChat({
     setRoomBoard(null);
     liveStartedMessageCountRef.current = 0;
     conversationIdRef.current = null;
+    overlayQueueRef.current = [];
+    pendingPostRef.current = null;
     void loadConversation();
     return () => {
       loadGenerationRef.current += 1;
@@ -464,6 +499,7 @@ export function AgentConversationChat({
 
     const refresh = async () => {
       if (refreshing || cancelled) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       refreshing = true;
       try {
         const openId = channelId ?? conversationIdRef.current ?? view.conversation.id;
@@ -472,21 +508,34 @@ export function AgentConversationChat({
         });
         if (cancelled) return;
         conversationIdRef.current = result.conversation.id;
-        setPendingApprovals(result.approvals ?? []);
-        void invoke<RoomBoard>("get_channel_room_board", {
-          channelId: result.conversation.id,
-        })
-          .then((board) => {
-            if (!cancelled && board) setRoomBoard(board);
-          })
-          .catch(() => undefined);
+        const nextApprovals = result.approvals ?? [];
+        setPendingApprovals((current) =>
+          approvalsSignature(current) === approvalsSignature(nextApprovals)
+            ? current
+            : nextApprovals,
+        );
+        let viewChanged = false;
         setView((current) => {
           if (current && channelViewSignature(current) === channelViewSignature(result)) {
             return current;
           }
+          viewChanged = true;
           window.dispatchEvent(new Event("agent-conversations-changed"));
           return result;
         });
+        if (viewChanged || runIsActive || agentIsWorking) {
+          void invoke<RoomBoard>("get_channel_room_board", {
+            channelId: result.conversation.id,
+          })
+            .then((board) => {
+              if (!cancelled && board) {
+                setRoomBoard((current) =>
+                  roomBoardSignature(current) === roomBoardSignature(board) ? current : board,
+                );
+              }
+            })
+            .catch(() => undefined);
+        }
       } catch {
         // Suppress transient network/IPC errors during polling
       } finally {
@@ -588,10 +637,14 @@ export function AgentConversationChat({
 
   const showPendingUser = Boolean(pendingUserMessage) && pendingUserMessage !== trailingUser;
 
-  const extraPendingMessages = (view?.pending_messages ?? []).filter((message) => {
-    if (showPendingUser && message.content === pendingUserMessage) return false;
-    return message.content !== trailingUser;
-  });
+  const extraPendingMessages = useMemo(
+    () =>
+      (view?.pending_messages ?? []).filter((message) => {
+        if (showPendingUser && message.content === pendingUserMessage) return false;
+        return message.content !== trailingUser;
+      }),
+    [pendingUserMessage, showPendingUser, trailingUser, view?.pending_messages],
+  );
 
   const placedReplies = useMemo(
     () => placeOutboundReplyReceipts(conversationItems, outboundReplyEvents),
@@ -605,8 +658,8 @@ export function AgentConversationChat({
     [finishedLiveTurns, conversationItems],
   );
 
-  const liveReplyReceipts = showLiveTurn ? placedReplies.leftover : [];
-  const historyLeftoverReceipts = showLiveTurn ? [] : placedReplies.leftover;
+  const liveReplyReceipts = showLiveTurn ? placedReplies.leftover : EMPTY_REPLY_RECEIPTS;
+  const historyLeftoverReceipts = showLiveTurn ? EMPTY_REPLY_RECEIPTS : placedReplies.leftover;
 
   const send = useCallback(async () => {
     const text = input.trim();
@@ -678,12 +731,14 @@ export function AgentConversationChat({
           current.filter((candidate) => candidate.prompt_id !== approval.prompt_id),
         );
       } catch (reason) {
+        setError(String(reason));
+      } finally {
         setResolvingApprovals((current) => {
+          if (!(approvalKey in current)) return current;
           const next = { ...current };
           delete next[approvalKey];
           return next;
         });
-        setError(String(reason));
       }
     },
     [],
@@ -804,24 +859,34 @@ export function AgentConversationChat({
   }, [currentSpeakerId, parallelLiveTurns, view?.active_run?.turns]);
 
   const queueDepth = view?.queued_runs?.length ?? 0;
-  const passFold = foldPassedTurns(view?.active_run?.turns ?? []);
+  const passFold = useMemo(
+    () => foldPassedTurns(view?.active_run?.turns ?? []),
+    [view?.active_run?.turns],
+  );
+  const queuedRuns = view?.queued_runs ?? EMPTY_QUEUED_RUNS;
   const runOutcome = view?.active_run?.outcome;
   const hasHistory = (view?.entries?.length ?? 0) > 0 || (view?.session.messages.length ?? 0) > 0;
 
   const handleMarkRead = useCallback(
     (sequence: number) => {
-      if (!view) return;
+      const id = conversationIdRef.current;
+      if (!id) return;
       void invoke("mark_channel_read", {
-        channelId: view.conversation.id,
+        channelId: id,
         sequence,
       }).catch(() => undefined);
     },
-    [view],
+    [],
   );
 
   const maxEntrySequence = useMemo(() => {
-    if (!view?.entries?.length) return undefined;
-    return Math.max(...view.entries.map((entry) => entry.sequence));
+    const entries = view?.entries;
+    if (!entries?.length) return undefined;
+    let max = entries[0].sequence;
+    for (let i = 1; i < entries.length; i += 1) {
+      if (entries[i].sequence > max) max = entries[i].sequence;
+    }
+    return max;
   }, [view?.entries]);
 
   const handleOpenSettings = useCallback(() => {
@@ -832,11 +897,40 @@ export function AgentConversationChat({
     }
   }, [memberCount, onOpenAgentSettings, view?.channel]);
 
+  const handleRetryInterrupted = useCallback(() => {
+    void retryInterrupted();
+  }, [retryInterrupted]);
+
+  const handleSend = useCallback(() => {
+    void send();
+  }, [send]);
+
+  const handleStop = useCallback(() => {
+    void stopRun();
+  }, [stopRun]);
+
+  const handleCloseSettings = useCallback(() => {
+    setSettingsOpen(false);
+  }, []);
+
+  const handleUpdatedChannel = useCallback(
+    (channel: NonNullable<AgentConversationView["channel"]>) => {
+      setView((current) => (current ? { ...current, channel } : current));
+      window.dispatchEvent(new Event("agent-conversations-changed"));
+    },
+    [],
+  );
+
+  const containerStyle = useMemo(
+    () =>
+      ({
+        "--current-agent-color": resolveAgentColor(agent.name, agent.color),
+      }) as React.CSSProperties,
+    [agent.name, agent.color],
+  );
+
   return (
-    <div
-      className="agent-conversation"
-      style={{ "--current-agent-color": resolveAgentColor(agent.name, agent.color) } as React.CSSProperties}
-    >
+    <div className="agent-conversation" style={containerStyle}>
       <ConversationHeader
         title={headerTitle}
         status={headerStatus}
@@ -887,12 +981,12 @@ export function AgentConversationChat({
         resolvingApprovals={resolvingApprovals}
         passFold={passFold}
         runOutcome={runOutcome}
-        queuedRuns={view?.queued_runs ?? []}
+        queuedRuns={queuedRuns}
         waitReason={view?.wait_reason}
         deliveryStatus={deliveryStatus}
         onSetInput={setInput}
         onRespondApproval={respondToApproval}
-        onRetryInterrupted={() => void retryInterrupted()}
+        onRetryInterrupted={handleRetryInterrupted}
         onMarkRead={handleMarkRead}
         maxEntrySequence={maxEntrySequence}
       />
@@ -919,20 +1013,17 @@ export function AgentConversationChat({
         mentionIndex={mentionIndex}
         onSelectMentionIndex={setMentionIndex}
         onInsertMention={insertMention}
-        onSend={() => void send()}
-        onStop={() => void stopRun()}
+        onSend={handleSend}
+        onStop={handleStop}
       />
 
-      {view?.channel && (
+      {settingsOpen && view?.channel && (
         <ChannelSettingsModal
           isOpen={settingsOpen}
           channel={view.channel}
           agents={agents}
-          onClose={() => setSettingsOpen(false)}
-          onUpdated={(channel) => {
-            setView((current) => (current ? { ...current, channel } : current));
-            window.dispatchEvent(new Event("agent-conversations-changed"));
-          }}
+          onClose={handleCloseSettings}
+          onUpdated={handleUpdatedChannel}
         />
       )}
       {dialogElement}

@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useRef, useEffect, useMemo } from "react";
+import { lazy, memo, Suspense, useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { useSelector } from "react-redux";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
@@ -22,7 +22,9 @@ import {
 import { selectIsResumingActive } from "../../features/chat/chatSlice";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useConfirmDialog } from "../ui/DialogManager";
-import { NewProjectDialog } from "../ui/NewProjectDialog";
+const NewProjectDialog = lazy(() =>
+  import("../ui/NewProjectDialog").then((m) => ({ default: m.NewProjectDialog })),
+);
 import { SessionList } from "./SessionList";
 import PlusIcon from "lucide-react/dist/esm/icons/plus.mjs";
 import MessageSquareIcon from "lucide-react/dist/esm/icons/message-square.mjs";
@@ -42,9 +44,24 @@ import MoreHorizontalIcon from "lucide-react/dist/esm/icons/more-horizontal.mjs"
 import ClockIcon from "lucide-react/dist/esm/icons/clock.mjs";
 import PinIcon from "lucide-react/dist/esm/icons/pin.mjs";
 import PinOffIcon from "lucide-react/dist/esm/icons/pin-off.mjs";
-import { CronjobModal } from "../ui/CronjobModal";
-import { NewAgentModal } from "../ui/NewAgentModal";
-import { NewChannelModal } from "../ui/NewChannelModal";
+const CronjobModal = lazy(() =>
+  import("../ui/CronjobModal").then((m) => ({ default: m.CronjobModal })),
+);
+const NewAgentModal = lazy(() =>
+  import("../ui/NewAgentModal").then((m) => ({ default: m.NewAgentModal })),
+);
+const NewChannelModal = lazy(() =>
+  import("../ui/NewChannelModal").then((m) => ({ default: m.NewChannelModal })),
+);
+
+function channelsListSignature(items: ChannelListItem[]): string {
+  return items
+    .map(
+      (item) =>
+        `${item.channel_id}:${item.last_activity_at}:${item.unread_count}:${item.run_state}:${item.queue_depth}:${item.needs_user_action}:${item.last_entry_preview}:${item.title}:${item.member_previews.join(",")}`,
+    )
+    .join("|");
+}
 import { fetchAgents, setSelectedAgent, setSelectedChannel } from "../../features/agents/agentSlice";
 import type { AgentConversationView, ChannelListItem, ChannelListPage } from "../../features/agents/types";
 import { channelDisplayTitle } from "../agents/channelDisplayTitle";
@@ -230,7 +247,11 @@ export const Sidebar = memo(function Sidebar({
       const page = await invoke<ChannelListPage>("list_channels", {
         projectId: activeProjectId ?? "__adhoc_chat__",
       });
-      setChannels(page.items);
+      setChannels((prev) =>
+        channelsListSignature(prev) === channelsListSignature(page.items)
+          ? prev
+          : page.items,
+      );
       setChannelsDegraded(false);
     } catch {
       setChannelsDegraded(true);
@@ -272,6 +293,7 @@ export const Sidebar = memo(function Sidebar({
   );
 
   useEffect(() => {
+    if (collapsed) return;
     void refreshChannels();
     const refresh = () => void refreshChannels();
     window.addEventListener("agent-conversations-changed", refresh);
@@ -282,7 +304,7 @@ export const Sidebar = memo(function Sidebar({
       window.removeEventListener("agent-conversations-changed", refresh);
       window.clearInterval(timer);
     };
-  }, [refreshChannels]);
+  }, [collapsed, refreshChannels]);
 
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -1103,37 +1125,53 @@ export const Sidebar = memo(function Sidebar({
         </div>
       </div>
 
-      <CronjobModal isOpen={isCronModalOpen} onClose={() => setIsCronModalOpen(false)} />
-      <NewAgentModal
-        isOpen={newAgentOpen}
-        onClose={() => setNewAgentOpen(false)}
-        editingAgent={null}
-        onSaved={(agent) => {
-          dispatch(fetchAgents());
-          if (agent) {
-            void openLatestDirect(agent.id);
-          } else {
-            dispatch(setSelectedChannel(null));
-            onNavigate?.("agents");
-          }
-        }}
-      />
-      <NewChannelModal
-        isOpen={newChannelOpen}
-        onClose={() => setNewChannelOpen(false)}
-        agents={agents}
-        projectId={activeProjectId ?? "__adhoc_chat__"}
-        onCreated={(channel) => {
-          window.dispatchEvent(new Event("agent-conversations-changed"));
-          openChannel({ channel_id: channel.id, lead_agent_id: channel.lead_agent_id });
-        }}
-      />
-      <NewProjectDialog
-        open={newProjectOpen}
-        onClose={() => setNewProjectOpen(false)}
-        onCreate={handleCreateNewProject}
-        creating={creatingProject}
-      />
+      {isCronModalOpen && (
+        <Suspense fallback={null}>
+          <CronjobModal isOpen={isCronModalOpen} onClose={() => setIsCronModalOpen(false)} />
+        </Suspense>
+      )}
+      {newAgentOpen && (
+        <Suspense fallback={null}>
+          <NewAgentModal
+            isOpen={newAgentOpen}
+            onClose={() => setNewAgentOpen(false)}
+            editingAgent={null}
+            onSaved={(agent) => {
+              dispatch(fetchAgents());
+              if (agent) {
+                void openLatestDirect(agent.id);
+              } else {
+                dispatch(setSelectedChannel(null));
+                onNavigate?.("agents");
+              }
+            }}
+          />
+        </Suspense>
+      )}
+      {newChannelOpen && (
+        <Suspense fallback={null}>
+          <NewChannelModal
+            isOpen={newChannelOpen}
+            onClose={() => setNewChannelOpen(false)}
+            agents={agents}
+            projectId={activeProjectId ?? "__adhoc_chat__"}
+            onCreated={(channel) => {
+              window.dispatchEvent(new Event("agent-conversations-changed"));
+              openChannel({ channel_id: channel.id, lead_agent_id: channel.lead_agent_id });
+            }}
+          />
+        </Suspense>
+      )}
+      {newProjectOpen && (
+        <Suspense fallback={null}>
+          <NewProjectDialog
+            open={newProjectOpen}
+            onClose={() => setNewProjectOpen(false)}
+            onCreate={handleCreateNewProject}
+            creating={creatingProject}
+          />
+        </Suspense>
+      )}
       {dialogElement}
     </aside>
   );

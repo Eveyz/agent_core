@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, memo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import ChevronLeftIcon from 'lucide-react/dist/esm/icons/chevron-left.mjs';
 import { invoke } from '@tauri-apps/api/core';
@@ -8,8 +8,19 @@ import {
   type WebSource,
 } from './webSources';
 
-/** In-memory cache so scrolling / re-renders don't re-fetch og:image. */
+/** Bounded LRU in-memory cache so scrolling / re-renders don't re-fetch og:image. */
+const MAX_PREVIEW_IMAGE_CACHE = 200;
 const previewImageCache = new Map<string, string | null>();
+
+function setPreviewImageCache(pageUrl: string, value: string | null): void {
+  if (previewImageCache.has(pageUrl)) {
+    previewImageCache.delete(pageUrl);
+  } else if (previewImageCache.size >= MAX_PREVIEW_IMAGE_CACHE) {
+    const oldest = previewImageCache.keys().next().value;
+    if (oldest !== undefined) previewImageCache.delete(oldest);
+  }
+  previewImageCache.set(pageUrl, value);
+}
 
 async function openExternalUrl(url: string) {
   try {
@@ -22,14 +33,17 @@ async function openExternalUrl(url: string) {
 
 async function resolvePreviewImage(pageUrl: string): Promise<string | null> {
   if (previewImageCache.has(pageUrl)) {
-    return previewImageCache.get(pageUrl) ?? null;
+    const hit = previewImageCache.get(pageUrl) ?? null;
+    previewImageCache.delete(pageUrl);
+    previewImageCache.set(pageUrl, hit);
+    return hit;
   }
   try {
     const image = await invoke<string | null>('resolve_page_image', { url: pageUrl });
-    previewImageCache.set(pageUrl, image);
+    setPreviewImageCache(pageUrl, image);
     return image;
   } catch {
-    previewImageCache.set(pageUrl, null);
+    // Do not permanently poison cache on transient IPC / network failure.
     return null;
   }
 }
@@ -119,8 +133,8 @@ export const FeaturedWebCards = memo(function FeaturedWebCards({
 }: {
   sources: WebSource[];
 }) {
-  const featured = featuredWebSources(sources);
-  const featuredUrls = featured.map((s) => s.url).join('|');
+  const featured = useMemo(() => featuredWebSources(sources), [sources]);
+  const featuredUrls = useMemo(() => featured.map((s) => s.url).join('|'), [featured]);
   const scrollerRef = useRef<HTMLDivElement>(null);
 
   const scrollBy = useCallback((dir: 1 | -1) => {

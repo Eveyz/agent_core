@@ -136,9 +136,10 @@ function LeafletMapView({ features }: { features: MapFeature[] }) {
       map.setView([20, 0], 2);
     }
 
-    requestAnimationFrame(() => map.invalidateSize());
+    const rafId = requestAnimationFrame(() => map.invalidateSize());
 
     return () => {
+      cancelAnimationFrame(rafId);
       layer.remove();
     };
   }, [features]);

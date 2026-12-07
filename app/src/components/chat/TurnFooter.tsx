@@ -126,8 +126,10 @@ const TurnFooter = memo(function TurnFooter({
     }
   }, [streamFingerprint, isProcessing]);
 
+  const hasStreamActivity = Boolean(streamFingerprint);
+
   useEffect(() => {
-    if (!isProcessing || !streamFingerprint) {
+    if (!isProcessing || !hasStreamActivity) {
       setIdleMs(0);
       return;
     }
@@ -135,7 +137,7 @@ const TurnFooter = memo(function TurnFooter({
       setIdleMs(Date.now() - lastActivityRef.current);
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isProcessing, streamFingerprint]);
+  }, [isProcessing, hasStreamActivity]);
 
   const statusText = useMemo(() => {
     if (!isProcessing || !entry.blocks) return t('chat.footer.working');

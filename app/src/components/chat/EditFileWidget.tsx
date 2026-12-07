@@ -25,13 +25,14 @@ const EditFileWidget = memo(function EditFileWidget({
   const fileName = filePath ? basename(filePath) : 'file';
 
   const summary = useMemo(() => (result ? parseEditSummary(result) : null), [result]);
+  const hasDiff = Boolean(result && result.includes('--- '));
   const diffRows = useMemo(() => {
-    if (!result) return [];
+    if (collapsed || !result) return [];
     // The diff starts after the summary line.
     const diffStart = result.indexOf('--- ');
     if (diffStart === -1) return [];
     return parseUnifiedDiff(result.slice(diffStart));
-  }, [result]);
+  }, [collapsed, result]);
 
   const range = useMemo(() => {
     if (!summary) return null;
@@ -57,7 +58,7 @@ const EditFileWidget = memo(function EditFileWidget({
             </span>
           )}
         </span>
-        {!active && !is_error && diffRows.length > 0 && (
+        {!active && !is_error && hasDiff && (
           collapsed
             ? <ChevronRightIcon size={12} className="step-chevron" />
             : <ChevronDownIcon size={12} className="step-chevron" />

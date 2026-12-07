@@ -11,7 +11,7 @@ import type {
   OnNodeFailure,
   WorkflowRunStatus,
 } from './types';
-import { applyNodeChanges, applyEdgeChanges, addEdge, type NodeChange, type EdgeChange, type Connection, type Node, type Edge } from '@xyflow/react';
+import type { Node, Edge } from '@xyflow/react';
 import { nodeDefToRF, edgeDefToRF } from './converters';
 
 // ── Thunks ──────────────────────────────────────────────────────────
@@ -225,17 +225,13 @@ const workflowSlice = createSlice({
       }
     },
     
-    // -- Canvas Interactions --
-    onNodesChange(state, action: PayloadAction<NodeChange[]>) {
-      state.nodes = applyNodeChanges(action.payload, state.nodes);
+    // -- Canvas Interactions (changes computed in lazy WorkflowEditor to keep @xyflow/react out of eager bundle) --
+    setNodes(state, action: PayloadAction<Node[]>) {
+      state.nodes = action.payload;
       state.dirty = true;
     },
-    onEdgesChange(state, action: PayloadAction<EdgeChange[]>) {
-      state.edges = applyEdgeChanges(action.payload, state.edges);
-      state.dirty = true;
-    },
-    onConnect(state, action: PayloadAction<Connection>) {
-      state.edges = addEdge({ ...action.payload, animated: true }, state.edges);
+    setEdges(state, action: PayloadAction<Edge[]>) {
+      state.edges = action.payload;
       state.dirty = true;
     },
     setSelectedNodeId(state, action: PayloadAction<string | null>) {
@@ -382,9 +378,8 @@ export const {
   updateNodeStatus,
   appendNodeLog,
   
-  onNodesChange,
-  onEdgesChange,
-  onConnect,
+  setNodes,
+  setEdges,
   setSelectedNodeId,
   setSelectedEdgeId,
   setShowRunView,

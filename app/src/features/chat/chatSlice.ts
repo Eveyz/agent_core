@@ -2,6 +2,7 @@ import { createSlice, createAsyncThunk, PayloadAction } from '@reduxjs/toolkit';
 import { invoke } from '@tauri-apps/api/core';
 import { resolveSkillScope, type SkillScopeProjectState } from './skillScope';
 import { resumeSession, deleteSession } from '../project/projectSlice';
+import { clearSessionDraft } from '../../hooks/sessionDraftStore';
 
 import type {
   TurnBlock, SubagentEntry, ChatState, RunState, ChatEntry, FrontendMessage, FrontendPrompt,
@@ -17,7 +18,7 @@ export {
   selectPendingApprovalCount, selectHasActivePendingApproval,
   selectActivePendingApproval, pendingApprovalEqual,
   selectHasActivePendingClarification, selectActivePendingClarification,
-  pendingClarificationEqual,
+  pendingClarificationEqual, selectPendingSteerCount,
   selectViewingSubagentPath, selectActiveBtwEntries,
   selectIsResumingActive,
 } from './selectors';
@@ -138,6 +139,89 @@ const initialState: ChatState = {
   pendingEventsByRun: {},
 };
 
+const MAX_CACHED_SESSIONS = 6;
+
+function revokeBlobUrlsInEntries(entries?: ChatEntry[]): void {
+  if (!entries || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  for (const entry of entries) {
+    if (entry.type !== 'user' || !entry.images) continue;
+    for (const img of entry.images) {
+      if (img.previewUrl && img.previewUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(img.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolean): void {
+  revokeBlobUrlsInEntries(state.entries[sessionId]);
+  delete state.entries[sessionId];
+  delete state.processing[sessionId];
+  delete state.subagents[sessionId];
+  delete state.runId[sessionId];
+  delete state.lastRunId[sessionId];
+  delete state.runState[sessionId];
+  delete state.contextUsageRevision[sessionId];
+  delete state.todo[sessionId];
+  delete state.parkedPlans[sessionId];
+  delete state.plans[sessionId];
+  delete state.activePlanId[sessionId];
+  delete state.activePlanTitle[sessionId];
+  delete state.steerQueue[sessionId];
+  delete state.allPrompts[sessionId];
+  delete state.visiblePromptsCount[sessionId];
+  delete state.isDirty[sessionId];
+  delete state.contentRevision[sessionId];
+  delete state.persistedRevision[sessionId];
+  delete state._resumedFromBackend[sessionId];
+  delete state._thinkBuffers[sessionId];
+  delete state.goal[sessionId];
+  delete state.goalCompleted[sessionId];
+  delete state.viewingSubagentPath[sessionId];
+  delete state.btwEntries[sessionId];
+  delete state.isResuming[sessionId];
+  delete state._pendingTurnId[sessionId];
+  if (state._sessionLruOrder) {
+    state._sessionLruOrder = state._sessionLruOrder.filter((id) => id !== sessionId);
+  }
+  if (clearRuns) {
+    for (const [runId, mappedSid] of Object.entries(state.runIdToSessionId)) {
+      if (mappedSid !== sessionId) continue;
+      delete state.runIdToSessionId[runId];
+      delete state.lastSeqByRun[runId];
+      delete state.resyncingByRun[runId];
+      delete state.pendingGapByRun[runId];
+      delete state.cacheMetricsByRun[runId];
+      delete state.appliedEventIdsByRun[runId];
+      if (state._appliedEventCountByRun) delete state._appliedEventCountByRun[runId];
+      delete state.pendingEventsByRun[runId];
+    }
+  }
+}
+
+function touchSessionLru(state: ChatState, activeSessionId: string): void {
+  const order = (state._sessionLruOrder ??= []);
+  const idx = order.indexOf(activeSessionId);
+  if (idx !== -1) order.splice(idx, 1);
+  order.push(activeSessionId);
+
+  // Evict oldest idle sessions beyond MAX_CACHED_SESSIONS so multi-session usage
+  // keeps JS heap strictly bounded. Backend DB remains the source of truth.
+  let scan = 0;
+  while (order.length > MAX_CACHED_SESSIONS && scan < order.length - 1) {
+    const candidate = order[scan];
+    if (candidate === activeSessionId || state.processing[candidate] || state.isResuming[candidate]) {
+      scan++;
+      continue;
+    }
+    purgeSessionData(state, candidate, false);
+  }
+}
+
 // ── Resync thunk ─────────────────────────────────────────────────────
 
 export const resyncRun = createAsyncThunk<
@@ -149,14 +233,16 @@ export const resyncRun = createAsyncThunk<
   dispatch(setResyncing({ runId, value: true }));
   try {
     const lines = await invoke<string[]>('replay_since', { runId, fromSeq });
+    const parsed: Record<string, unknown>[] = [];
     for (const line of lines) {
-      let payload: Record<string, unknown>;
       try {
-        payload = JSON.parse(line);
+        parsed.push(JSON.parse(line));
       } catch {
         continue;
       }
-      dispatch(agentEventReceived(payload));
+    }
+    if (parsed.length > 0) {
+      dispatch(agentEventsBatch(parsed));
     }
   } catch (e) {
     console.error('[resyncRun] failed to replay events:', e);
@@ -766,6 +852,7 @@ export const chatSlice = createSlice({
     },
     clearChat: (state, action: PayloadAction<string>) => {
       const sid = action.payload;
+      revokeBlobUrlsInEntries(state.entries[sid]);
       state.entries[sid] = [];
       state.subagents[sid] = {};
       state.processing[sid] = false;
@@ -981,6 +1068,7 @@ export const chatSlice = createSlice({
       };
       // Always hydrate session-level goal (even if entries already cached).
       ensureSession(state, sessionId);
+      touchSessionLru(state, sessionId);
       state.goal[sessionId] = meta.pinned_goal?.trim() ? meta.pinned_goal : null;
       state.goalCompleted[sessionId] = !!meta.goal_completed;
       if (state.entries[sessionId]?.length > 0) return;
@@ -998,33 +1086,8 @@ export const chatSlice = createSlice({
     });
     builder.addCase(deleteSession.fulfilled, (state, action) => {
       const { sessionId } = action.payload;
-      delete state.entries[sessionId];
-      delete state.processing[sessionId];
-      delete state.subagents[sessionId];
-      delete state.runId[sessionId];
-      delete state.lastRunId[sessionId];
-      delete state.runState[sessionId];
-      delete state.contextUsageRevision[sessionId];
-      delete state.todo[sessionId];
-      delete state.parkedPlans[sessionId];
-      delete state.plans[sessionId];
-      delete state.activePlanId[sessionId];
-      delete state.activePlanTitle[sessionId];
-      delete state.steerQueue[sessionId];
-      delete state.allPrompts[sessionId];
-      delete state.visiblePromptsCount[sessionId];
-      delete state.isDirty[sessionId];
-      delete state.contentRevision[sessionId];
-      delete state.persistedRevision[sessionId];
-      delete state._resumedFromBackend[sessionId];
-      delete state._thinkBuffers[sessionId];
-      delete state.goal[sessionId];
-      delete state.goalCompleted[sessionId];
-      delete state.viewingSubagentPath[sessionId];
-      delete state.btwEntries[sessionId];
-
-      delete state.isResuming[sessionId];
-      delete state._pendingTurnId[sessionId];
+      purgeSessionData(state, sessionId, true);
+      clearSessionDraft(sessionId);
     });
   },
 });

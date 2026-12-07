@@ -117,13 +117,12 @@ function toFrontendMessage(message: AgentConversationMessage): FrontendMessage {
 }
 
 function turnEntry(id: string, messages: AgentConversationMessage[], streaming: boolean): ChatEntry {
-  const now = Date.now();
   return {
     id,
     type: 'turn',
     blocks: canonicalBlocks(messages.map(toFrontendMessage)),
-    startTime: streaming ? now : undefined,
-    endTime: streaming ? undefined : now,
+    startTime: streaming ? Date.now() : undefined,
+    endTime: streaming ? undefined : 1,
   };
 }
 
@@ -554,7 +553,12 @@ export function parkedTurnsStillNeeded(
   });
 }
 
+const liveTurnEntryCache = new WeakMap<LiveConversationTurn, ChatEntry>();
+
 export function liveTurnEntry(turn: LiveConversationTurn): ChatEntry {
+  const cached = liveTurnEntryCache.get(turn);
+  if (cached) return cached;
+
   const blocks = cloneBlocks(turn.blocks);
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
     const block = blocks[index];
@@ -566,13 +570,15 @@ export function liveTurnEntry(turn: LiveConversationTurn): ChatEntry {
       blocks.splice(index, 1);
     }
   }
-  return {
+  const entry: ChatEntry = {
     id: `live-${turn.turnId}`,
     type: 'turn',
     blocks,
     startTime: turn.startTime,
     endTime: turn.endTime,
   };
+  liveTurnEntryCache.set(turn, entry);
+  return entry;
 }
 
 type UnwrappedEvent = { type: string; payload: Record<string, unknown> };
@@ -635,6 +641,26 @@ function pushToolStart(blocks: AnyBlock[], callId: string, name: string, args?: 
   });
 }
 
+const MAX_LIVE_TOOL_RESULT_CHARS = 65_536;
+
+function capToolPartialResult(partial: string): string {
+  if (partial.length <= MAX_LIVE_TOOL_RESULT_CHARS) return partial;
+  const head = partial.slice(0, 16_384);
+  const tail = partial.slice(partial.length - 45_056);
+  const omitted = partial.length - head.length - tail.length;
+  return `${head}\n... [${omitted.toLocaleString()} chars omitted during streaming] ...\n${tail}`;
+}
+
+function findMatchingToolBlock(blocks: AnyBlock[], callId: string): Extract<AnyBlock, { type: 'tool' }> | undefined {
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i];
+    if (block.type === 'tool' && (callId ? block.call_id === callId : block.active)) {
+      return block;
+    }
+  }
+  return undefined;
+}
+
 function applyToolEnd(
   blocks: AnyBlock[],
   callId: string,
@@ -642,10 +668,8 @@ function applyToolEnd(
   result: string,
   isError: boolean,
 ): void {
-  const existing = [...blocks].reverse().find(
-    (block) => block.type === 'tool' && (callId ? block.call_id === callId : block.active),
-  );
-  if (existing && existing.type === 'tool') {
+  const existing = findMatchingToolBlock(blocks, callId);
+  if (existing) {
     existing.result = result;
     existing.active = false;
     existing.is_error = isError;
@@ -714,11 +738,9 @@ export function applyConversationAgentEvent(
     case 'ToolExecutionUpdate':
     case 'SubagentToolUpdate': {
       const callId = String(payload.tool_call_id ?? payload.call_id ?? '');
-      const partial = String(payload.partial_result ?? payload.partial ?? '');
-      const tool = [...blocks].reverse().find(
-        (block) => block.type === 'tool' && (callId ? block.call_id === callId : block.active),
-      );
-      if (tool && tool.type === 'tool') tool.result = partial;
+      const partial = capToolPartialResult(String(payload.partial_result ?? payload.partial ?? ''));
+      const tool = findMatchingToolBlock(blocks, callId);
+      if (tool) tool.result = partial;
       break;
     }
     case 'SubagentToolEnd':

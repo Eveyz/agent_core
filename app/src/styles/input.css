@@ -18,7 +18,7 @@
   color: var(--text-dim);
   font-size: 13px;
   line-height: 1.45;
-  transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
   outline: none;
 }
 .prompt-card:hover {
@@ -42,7 +42,7 @@
   align-items: center;
   justify-content: center;
   color: var(--violet-500);
-  transition: all 0.25s ease;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
 }
 .prompt-card:hover .prompt-card-icon {
   background: var(--accent-subtle);
@@ -300,7 +300,7 @@
   font-weight: 500;
   cursor: pointer;
   border: 1px solid transparent;
-  transition: all 0.2s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease;
 }
 
 .approval-overlay-card .btn-deny {
@@ -335,6 +335,9 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+.clarification-overlay-card {
   backdrop-filter: blur(8px);
 }
 

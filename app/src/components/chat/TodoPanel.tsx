@@ -52,6 +52,9 @@ function applyPlansDto(
   );
 }
 
+const EMPTY_TODOS: TodoItem[] = [];
+const EMPTY_PARKED: ParkedPlan[] = [];
+
 function TodoPanel({
   onSend,
   isProcessing = false,
@@ -62,8 +65,8 @@ function TodoPanel({
   const { t } = useTranslation();
   const dispatch = useAppDispatch();
   const sessionId = useSelector((state: RootState) => state.project.activeSessionId ?? '');
-  const todo = useSelector((state: RootState) => state.chat.todo[sessionId] ?? []);
-  const parked = useSelector((state: RootState) => state.chat.parkedPlans[sessionId] ?? []);
+  const todo = useSelector((state: RootState) => state.chat.todo[sessionId] ?? EMPTY_TODOS);
+  const parked = useSelector((state: RootState) => state.chat.parkedPlans[sessionId] ?? EMPTY_PARKED);
   const activeTitle = useSelector(
     (state: RootState) => state.chat.activePlanTitle[sessionId] ?? null,
   );

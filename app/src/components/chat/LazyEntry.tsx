@@ -19,25 +19,108 @@ interface LazyEntryProps {
   onSend?: (msg: string | { text: string }) => void;
 }
 
-// Height used for off-screen placeholders so the scrollbar and the
-// auto-scroll math (scrollHeight / scrollTop) stay roughly correct without
-// mounting the expensive entry. A measured height replaces this estimate after
-// first render so entries can be safely unmounted again outside the window.
 const PLACEHOLDER_MIN_HEIGHT = 160;
-// Pre-render this far outside the viewport so normal scrolling never shows a
-// placeholder flash.
 const ROOT_MARGIN = '400px 0px 400px 0px';
+
+// ── Shared observer pools (1 observer per scroll root instead of 1 per entry) ──
+
+type IntersectCallback = (isIntersecting: boolean) => void;
+interface RootPool {
+  observer: IntersectionObserver;
+  callbacks: Map<Element, IntersectCallback>;
+}
+
+const intersectionPools = new WeakMap<Element, RootPool>();
+let viewportPool: RootPool | null = null;
+
+function createIntersectionPool(root: Element | null): RootPool {
+  const callbacks = new Map<Element, IntersectCallback>();
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const e of entries) {
+        if (e.target) {
+          callbacks.get(e.target)?.(e.isIntersecting);
+        } else {
+          for (const cb of callbacks.values()) cb(e.isIntersecting);
+        }
+      }
+    },
+    { root, rootMargin: ROOT_MARGIN, threshold: 0 },
+  );
+  return { observer, callbacks };
+}
+
+function observeIntersection(
+  root: Element | null,
+  el: Element,
+  cb: IntersectCallback,
+): () => void {
+  let pool: RootPool;
+  if (root) {
+    let existing = intersectionPools.get(root);
+    if (!existing) {
+      existing = createIntersectionPool(root);
+      intersectionPools.set(root, existing);
+    }
+    pool = existing;
+  } else {
+    if (!viewportPool) {
+      viewportPool = createIntersectionPool(null);
+    }
+    pool = viewportPool;
+  }
+  pool.callbacks.set(el, cb);
+  pool.observer.observe(el);
+  return () => {
+    pool.callbacks.delete(el);
+    pool.observer.unobserve(el);
+    if (pool.callbacks.size === 0) {
+      pool.observer.disconnect();
+      if (root) {
+        intersectionPools.delete(root);
+      } else if (viewportPool === pool) {
+        viewportPool = null;
+      }
+    }
+  };
+}
+
+type ResizeCallback = (height: number) => void;
+const resizeCallbacks = new Map<Element, ResizeCallback>();
+let sharedResizeObserver: ResizeObserver | null = null;
+
+function observeResize(el: Element, cb: ResizeCallback): () => void {
+  if (!sharedResizeObserver) {
+    sharedResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.height > 0) {
+          if (entry.target) {
+            resizeCallbacks.get(entry.target)?.(entry.contentRect.height);
+          } else {
+            for (const listener of resizeCallbacks.values()) {
+              listener(entry.contentRect.height);
+            }
+          }
+        }
+      }
+    });
+  }
+  resizeCallbacks.set(el, cb);
+  sharedResizeObserver.observe(el);
+  return () => {
+    resizeCallbacks.delete(el);
+    sharedResizeObserver?.unobserve(el);
+    if (resizeCallbacks.size === 0 && sharedResizeObserver) {
+      sharedResizeObserver.disconnect();
+      sharedResizeObserver = null;
+    }
+  };
+}
 
 /**
  * Lazily mounts EntryRow only when it is near the viewport.
- *
- * Restoring a long session previously mounted every entry (and every code
- * block / markdown parse inside it) at once, freezing the UI. By deferring
- * off-screen entries to cheap placeholder divs, the initial mount cost is
- * bounded to what is actually visible.
- *
- * The scroll container is unchanged, so useAutoScroll's scrollTop/scrollHeight
- * logic keeps working untouched — placeholders occupy height in the flow.
+ * Uses shared IntersectionObserver & ResizeObserver pools and disconnects
+ * ready-check MutationObservers immediately upon settlement.
  */
 export const LazyEntry = memo(function LazyEntry({
   entryId,
@@ -56,44 +139,62 @@ export const LazyEntry = memo(function LazyEntry({
   const [nearViewport, setNearViewport] = useState(forceVisible);
   const visible = forceVisible || nearViewport;
 
+  const scrollRoot = scrollRef.current ?? null;
+
   useEffect(() => {
     const el = wrapperRef.current;
     if (!el) return;
-    const root = scrollRef.current ?? null;
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const e of entries) {
-          setNearViewport(e.isIntersecting);
-        }
-      },
-      { root, rootMargin: ROOT_MARGIN, threshold: 0 },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [scrollRef]);
+    return observeIntersection(scrollRoot, el, setNearViewport);
+  }, [scrollRoot]);
 
   useEffect(() => {
     if (!visible || !wrapperRef.current) return;
     const wrapper = wrapperRef.current;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry.contentRect.height > 0) {
-        measuredHeight.current = entry.contentRect.height;
-        onHeightChange?.(entryId, entry.contentRect.height);
-      }
+    const unobserveResize = observeResize(wrapper, (height) => {
+      measuredHeight.current = height;
+      onHeightChange?.(entryId, height);
     });
-    observer.observe(wrapper);
+
+    // Only attach MutationObserver/load listeners when an onReady callback is
+    // requested AND the subtree is not already settled. Disconnect immediately
+    // once ready so streaming mutations never trigger observer overhead.
+    if (!onReady) {
+      return unobserveResize;
+    }
+
+    const isSettled = () => {
+      if (wrapper.querySelector('[data-highlight-loading="true"]')) return false;
+      const images = wrapper.querySelectorAll('img');
+      for (let i = 0; i < images.length; i++) {
+        if (!images[i].complete) return false;
+      }
+      return true;
+    };
+
+    if (isSettled()) {
+      onReady(entryId);
+      return unobserveResize;
+    }
 
     let ready = false;
+    let mutations: MutationObserver | null = null;
+    const cleanupReadyWatchers = () => {
+      if (mutations) {
+        mutations.disconnect();
+        mutations = null;
+      }
+      wrapper.removeEventListener('load', checkReady, true);
+      wrapper.removeEventListener('error', checkReady, true);
+    };
     const checkReady = () => {
       if (ready) return;
-      const highlighting = wrapper.querySelector('[data-highlight-loading="true"]');
-      const images = Array.from(wrapper.querySelectorAll('img'));
-      if (!highlighting && images.every((image) => image.complete)) {
+      if (isSettled()) {
         ready = true;
-        onReady?.(entryId);
+        cleanupReadyWatchers();
+        onReady(entryId);
       }
     };
-    const mutations = new MutationObserver(checkReady);
+    mutations = new MutationObserver(checkReady);
     mutations.observe(wrapper, {
       attributes: true,
       attributeFilter: ['data-highlight-loading', 'src'],
@@ -102,13 +203,10 @@ export const LazyEntry = memo(function LazyEntry({
     });
     wrapper.addEventListener('load', checkReady, true);
     wrapper.addEventListener('error', checkReady, true);
-    checkReady();
 
     return () => {
-      observer.disconnect();
-      mutations.disconnect();
-      wrapper.removeEventListener('load', checkReady, true);
-      wrapper.removeEventListener('error', checkReady, true);
+      unobserveResize();
+      cleanupReadyWatchers();
     };
   }, [entryId, onHeightChange, onReady, visible]);
 
@@ -120,13 +218,13 @@ export const LazyEntry = memo(function LazyEntry({
       style={visible ? undefined : { minHeight: measuredHeight.current }}
     >
       {visible ? (
-      <EntryRow
-        entryId={entryId}
-        defaultModel={defaultModel}
-        handleRetry={handleRetry}
-        isProcessing={isProcessing}
-        onSend={onSend}
-      />
+        <EntryRow
+          entryId={entryId}
+          defaultModel={defaultModel}
+          handleRetry={handleRetry}
+          isProcessing={isProcessing}
+          onSend={onSend}
+        />
       ) : null}
     </div>
   );

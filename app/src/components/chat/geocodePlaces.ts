@@ -2,7 +2,18 @@ import { staticMapPreviewUrl, type MapFeature, type MapPlace } from './mapSource
 
 export type LatLng = { lat: number; lng: number };
 
+const MAX_GEOCODE_CACHE = 200;
 const cache = new Map<string, LatLng | null>();
+
+function setGeocodeCache(key: string, value: LatLng | null): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= MAX_GEOCODE_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
 
 function cacheKey(query: string): string {
   return query.trim().toLowerCase();
@@ -25,7 +36,12 @@ function parsePhoton(data: unknown): LatLng | null {
 export async function geocodeQuery(query: string): Promise<LatLng | null> {
   const key = cacheKey(query);
   if (!key) return null;
-  if (cache.has(key)) return cache.get(key) ?? null;
+  if (cache.has(key)) {
+    const hit = cache.get(key) ?? null;
+    cache.delete(key);
+    cache.set(key, hit);
+    return hit;
+  }
 
   let result: LatLng | null = null;
   try {
@@ -33,12 +49,13 @@ export async function geocodeQuery(query: string): Promise<LatLng | null> {
     const photonRes = await fetch(photonUrl, { headers: { Accept: 'application/json' } });
     if (photonRes.ok) {
       result = parsePhoton(await photonRes.json());
+      setGeocodeCache(key, result);
     }
   } catch {
-    result = null;
+    // Do not permanently cache transient network errors.
+    return null;
   }
 
-  cache.set(key, result);
   return result;
 }
 

@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { memo, useState, useCallback, useRef, useEffect, useMemo } from 'react';
 
 import SearchIcon from 'lucide-react/dist/esm/icons/search.mjs';
 import RefreshIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
@@ -18,7 +18,7 @@ interface SkillSelectorProps {
   onExternalOpenChange?: (open: boolean) => void;
 }
 
-export function SkillSelector({ onSelect, externalOpen, onExternalOpenChange }: SkillSelectorProps) {
+export const SkillSelector = memo(function SkillSelector({ onSelect, externalOpen, onExternalOpenChange }: SkillSelectorProps) {
   const dispatch = useAppDispatch();
   const { skills, loading, refreshFromDisk } = useSkills();
   const [internalOpen, setInternalOpen] = useState(false);
@@ -297,4 +297,4 @@ export function SkillSelector({ onSelect, externalOpen, onExternalOpenChange }: 
       )}
     </div>
   );
-}
+});

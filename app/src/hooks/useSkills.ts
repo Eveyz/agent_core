@@ -5,6 +5,10 @@ import { RootState } from '../store';
 import { fetchSkills, invalidateSkillsCache } from '../features/chat/chatSlice';
 import { resolveSkillScope } from '../features/chat/skillScope';
 
+import type { SkillManifest } from '../features/chat/types';
+
+const EMPTY_SKILLS: SkillManifest[] = [];
+
 export function useSkills() {
   const dispatch = useAppDispatch();
   const skillsCache = useSelector((state: RootState) => state.chat.skillsCache);
@@ -18,7 +22,7 @@ export function useSkills() {
   }, [dispatch, scopedCache, scopeKey]);
 
   return {
-    skills: scopedCache?.skills ?? [],
+    skills: scopedCache?.skills ?? EMPTY_SKILLS,
     loadedAt: scopedCache?.loadedAt ?? null,
     loading: !scopedCache,
     refresh: useCallback(

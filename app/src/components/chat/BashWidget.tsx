@@ -182,12 +182,21 @@ const BashWidget = memo(function BashWidget({
   const [commandHtml, setCommandHtml] = useState('');
 
   const cleanedResult = useMemo(() => {
+    if (collapsed) return '';
     return cleanTerminalOutput(result || '');
-  }, [result]);
+  }, [collapsed, result]);
 
-  const exitCode = useMemo(() => parseExitCode(cleanedResult), [cleanedResult]);
+  const exitCode = useMemo(() => {
+    if (!result) return null;
+    // Fast path when collapsed: exit code footer lives in the last few hundred chars.
+    const probe = collapsed ? cleanTerminalOutput(result.slice(-512)) : cleanedResult;
+    return parseExitCode(probe);
+  }, [collapsed, result, cleanedResult]);
   const failed = Boolean(is_error) || (exitCode !== null && exitCode !== 0);
-  const outputSections = useMemo(() => parseShellOutputSections(cleanedResult), [cleanedResult]);
+  const outputSections = useMemo(
+    () => (collapsed ? [] : parseShellOutputSections(cleanedResult)),
+    [collapsed, cleanedResult],
+  );
 
   const toolName = name || 'shell';
   let command = (args as Record<string, unknown> | undefined)?.command as string || '';
@@ -217,18 +226,17 @@ const BashWidget = memo(function BashWidget({
   const shellPrompt = shellLang === 'powershell' ? 'PS> ' : '$ ';
 
   useEffect(() => {
-    let mounted = true;
-    if (!command) {
-      setCommandHtml('');
+    if (collapsed || !command) {
       return;
     }
+    let mounted = true;
     highlightCode(command, shellLang).then((html) => {
       if (mounted) setCommandHtml(html);
     });
     return () => {
       mounted = false;
     };
-  }, [command, shellLang]);
+  }, [collapsed, command, shellLang]);
 
   const displayCommand = command.length > 50 ? command.substring(0, 50) + '...' : command;
 
@@ -238,12 +246,13 @@ const BashWidget = memo(function BashWidget({
   const handleCopy = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      await navigator.clipboard.writeText(cleanedResult || '');
+      const text = collapsed ? cleanTerminalOutput(result || '') : cleanedResult;
+      await navigator.clipboard.writeText(text || '');
       setCopied(true);
     } catch (error) {
       console.error('Failed to copy:', error);
     }
-  }, [cleanedResult]);
+  }, [collapsed, result, cleanedResult]);
 
   useEffect(() => {
     if (!copied) return;

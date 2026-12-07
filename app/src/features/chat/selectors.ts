@@ -10,6 +10,15 @@ const EMPTY_PATH: { id: string; name: string }[] = [];
 const EMPTY_BTW: BtwEntry[] = [];
 const entryIndexes = new WeakMap<ChatEntry[], Map<string, ChatEntry>>();
 
+function stringArraysEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 
 type Rootish = {
   chat: ChatState;
@@ -33,6 +42,25 @@ export const selectActiveSessionTodos = createSelector(
 export const selectEntryIds = createSelector(
   [selectActiveSessionEntries],
   (entries) => (entries.length > 0 ? entries.map((e) => e.id) : EMPTY_IDS),
+  {
+    memoizeOptions: {
+      resultEqualityCheck: stringArraysEqual,
+    },
+  },
+);
+
+export const selectPendingSteerCount = createSelector(
+  [(state: Rootish) => state.chat.steerQueue, sid],
+  (steerQueue, sessionId) => {
+    if (!sessionId) return 0;
+    const list = steerQueue[sessionId];
+    if (!list || list.length === 0) return 0;
+    let count = 0;
+    for (const s of list) {
+      if (s.status === 'pending') count++;
+    }
+    return count;
+  },
 );
 
 export function selectEntryById(state: Rootish, entryId: string): ChatEntry | undefined {

@@ -12,12 +12,15 @@ export function useResizableSidebar(
   const startWidth = useRef(initialWidth);
   const overlayRef = useRef<HTMLDivElement | null>(null);
 
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
   const onMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault(); // Block native dragging and selection on mousedown
-    
+    cleanupDragRef.current?.();
+
     isDragging.current = true;
     startX.current = e.clientX;
-    
+
     if (sidebarRef.current) {
       startWidth.current = sidebarRef.current.getBoundingClientRect().width;
     } else {
@@ -40,55 +43,47 @@ export function useResizableSidebar(
     overlay.style.cursor = 'col-resize';
     document.body.appendChild(overlay);
     overlayRef.current = overlay;
-  }, [initialWidth]);
 
-  const onMouseMove = useCallback((e: MouseEvent) => {
-    if (!isDragging.current || !sidebarRef.current) return;
-    
-    e.preventDefault(); // Helps prevent text selection and default drag behaviors
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      if (!isDragging.current || !sidebarRef.current) return;
+      moveEvent.preventDefault();
+      const delta = moveEvent.clientX - startX.current;
+      let newWidth = startWidth.current;
+      if (direction === 'left') {
+        newWidth += delta;
+      } else {
+        newWidth -= delta;
+      }
+      newWidth = Math.max(minWidth, Math.min(maxWidth, newWidth));
+      // Direct DOM manipulation for butter-smooth resizing (avoids full React tree re-render)
+      sidebarRef.current.style.width = `${newWidth}px`;
+    };
 
-    const delta = e.clientX - startX.current;
-    let newWidth = startWidth.current;
-
-    if (direction === 'left') {
-      newWidth += delta;
-    } else {
-      newWidth -= delta;
-    }
-
-    newWidth = Math.max(minWidth, Math.min(maxWidth, newWidth));
-    
-    // Direct DOM manipulation for butter-smooth resizing (avoids full React tree re-render)
-    sidebarRef.current.style.width = `${newWidth}px`;
-  }, [direction, minWidth, maxWidth]);
-
-  const onMouseUp = useCallback(() => {
-    if (isDragging.current) {
+    const cleanup = () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', cleanup);
       isDragging.current = false;
       document.body.classList.remove('is-resizing');
-      
       if (overlayRef.current) {
         overlayRef.current.remove();
         overlayRef.current = null;
       }
-    }
-  }, []);
-
-  useEffect(() => {
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
-
-    return () => {
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onMouseUp);
-      document.body.classList.remove('is-resizing');
-      
-      if (overlayRef.current) {
-        overlayRef.current.remove();
-        overlayRef.current = null;
+      if (cleanupDragRef.current === cleanup) {
+        cleanupDragRef.current = null;
       }
     };
-  }, [onMouseMove, onMouseUp]);
+
+    cleanupDragRef.current = cleanup;
+    // Attach global mouse listeners ONLY while actively dragging.
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', cleanup);
+  }, [direction, initialWidth, maxWidth, minWidth]);
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+    };
+  }, []);
 
   return { sidebarRef, onMouseDown };
 }

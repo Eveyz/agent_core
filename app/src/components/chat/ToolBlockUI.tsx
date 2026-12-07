@@ -237,14 +237,14 @@ const ToolBlockUI = memo(function ToolBlockUI({
   }, [copied]);
 
   const formattedArgs = useMemo(() => {
-    if (!args) return '';
+    if (collapsed || !args) return '';
     if (typeof args === 'string') return args;
     try {
       return JSON.stringify(args, null, 2);
     } catch {
       return String(args);
     }
-  }, [args]);
+  }, [collapsed, args]);
 
   const displayLabel = useMemo(() => {
     // preparing = model still composing tool args; show the same progressive

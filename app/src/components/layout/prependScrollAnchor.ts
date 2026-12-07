@@ -3,10 +3,17 @@ export interface CapturedScrollAnchor {
   viewportTop: number;
 }
 
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, '\\$&');
+}
+
 function findEntry(scrollEl: HTMLElement, entryId: string): HTMLElement | null {
-  return Array.from(
-    scrollEl.querySelectorAll<HTMLElement>('[data-entry-id]'),
-  ).find((entry) => entry.dataset.entryId === entryId) ?? null;
+  return scrollEl.querySelector<HTMLElement>(
+    `[data-entry-id="${escapeAttrValue(entryId)}"]`,
+  );
 }
 
 /**

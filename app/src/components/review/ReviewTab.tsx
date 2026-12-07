@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import MoreVerticalIcon from 'lucide-react/dist/esm/icons/more-vertical.mjs';
@@ -15,12 +15,13 @@ import { basename, parseUnifiedDiff, parseEditSummary } from '../chat/turnHelper
 import { getFileIcon } from '../layout/FileTree';
 
 interface FileDiffViewerProps {
+  filePath: string;
   diffRows: any[];
   fileContent?: string;
-  onFetchContent: () => void;
+  onFetchContent: (path: string) => void;
 }
 
-function FileDiffViewer({ diffRows, fileContent, onFetchContent }: FileDiffViewerProps) {
+const FileDiffViewer = memo(function FileDiffViewer({ filePath, diffRows, fileContent, onFetchContent }: FileDiffViewerProps) {
   const [items, setItems] = useState<any[]>([]);
 
   // Calculate gaps
@@ -119,9 +120,9 @@ function FileDiffViewer({ diffRows, fileContent, onFetchContent }: FileDiffViewe
 
   useEffect(() => {
     if (!fileContent) {
-      onFetchContent();
+      onFetchContent(filePath);
     }
-  }, [fileContent, onFetchContent]);
+  }, [fileContent, filePath, onFetchContent]);
 
   const expandGap = (gapIndex: number, direction: 'top' | 'bottom' | 'all') => {
     if (!fileContent) return;
@@ -266,7 +267,7 @@ function FileDiffViewer({ diffRows, fileContent, onFetchContent }: FileDiffViewe
       })}
     </div>
   );
-}
+});
 
 export function ReviewTab() {
   const { t } = useTranslation();
@@ -284,29 +285,42 @@ export function ReviewTab() {
   const activeProject = projects.find((p) => p.id === activeProjectId);
   const entries = useSelector(selectActiveSessionEntries);
 
-  const fetchFileContent = async (path: string) => {
+  const attemptedPathsRef = useRef<Set<string>>(new Set());
+  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const fetchFileContent = useCallback(async (path: string) => {
+    if (fileContentsRef.current[path] !== undefined || attemptedPathsRef.current.has(path)) {
+      return;
+    }
+    attemptedPathsRef.current.add(path);
     try {
       const content = await invoke<string>('read_file', { path });
       setFileContents(prev => ({ ...prev, [path]: content }));
     } catch (err) {
       console.error("Failed to read file for diff context:", err);
     }
-  };
+  }, []);
 
-  const toggleFileExpanded = (path: string) => {
+  useEffect(() => {
+    return () => {
+      if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
+    };
+  }, []);
+
+  const toggleFileExpanded = useCallback((path: string) => {
     setExpandedFiles(prev => {
       const next = new Set(prev);
       if (next.has(path)) {
         next.delete(path);
       } else {
         next.add(path);
-        if (!fileContents[path]) {
-          fetchFileContent(path);
+        if (!fileContentsRef.current[path]) {
+          void fetchFileContent(path);
         }
       }
       return next;
     });
-  };
+  }, [fetchFileContent]);
 
   const expandFileAndScroll = useCallback((filePath: string) => {
     setExpandedFiles(prev => {
@@ -315,15 +329,16 @@ export function ReviewTab() {
       return next;
     });
     if (!fileContentsRef.current[filePath]) {
-      fetchFileContent(filePath);
+      void fetchFileContent(filePath);
     }
-    setTimeout(() => {
+    if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
       const element = document.getElementById(`review-file-${filePath}`);
       if (element) {
         element.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }, 150);
-  }, []);
+  }, [fetchFileContent]);
 
   useEffect(() => {
     const handleOpen = (e: Event) => {
@@ -620,9 +635,10 @@ export function ReviewTab() {
                   
                   {isExpanded && (
                     <FileDiffViewer 
+                      filePath={file.path}
                       diffRows={file.diffRows}
                       fileContent={fileContents[file.path]}
-                      onFetchContent={() => fetchFileContent(file.path)}
+                      onFetchContent={fetchFileContent}
                     />
                   )}
                 </div>

@@ -231,20 +231,42 @@ export function dedupeWebSources(sources: WebSource[]): WebSource[] {
   return out;
 }
 
-export function extractWebSourcesFromBlocks(blocks: TurnBlock[]): WebSource[] {
-  const collected: WebSource[] = [];
-  for (const block of blocks) {
-    if (block.type !== 'tool' || block.is_error || !block.result) continue;
-    // Prefer structured JSON from any tool; named web tools also get format parsers.
+const blockWebSourcesCache = new WeakMap<TurnBlock, WebSource[]>();
+const EMPTY_WEB_SOURCES: WebSource[] = [];
+
+function extractWebSourcesFromBlock(block: TurnBlock): WebSource[] {
+  if (block.type !== 'tool' || block.is_error || !block.result) return EMPTY_WEB_SOURCES;
+  const cached = blockWebSourcesCache.get(block);
+  if (cached) return cached;
+
+  let found: WebSource[] = EMPTY_WEB_SOURCES;
+  // Skip expensive JSON.parse on non-web tool payloads that cannot contain any URL.
+  if (block.result.includes('http://') || block.result.includes('https://')) {
     const fromJson = parseResultsJson(block.result, block.name, block.call_id);
     if (fromJson.length > 0) {
-      collected.push(...fromJson);
-      continue;
+      found = fromJson;
+    } else if (isNamedWebTool(block.name)) {
+      const fromTool = extractWebSourcesFromTool(block.name, block.result, block.call_id);
+      if (fromTool.length > 0) found = fromTool;
     }
-    if (!isNamedWebTool(block.name)) continue;
-    collected.push(...extractWebSourcesFromTool(block.name, block.result, block.call_id));
+  } else if (isNamedWebTool(block.name)) {
+    const fromTool = extractWebSourcesFromTool(block.name, block.result, block.call_id);
+    if (fromTool.length > 0) found = fromTool;
   }
-  return dedupeWebSources(collected);
+
+  blockWebSourcesCache.set(block, found);
+  return found;
+}
+
+export function extractWebSourcesFromBlocks(blocks: TurnBlock[]): WebSource[] {
+  let collected: WebSource[] | null = null;
+  for (const block of blocks) {
+    const found = extractWebSourcesFromBlock(block);
+    if (found.length === 0) continue;
+    if (!collected) collected = [...found];
+    else collected.push(...found);
+  }
+  return collected ? dedupeWebSources(collected) : EMPTY_WEB_SOURCES;
 }
 
 export function featuredWebSources(

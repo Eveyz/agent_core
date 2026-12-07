@@ -15,6 +15,7 @@ import {
   selectHasActivePendingClarification,
   selectActivePendingClarification,
   pendingClarificationEqual,
+  selectPendingSteerCount,
   selectSubagentById,
   selectViewingSubagentPath,
   selectIsResumingActive,
@@ -52,18 +53,25 @@ import { ChatInput } from './components/chat/ChatInput';
 import { setSessionDraft } from './hooks/sessionDraftStore';
 import ApprovalBlockUI from './components/chat/ApprovalBlockUI';
 import ClarificationOverlay from './components/chat/ClarificationOverlay';
-import SettingsModal from './components/settings/SettingsModal';
 import { CustomTitleBar } from './components/layout/CustomTitleBar';
 import { AppHeader } from './components/layout/AppHeader';
 import { ChatArea } from './components/layout/ChatArea';
-import { SubagentDetailPage } from './components/chat/SubagentDetailPage';
 import { getActiveSessionTitle } from './utils/chatUtils';
 import { useResizableSidebar } from './hooks/useResizableSidebar';
-import { RightSidebar } from './components/layout/RightSidebar';
-import { AgentsPage } from './components/agents/AgentsPage';
+import type { RightSidebarOpenRequest, RightSidebarTab } from './components/layout/RightSidebar';
 import React, { Suspense } from 'react';
 const WorkflowEditor = React.lazy(() =>
   import('./components/workflow/WorkflowEditor').then(m => ({ default: m.WorkflowEditor }))
+);
+const AgentsPage = React.lazy(() =>
+  import('./components/agents/AgentsPage').then(m => ({ default: m.AgentsPage }))
+);
+const SubagentDetailPage = React.lazy(() =>
+  import('./components/chat/SubagentDetailPage').then(m => ({ default: m.SubagentDetailPage }))
+);
+const SettingsModal = React.lazy(() => import('./components/settings/SettingsModal'));
+const RightSidebar = React.lazy(() =>
+  import('./components/layout/RightSidebar').then(m => ({ default: m.RightSidebar }))
 );
 import type { AppView } from './components/layout/Sidebar';
 import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
@@ -97,6 +105,16 @@ const SessionLoader = () => (
   </div>
 );
 
+const LEFT_SIDEBAR_EXPANDED_STYLE: React.CSSProperties = { width: 260 };
+const CHAT_INPUT_WRAPPER_STYLE: React.CSSProperties = { position: 'relative', width: '100%' };
+const LAZY_FALLBACK_STYLE: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  height: '100%',
+  color: 'var(--text-muted)',
+};
+
 function App() {
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
@@ -115,6 +133,7 @@ function App() {
   const defaultModel = useSelector((state: RootState) => state.settings.config?.default_model || '');
   const appearance = useSelector((state: RootState) => state.settings.appearance);
   const themePreset = useSelector((state: RootState) => state.settings.themePreset);
+  const settingsIsOpen = useSelector((state: RootState) => state.settings.isOpen);
   
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
@@ -125,6 +144,9 @@ function App() {
   const [activeView, setActiveView] = useState<AppView>('chat');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [rightSidebarExpanded, setRightSidebarExpanded] = useState(false);
+  const [rightSidebarOpenRequest, setRightSidebarOpenRequest] =
+    useState<RightSidebarOpenRequest | null>(null);
+  const rightSidebarSeqRef = useRef(0);
 
   const continueWorkflowInChat = useCallback((entry: WorkflowLibraryEntry) => {
     const text = `/workflow edit ${entry.workflow_id}`;
@@ -145,7 +167,23 @@ function App() {
   }, [activeSessionId]);
 
   useEffect(() => {
-    const handleOpenRightSidebar = () => {
+    const handleOpenRightSidebar = (e: Event) => {
+      const customEvent = e as CustomEvent<{
+        tab?: RightSidebarTab;
+        filePath?: string;
+        section?: string;
+        __replayed?: boolean;
+      }>;
+      if (customEvent.detail?.__replayed) return;
+      if (customEvent.detail) {
+        rightSidebarSeqRef.current += 1;
+        setRightSidebarOpenRequest({
+          tab: customEvent.detail.tab,
+          filePath: customEvent.detail.filePath,
+          section: customEvent.detail.section,
+          seq: rightSidebarSeqRef.current,
+        });
+      }
       setRightSidebarExpanded(true);
     };
     window.addEventListener('open-right-sidebar', handleOpenRightSidebar);
@@ -199,10 +237,7 @@ function App() {
     selectActivePendingClarification,
     pendingClarificationEqual
   );
-  const pendingSteerCount = useSelector((state: RootState) => {
-    const sid = state.project.activeSessionId;
-    return sid ? (state.chat.steerQueue[sid]?.filter((s) => s.status === 'pending').length ?? 0) : 0;
-  });
+  const pendingSteerCount = useSelector(selectPendingSteerCount);
   const viewingSubagentPath = useSelector(selectViewingSubagentPath, shallowEqual);
 
   const activeSubagentId = viewingSubagentPath.length > 0 ? viewingSubagentPath[viewingSubagentPath.length - 1].id : null;
@@ -231,21 +266,28 @@ function App() {
   // When returning to the main chat from a subagent detail view, scroll to bottom.
   const prevViewingSubagentPathLength = useRef(0);
   useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     if (prevViewingSubagentPathLength.current > 0 && viewingSubagentPath.length === 0) {
-      setTimeout(() => scrollToBottom('auto'), 100);
+      timer = setTimeout(() => scrollToBottom('auto'), 100);
     }
     prevViewingSubagentPathLength.current = viewingSubagentPath.length;
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [viewingSubagentPath.length, scrollToBottom]);
 
   const prevSessionIdRef = useRef<string | null | undefined>(activeSessionId);
   useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     if (prevSessionIdRef.current !== activeSessionId) {
       prevSessionIdRef.current = activeSessionId;
       if (activeSessionId) {
-        // Delay scroll to ensure content has rendered
-        setTimeout(() => scrollToBottom('auto'), 100);
+        timer = setTimeout(() => scrollToBottom('auto'), 100);
       }
     }
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [activeSessionId, scrollToBottom]);
 
   const handleAbort = useCallback(() => {
@@ -531,17 +573,33 @@ function App() {
     dispatch(openSettings());
   }, [dispatch]);
 
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => !prev);
+  }, []);
+
+  const handleExpandSidebar = useCallback(() => {
+    setSidebarCollapsed(false);
+  }, []);
+
+  const handleToggleRightSidebar = useCallback(() => {
+    setRightSidebarExpanded((prev) => !prev);
+  }, []);
+
+  const handleCloseRightSidebar = useCallback(() => {
+    setRightSidebarExpanded(false);
+  }, []);
+
   return (
     <div className="app-container">
       <div className="app-body">
         <div 
           ref={leftSidebarRef}
           className={`sidebar-column${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}
-          style={sidebarCollapsed ? undefined : { width: 260 }}
+          style={sidebarCollapsed ? undefined : LEFT_SIDEBAR_EXPANDED_STYLE}
         >
           <CustomTitleBar
             sidebarCollapsed={sidebarCollapsed}
-            onToggleSidebar={() => setSidebarCollapsed(!sidebarCollapsed)}
+            onToggleSidebar={handleToggleSidebar}
           />
           <Sidebar
             activeTab={activeTab}
@@ -553,7 +611,11 @@ function App() {
           />
         </div>
         {!sidebarCollapsed && <div className="resizer-handle" onMouseDown={startLeftDrag} />}
-        <SettingsModal />
+        {settingsIsOpen && (
+          <Suspense fallback={null}>
+            <SettingsModal />
+          </Suspense>
+        )}
 
         <main className="main-area">
           {activeView === "chat" && <CosmicBackground />}
@@ -563,24 +625,28 @@ function App() {
             activeSessionId={activeSessionId}
             activeProjectId={activeProjectId}
             sidebarCollapsed={sidebarCollapsed}
-            onExpandSidebar={() => setSidebarCollapsed(false)}
+            onExpandSidebar={handleExpandSidebar}
             rightSidebarExpanded={rightSidebarExpanded}
-            onToggleRightSidebar={activeView === "chat" ? () => setRightSidebarExpanded(!rightSidebarExpanded) : undefined}
+            onToggleRightSidebar={activeView === "chat" ? handleToggleRightSidebar : undefined}
             hideTitle={activeView !== "chat"}
           />
 
           {activeView === "agents" ? (
-            <AgentsPage />
+            <Suspense fallback={<div style={LAZY_FALLBACK_STYLE}>Loading agents...</div>}>
+              <AgentsPage />
+            </Suspense>
           ) : activeView === "workflows" ? (
-            <Suspense fallback={<div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100%', color: 'var(--text-muted)' }}>Loading workflow editor...</div>}>
+            <Suspense fallback={<div style={LAZY_FALLBACK_STYLE}>Loading workflow editor...</div>}>
               <WorkflowEditor onContinueInChat={continueWorkflowInChat} />
             </Suspense>
           ) : viewingSubagentPath.length > 0 && activeSubagent ? (
-            <SubagentDetailPage
-              subagent={activeSubagent}
-              isProcessing={isProcessing}
-              defaultModel={defaultModel}
-            />
+            <Suspense fallback={<div style={LAZY_FALLBACK_STYLE}>Loading subagent...</div>}>
+              <SubagentDetailPage
+                subagent={activeSubagent}
+                isProcessing={isProcessing}
+                defaultModel={defaultModel}
+              />
+            </Suspense>
           ) : isResuming && entriesLength === 0 ? (
             <SessionLoader />
           ) : entriesLength === 0 ? (
@@ -600,7 +666,7 @@ function App() {
           )}
 
           {activeView === "chat" && (
-            <div className="chat-input-wrapper-relative" style={{ position: 'relative', width: '100%' }}>
+            <div className="chat-input-wrapper-relative" style={CHAT_INPUT_WRAPPER_STYLE}>
               <ChatInput
                 isProcessing={isProcessing}
                 onSend={handleSend}
@@ -640,12 +706,15 @@ function App() {
         </main>
         
         {activeView === "chat" && rightSidebarExpanded && <div className="resizer-handle" onMouseDown={startRightDrag} />}
-        {activeView === "chat" && (
-          <RightSidebar 
-            sidebarRef={rightSidebarRef} 
-            isExpanded={rightSidebarExpanded} 
-            onToggle={() => setRightSidebarExpanded(false)} 
-          />
+        {activeView === "chat" && rightSidebarExpanded && (
+          <Suspense fallback={null}>
+            <RightSidebar
+              sidebarRef={rightSidebarRef}
+              isExpanded={rightSidebarExpanded}
+              onToggle={handleCloseRightSidebar}
+              openRequest={rightSidebarOpenRequest}
+            />
+          </Suspense>
         )}
       </div>
     </div>

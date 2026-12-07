@@ -99,33 +99,29 @@ export function useAutoScroll<
       el.scrollTop = top;
     } else {
       el.scrollTo({ top, behavior: 'smooth' });
-      // Smooth can be interrupted by the next stream frame — snap once as fallback.
-      requestAnimationFrame(() => {
-        if (!scrollRef.current || !stickToBottom.current) return;
-        markProgrammatic();
-        scrollRef.current.scrollTop = maxScrollTop(scrollRef.current);
-        setIsAtBottom(true);
-      });
     }
   }, [markProgrammatic]);
 
   const applyPin = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    // Read layout metrics once before mutating scrollTop so we never trigger
+    // a write-then-read forced synchronous reflow on streaming frames.
+    const { scrollTop, scrollHeight, clientHeight } = el;
+    if (clientHeight === 0) return;
     const next = pinnedScrollTop(
-      el.scrollTop,
-      el.scrollHeight,
-      el.clientHeight,
+      scrollTop,
+      scrollHeight,
+      clientHeight,
       stickToBottom.current,
     );
     if (next != null) {
       markProgrammatic();
       el.scrollTop = next;
     }
-    // Pin writes are ignored by the scroll listener (programmatic), so sync
-    // the floating-button flag here whenever we are sticking near bottom.
-    syncAtBottom();
-  }, [markProgrammatic, syncAtBottom]);
+    const effectiveScrollTop = next ?? scrollTop;
+    setIsAtBottom(isNearBottomMetrics(effectiveScrollTop, scrollHeight, clientHeight));
+  }, [markProgrammatic]);
 
   // Non-streaming updates (new entry, session switch, stream end): pin once in layout.
   // If the user has left the bottom, still refresh the jump-button flag from geometry

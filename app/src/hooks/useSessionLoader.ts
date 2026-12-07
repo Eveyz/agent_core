@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react';
+import { useStore } from 'react-redux';
 import { invoke } from '@tauri-apps/api/core';
+import type { RootState } from '../store';
 import { useAppDispatch } from './useAppDispatch';
 import {
   resumeSession,
@@ -22,26 +24,21 @@ export function useSessionLoader({
   scrollToBottom,
 }: UseSessionLoaderProps) {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const requestSeqRef = useRef(0);
 
   useEffect(() => {
     if (!projectsLoaded || !activeProjectId) return;
-
-    // No active session — leave other sessions' in-memory caches intact.
-    // New-session creation briefly nulls activeSessionId; clearing here would
-    // wipe the previous session's cache mid-save.
     if (!activeSessionId) return;
 
     const requestSeq = ++requestSeqRef.current;
     const requestedSessionId = activeSessionId;
-    dispatch(resumeSession(requestedSessionId)).then(async (result) => {
-      if (requestSeq !== requestSeqRef.current) return;
-      if (!resumeSession.fulfilled.match(result)) {
-        dispatch(setActiveSession(null));
-        return;
-      }
-      // Keep the global default_model (cross-session). Per-prompt models are
-      // already restored on each message; do not overwrite the input selector.
+    let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const alreadyHydrated =
+      (store.getState().chat.entries[requestedSessionId]?.length ?? 0) > 0;
+
+    const loadPlansAndScroll = async () => {
       try {
         const dto = await invoke<{
           items: TodoItem[];
@@ -64,7 +61,28 @@ export function useSessionLoader({
       } catch (e) {
         console.warn('get_session_plans failed', e);
       }
-      setTimeout(() => scrollToBottom('auto'), 150);
-    });
-  }, [projectsLoaded, dispatch, activeProjectId, activeSessionId, scrollToBottom]);
+      if (requestSeq === requestSeqRef.current) {
+        scrollTimer = setTimeout(() => scrollToBottom('auto'), 100);
+      }
+    };
+
+    if (alreadyHydrated) {
+      // Session entries are already cached in Redux — skip redundant full-transcript
+      // `resume_session` IPC transfer and only refresh plans if needed.
+      void loadPlansAndScroll();
+    } else {
+      dispatch(resumeSession(requestedSessionId)).then(async (result) => {
+        if (requestSeq !== requestSeqRef.current) return;
+        if (!resumeSession.fulfilled.match(result)) {
+          dispatch(setActiveSession(null));
+          return;
+        }
+        await loadPlansAndScroll();
+      });
+    }
+
+    return () => {
+      if (scrollTimer !== undefined) clearTimeout(scrollTimer);
+    };
+  }, [projectsLoaded, dispatch, store, activeProjectId, activeSessionId, scrollToBottom]);
 }

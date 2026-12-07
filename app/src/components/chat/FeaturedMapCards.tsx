@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, memo } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import ChevronLeftIcon from 'lucide-react/dist/esm/icons/chevron-left.mjs';
 import MapPinIcon from 'lucide-react/dist/esm/icons/map-pin.mjs';
@@ -13,7 +13,9 @@ import {
   type MapPlace,
   type MapRoute,
 } from './mapSources';
-import { InteractiveMapView } from './InteractiveMapView';
+const LazyInteractiveMapView = lazy(() =>
+  import('./InteractiveMapView').then((m) => ({ default: m.InteractiveMapView })),
+);
 
 async function openExternalUrl(url: string) {
   try {
@@ -80,22 +82,21 @@ export const FeaturedMapCards = memo(function FeaturedMapCards({
   features: MapFeature[];
 }) {
   const { t } = useTranslation();
-  const featured = featuredMapFeatures(features);
+  const featured = useMemo(() => featuredMapFeatures(features), [features]);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const [displayFeatures, setDisplayFeatures] = useState<MapFeature[]>(featured);
   const [geocoding, setGeocoding] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
-    const next = featuredMapFeatures(features);
-    setDisplayFeatures(next);
+    setDisplayFeatures(featured);
 
-    if (prefersGoogleEmbed(next) || hasMapGeometry(next)) {
+    if (prefersGoogleEmbed(featured) || hasMapGeometry(featured)) {
       setGeocoding(false);
       return;
     }
 
-    const needsGeocode = next.some(
+    const needsGeocode = featured.some(
       (f) => f.kind === 'place' && (f.lat === undefined || f.lng === undefined) && !!f.name,
     );
     if (!needsGeocode) {
@@ -104,7 +105,7 @@ export const FeaturedMapCards = memo(function FeaturedMapCards({
     }
 
     setGeocoding(true);
-    void enrichMapFeaturesWithGeocode(next).then((enriched) => {
+    void enrichMapFeaturesWithGeocode(featured).then((enriched) => {
       if (cancelled) return;
       setDisplayFeatures(enriched);
       setGeocoding(false);
@@ -113,7 +114,7 @@ export const FeaturedMapCards = memo(function FeaturedMapCards({
     return () => {
       cancelled = true;
     };
-  }, [features]);
+  }, [featured]);
 
   const scrollBy = useCallback((dir: 1 | -1) => {
     const el = scrollerRef.current;
@@ -128,7 +129,16 @@ export const FeaturedMapCards = memo(function FeaturedMapCards({
   return (
     <div className="map-feature-block">
       {canDrawMap ? (
-        <InteractiveMapView features={displayFeatures} />
+        <Suspense
+          fallback={
+            <div className="map-interactive map-interactive-placeholder" role="status">
+              <MapPinIcon size={22} />
+              <span>Loading map…</span>
+            </div>
+          }
+        >
+          <LazyInteractiveMapView features={displayFeatures} />
+        </Suspense>
       ) : (
         <div className="map-interactive map-interactive-placeholder" role="status">
           <MapPinIcon size={22} />

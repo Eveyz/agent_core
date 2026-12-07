@@ -1,20 +1,25 @@
 import { memo, useCallback } from 'react';
 import { Streamdown, type CodeHighlighterPlugin } from 'streamdown';
 import { createMathPlugin } from '@streamdown/math';
-import { CORE_LANGS, highlightCodeTokens } from './codeHighlighting';
+import { CORE_LANGS, getCachedHighlightedTokens, highlightCodeTokens } from './codeHighlighting';
 import type { AssistantMarkdownContentProps } from './AssistantMarkdownContent';
 import 'streamdown/styles.css';
 import 'katex/dist/katex.min.css';
 import './streamdown-assistant.css';
+
+const LINK_SAFETY = { enabled: false } as const;
+const SHIKI_THEME: ['vitesse-light', 'vitesse-dark'] = ['vitesse-light', 'vitesse-dark'];
 
 const math = createMathPlugin({ singleDollarTextMath: true });
 export const streamdownCodePlugin: CodeHighlighterPlugin = {
   name: 'shiki',
   type: 'code-highlighter',
   getSupportedLanguages: () => [...CORE_LANGS] as ReturnType<CodeHighlighterPlugin['getSupportedLanguages']>,
-  getThemes: () => ['vitesse-light', 'vitesse-dark'],
+  getThemes: () => SHIKI_THEME,
   supportsLanguage: () => true,
   highlight: ({ code, language }, callback) => {
+    const cached = getCachedHighlightedTokens(code, language);
+    if (cached) return cached;
     highlightCodeTokens(code, language)
       .then((result) => callback?.(result))
       .catch(console.error);
@@ -45,10 +50,10 @@ export const StreamdownAssistantContent = memo(function StreamdownAssistantConte
         dir="auto"
         isAnimating={isStreaming}
         lineNumbers={false}
-        linkSafety={{ enabled: false }}
+        linkSafety={LINK_SAFETY}
         mode={isStreaming ? 'streaming' : 'static'}
         plugins={plugins}
-        shikiTheme={['vitesse-light', 'vitesse-dark']}
+        shikiTheme={SHIKI_THEME}
       >
         {content.trimEnd()}
       </Streamdown>

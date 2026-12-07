@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useState, useMemo, useRef } from "react";
+import { useStore } from "react-redux";
 import {
+  applyNodeChanges,
+  applyEdgeChanges,
+  addEdge,
+  ReactFlowProvider,
   type Node,
   type Edge,
+  type NodeChange,
+  type EdgeChange,
+  type Connection,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
+import type { RootState } from "../../store";
 import { useAppDispatch, useAppSelector } from "../../hooks/useAppDispatch";
 import {
   saveWorkflow,
@@ -13,9 +22,8 @@ import {
   setActiveWorkflow,
   updateActiveWorkflowNodes,
   setInspectedNodeId,
-  onNodesChange,
-  onEdgesChange,
-  onConnect,
+  setNodes,
+  setEdges,
   setSelectedNodeId,
   setSelectedEdgeId,
   setShowRunView,
@@ -29,7 +37,6 @@ import type { WorkflowDef, WorkflowLibraryEntry } from "../../features/workflow/
 import { EdgeConfigPanel } from "./EdgeConfigPanel";
 import { WorkflowRunView } from "./WorkflowRunView";
 import { invoke } from "@tauri-apps/api/core";
-import { ReactFlowProvider } from "@xyflow/react";
 import { rfToNodeDef, rfToEdgeDef } from "../../features/workflow/converters";
 import "./WorkflowEditor.css";
 
@@ -50,6 +57,31 @@ interface WorkflowEditorProps {
 
 export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
+
+  const handleNodesChange = useCallback(
+    (changes: NodeChange[]) => {
+      const current = store.getState().workflow.nodes;
+      dispatch(setNodes(applyNodeChanges(changes, current)));
+    },
+    [dispatch, store],
+  );
+
+  const handleEdgesChange = useCallback(
+    (changes: EdgeChange[]) => {
+      const current = store.getState().workflow.edges;
+      dispatch(setEdges(applyEdgeChanges(changes, current)));
+    },
+    [dispatch, store],
+  );
+
+  const handleConnect = useCallback(
+    (params: Connection) => {
+      const current = store.getState().workflow.edges;
+      dispatch(setEdges(addEdge({ ...params, animated: true }, current)));
+    },
+    [dispatch, store],
+  );
   const activeWorkflow = useAppSelector((s) => s.workflow.activeWorkflow);
   const agents = useAppSelector((s) => s.agents.agents);
   const isExecuting = useAppSelector((s) => s.workflow.isExecuting);
@@ -357,9 +389,9 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
             <WorkflowCanvas 
               nodes={displayNodes}
               edges={edges}
-              onNodesChange={(changes) => dispatch(onNodesChange(changes))}
-              onEdgesChange={(changes) => dispatch(onEdgesChange(changes))}
-              onConnect={(params) => dispatch(onConnect(params))}
+              onNodesChange={handleNodesChange}
+              onEdgesChange={handleEdgesChange}
+              onConnect={handleConnect}
               onNodeClick={handleNodeClick}
               onEdgeClick={handleEdgeClick}
               onPaneClick={handlePaneClick}

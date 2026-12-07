@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { memo, useState, useRef, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import MessageCircleIcon from 'lucide-react/dist/esm/icons/message-circle.mjs';
@@ -35,7 +35,7 @@ const MODES: ModeOption[] = [
   },
 ];
 
-export default function ModeSelector() {
+const ModeSelector = memo(function ModeSelector() {
   const [mode, setMode] = useState<AgentMode>('build');
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -110,4 +110,6 @@ export default function ModeSelector() {
       )}
     </div>
   );
-}
+});
+
+export default ModeSelector;

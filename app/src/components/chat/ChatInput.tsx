@@ -1,7 +1,6 @@
 import { useState, useRef, useCallback, useEffect, useMemo, memo } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
-import DOMPurify from 'dompurify';
 import { RootState } from '../../store';
 import SendIcon from 'lucide-react/dist/esm/icons/send.mjs';
 import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
@@ -135,7 +134,7 @@ export const ChatInput = memo(function ChatInput({
     handleAutocompleteKeydown,
     handleMentionBackspace,
     handleChange,
-    highlightedHTML,
+    highlightedTokens,
   } = useAutocomplete(
     input,
     setInput,
@@ -262,10 +261,11 @@ export const ChatInput = memo(function ChatInput({
     });
   }, []);
 
+  const pendingImagesRef = useRef<PendingImage[]>(pendingImages);
+  pendingImagesRef.current = pendingImages;
+
   useEffect(() => {
-    return () => revokePendingImages(pendingImages);
-    // Only revoke on unmount — pendingImages identity changes often.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    return () => revokePendingImages(pendingImagesRef.current);
   }, []);
 
   const handleAbort = useCallback(() => {
@@ -357,12 +357,30 @@ export const ChatInput = memo(function ChatInput({
     });
   }, [input]);
 
+  const lastHeightInputLenRef = useRef(0);
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    const prevLen = lastHeightInputLenRef.current;
+    lastHeightInputLenRef.current = input.length;
+    if (!input) {
+      if (el.style.height !== '') el.style.height = '';
+      return;
+    }
+    // Avoid synchronous collapse-and-reflow when typing on a single line that hasn't overflowed.
+    if (input.length > prevLen && !input.includes('\n') && el.scrollHeight <= el.clientHeight + 2) {
+      return;
+    }
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 200) + 'px';
   }, [input]);
+
+  const handleTodoSend = useCallback(
+    (payload: SendPayload | string) => (typeof payload === 'string' ? onSend({ text: payload }) : onSend(payload)),
+    [onSend],
+  );
+
+  const handleCloseLightbox = useCallback(() => setLightboxSrc(null), []);
 
   useEffect(() => {
     if (showAutocomplete && dropdownRef.current) {
@@ -382,9 +400,9 @@ export const ChatInput = memo(function ChatInput({
 
   return (
     <div className="input-area">
-      <TodoPanel onSend={(payload) => typeof payload === 'string' ? onSend({ text: payload }) : onSend(payload)} isProcessing={isProcessing} />
+      <TodoPanel onSend={handleTodoSend} isProcessing={isProcessing} />
       <GoalBanner />
-      <ImageLightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
+      <ImageLightbox src={lightboxSrc} onClose={handleCloseLightbox} />
       <div className={`input-container${isProcessing ? ' steer-active' : ''}`} style={{ position: 'relative' }}>
         {showAutocomplete && autocompleteItems.length > 0 && (
           <div className="autocomplete-dropdown" ref={dropdownRef}>
@@ -463,8 +481,14 @@ export const ChatInput = memo(function ChatInput({
             ref={overlayRef}
             className="highlight-overlay"
             aria-hidden="true"
-            dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(highlightedHTML + '<br />') }}
-          />
+          >
+            {highlightedTokens.map((tok, i) =>
+              tok.type === 'mention'
+                ? <span key={i} className="mention-token">{tok.value}</span>
+                : tok.value
+            )}
+            <br />
+          </pre>
           <textarea
             ref={textareaRef}
             className="chat-input"

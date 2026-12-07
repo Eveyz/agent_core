@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import PanelRightOpenIcon from 'lucide-react/dist/esm/icons/panel-right-open.mjs';
 import PanelLeftOpenIcon from 'lucide-react/dist/esm/icons/panel-left-open.mjs';
 import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
@@ -20,7 +21,7 @@ interface AppHeaderProps {
   hideTitle?: boolean;
 }
 
-export function AppHeader({
+export const AppHeader = memo(function AppHeader({
   sessionTitle,
   viewingSubagentPath,
   activeSessionId,
@@ -90,4 +91,4 @@ export function AppHeader({
       </div>
     </header>
   );
-}
+});

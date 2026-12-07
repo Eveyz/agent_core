@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
 import LoaderIcon from "lucide-react/dist/esm/icons/loader.mjs";
 import ZapIcon from "lucide-react/dist/esm/icons/zap.mjs";
@@ -77,7 +77,13 @@ export interface ConversationTimelineProps {
   maxEntrySequence?: number;
 }
 
-export function ConversationTimeline({
+const EMPTY_RECEIPTS: AgentMessageSentEvent[] = [];
+const EMPTY_MEMBERS: AgentDef[] = [];
+const EMPTY_LIVE_TURNS: LiveConversationTurn[] = [];
+/** Keep the newest tail turns outside content-visibility deferral so above-the-fold content renders immediately. */
+const INITIAL_VIEWPORT_TAIL_COUNT = 4;
+
+export const ConversationTimeline = memo(function ConversationTimeline({
   loading,
   hasHistory,
   agentName,
@@ -87,12 +93,12 @@ export function ConversationTimeline({
   agentToolsCount = 0,
   agentMemoryEnabled = false,
   channelInstructions,
-  channelMembers = [],
+  channelMembers = EMPTY_MEMBERS,
   headerTitle,
   memberCount,
   conversationItems,
   liveTurn,
-  parallelLiveTurns = [],
+  parallelLiveTurns = EMPTY_LIVE_TURNS,
   activeRunId,
   agentsById,
   agentsByName,
@@ -121,7 +127,14 @@ export function ConversationTimeline({
 }: ConversationTimelineProps) {
   const historyRef = useRef<HTMLDivElement>(null);
   const isAtBottomRef = useRef(true);
+  const lastMarkedSeqRef = useRef<number>(-1);
   const takeSpeechGroup = createSpeechGroupCursor();
+
+  useEffect(() => {
+    if (maxEntrySequence == null || maxEntrySequence < lastMarkedSeqRef.current) {
+      lastMarkedSeqRef.current = -1;
+    }
+  }, [maxEntrySequence, headerTitle]);
 
   const handleScroll = () => {
     const node = historyRef.current;
@@ -129,20 +142,30 @@ export function ConversationTimeline({
     const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
     isAtBottomRef.current = atBottom;
 
-    if (atBottom && onMarkRead && maxEntrySequence != null && document.hasFocus()) {
+    if (
+      atBottom &&
+      onMarkRead &&
+      maxEntrySequence != null &&
+      maxEntrySequence > lastMarkedSeqRef.current &&
+      document.hasFocus()
+    ) {
+      lastMarkedSeqRef.current = maxEntrySequence;
       onMarkRead(maxEntrySequence);
     }
   };
 
-  // Smart auto-scroll: only scroll if the user is already at the bottom or just sent a message
+  // Smart auto-scroll: use instant "auto" scrolling during streaming to avoid
+  // smooth-scroll animation fighting on every frame.
   useEffect(() => {
+    const node = historyRef.current;
+    if (!node) return;
     if (isAtBottomRef.current || pendingUserMessage) {
-      historyRef.current?.scrollTo({
-        top: historyRef.current.scrollHeight,
-        behavior: "smooth",
+      node.scrollTo({
+        top: node.scrollHeight,
+        behavior: liveTurn || parallelLiveTurns.length > 0 ? "auto" : "smooth",
       });
     }
-  }, [liveTurn, pendingUserMessage, extraPendingMessages.length, conversationItems.length]);
+  }, [liveTurn, parallelLiveTurns, pendingUserMessage, extraPendingMessages.length, conversationItems.length]);
 
   const speakerName = (agentId?: string) =>
     (agentId && agentsById.get(agentId)?.name) || agentName;
@@ -268,10 +291,12 @@ export function ConversationTimeline({
         </div>
       )}
 
-      {conversationItems.map((item) => {
+      {conversationItems.map((item, itemIndex) => {
         if (overlayHidesTimelineTurn(item, liveTurn, activeRunId)) {
           return null;
         }
+        const isDeferredHistorical =
+          itemIndex < conversationItems.length - INITIAL_VIEWPORT_TAIL_COUNT;
         const isGroupStart = takeSpeechGroup(speechSpeakerKey(item));
         if (item.type === "peer") {
           const metadata = messageMetadata(item.message);
@@ -353,9 +378,12 @@ export function ConversationTimeline({
             </div>
           );
         }
-        const receipts = placedReplies.byTurnKey.get(item.key) ?? [];
+        const receipts = placedReplies.byTurnKey.get(item.key) ?? EMPTY_RECEIPTS;
         return (
-          <div key={item.key} className="agent-turn-with-receipts">
+          <div
+            key={item.key}
+            className={`agent-turn-with-receipts${isDeferredHistorical ? " agent-turn-deferred" : ""}`}
+          >
             <AgentTurnFrame
               name={speakerName(item.agentId)}
               working={false}
@@ -523,4 +551,4 @@ export function ConversationTimeline({
       )}
     </div>
   );
-}
+});

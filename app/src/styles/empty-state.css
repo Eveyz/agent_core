@@ -10,54 +10,53 @@
 }
 
 /* Background glows — distant nebulae & gravity wells */
-/* PERF-8: Reduced blur from 70px to 30px — visually similar, ~5x cheaper GPU compositing */
+/* Pre-softened multi-stop radial gradients avoid runtime GPU blur passes completely. */
 .cosmic-background-layer {
   position: absolute;
   inset: 0;
   z-index: 0;
   pointer-events: none;
   overflow: hidden;
+  contain: strict;
 }
 
 .cosmic-glow {
   position: absolute;
   border-radius: var(--radius-full);
-  filter: blur(30px);
   pointer-events: none;
-  will-change: filter;
 }
 .cosmic-glow-1 {
-  width: 600px;
-  height: 600px;
-  top: 5%;
+  width: 660px;
+  height: 660px;
+  top: 2%;
   left: 50%;
   transform: translateX(-50%);
-  background: radial-gradient(circle, var(--accent-border) 0%, transparent 65%);
-  opacity: 0.55;
+  background: radial-gradient(circle, var(--accent-border) 0%, color-mix(in srgb, var(--accent-border) 35%, transparent) 38%, transparent 72%);
+  opacity: 0.48;
 }
 .cosmic-glow-2 {
-  width: 500px;
-  height: 500px;
-  bottom: 8%;
-  right: 12%;
-  background: radial-gradient(circle, rgba(139, 92, 246, 0.25) 0%, transparent 65%);
-  opacity: 0.45;
+  width: 560px;
+  height: 560px;
+  bottom: 5%;
+  right: 10%;
+  background: radial-gradient(circle, rgba(139, 92, 246, 0.22) 0%, rgba(139, 92, 246, 0.08) 40%, transparent 72%);
+  opacity: 0.42;
 }
 .cosmic-glow-3 {
-  width: 450px;
-  height: 450px;
-  top: 20%;
-  left: 8%;
-  background: radial-gradient(circle, rgba(20, 184, 166, 0.2) 0%, transparent 65%);
-  opacity: 0.4;
+  width: 510px;
+  height: 510px;
+  top: 18%;
+  left: 6%;
+  background: radial-gradient(circle, rgba(20, 184, 166, 0.18) 0%, rgba(20, 184, 166, 0.06) 40%, transparent 72%);
+  opacity: 0.38;
 }
 .cosmic-glow-4 {
-  width: 350px;
-  height: 350px;
-  bottom: 20%;
-  left: 18%;
-  background: radial-gradient(circle, rgba(236, 72, 153, 0.15) 0%, transparent 65%);
-  opacity: 0.35;
+  width: 410px;
+  height: 410px;
+  bottom: 18%;
+  left: 16%;
+  background: radial-gradient(circle, rgba(236, 72, 153, 0.14) 0%, rgba(236, 72, 153, 0.05) 40%, transparent 72%);
+  opacity: 0.34;
 }
 
 /* Sparse star field */
@@ -108,8 +107,8 @@
   animation: sun-pulse 4s ease-in-out infinite;
 }
 @keyframes sun-pulse {
-  0%, 100% { box-shadow: 0 0 20px var(--warning-border), 0 0 40px var(--warning-border), 0 0 60px rgba(217, 119, 6, 0.1); }
-  50% { box-shadow: 0 0 28px var(--warning-border), 0 0 56px var(--warning-border), 0 0 84px rgba(217, 119, 6, 0.15); }
+  0%, 100% { transform: scale(1); opacity: 0.92; }
+  50% { transform: scale(1.06); opacity: 1; }
 }
 
 /* Planet orbits */
