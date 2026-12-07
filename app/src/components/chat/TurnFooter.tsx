@@ -4,6 +4,7 @@ import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
 import { useTranslation } from 'react-i18next';
 import type { ChatEntry, TurnBlock } from '../../features/chat/chatSlice';
 import { progressiveToolVerbKey } from './turnHelpers';
+import { formatModelDisplay } from '../../utils/formatModel';
 import type { WebSource } from './webSources';
 import type { MapFeature } from './mapSources';
 
@@ -20,11 +21,13 @@ const WAITING_KEYS = [
 
 const TurnFooter = memo(function TurnFooter({
   entry,
+  model,
   sources = [],
   mapFeatures = [],
   showProcessingIndicator = true,
 }: {
   entry: ChatEntry;
+  model?: string;
   sources?: WebSource[];
   mapFeatures?: MapFeature[];
   showProcessingIndicator?: boolean;
@@ -186,7 +189,12 @@ const TurnFooter = memo(function TurnFooter({
     );
   }
 
-  if (!endTimeText && !rawOutput && sources.length === 0 && mapFeatures.length === 0) {
+  const modelDisplay = useMemo(
+    () => formatModelDisplay(model),
+    [model],
+  );
+
+  if (!endTimeText && !rawOutput && !modelDisplay && sources.length === 0 && mapFeatures.length === 0) {
     return null;
   }
 
@@ -198,9 +206,20 @@ const TurnFooter = memo(function TurnFooter({
       className={`turn-footer${hasSources || hasMaps ? ' turn-footer-has-sources' : ''}`}
     >
       {rawOutput && !isProcessing && (
-        <button className="turn-copy-btn" onClick={handleCopy} title="Copy Raw Assistant Output">
-          {copied ? <CheckIcon size={11} color="var(--success)" /> : <CopyIcon size={11} />}
+        <button
+          type="button"
+          className="turn-copy-btn"
+          onClick={handleCopy}
+          title={copied ? 'Copied' : 'Copy response'}
+          aria-label={copied ? 'Copied' : 'Copy response'}
+        >
+          {copied ? <CheckIcon size={12} color="var(--success)" /> : <CopyIcon size={12} />}
         </button>
+      )}
+      {modelDisplay && (
+        <span className="turn-model-label" title={modelDisplay.tooltip}>
+          {modelDisplay.label}
+        </span>
       )}
       {hasSources && (
         <button

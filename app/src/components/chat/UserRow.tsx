@@ -35,9 +35,8 @@ function setCachedAttachmentDataUrl(reference: string, dataUrl: string): void {
   attachmentDataUrlCache.set(reference, dataUrl);
 }
 
-export const UserRow = memo(function UserRow({ entry, modelName, onRetry, isProcessing, hideActions }: {
+export const UserRow = memo(function UserRow({ entry, onRetry, isProcessing, hideActions }: {
   entry: ChatEntry;
-  modelName?: string;
   onRetry?: (entryId: string, editedText?: string) => void;
   isProcessing?: boolean;
   hideActions?: boolean;
@@ -187,7 +186,6 @@ export const UserRow = memo(function UserRow({ entry, modelName, onRetry, isProc
           <div className="user-msg">{entry.text.trimEnd()}</div>
         ) : null}
         <div style={flexRowMeta}>
-          <span>{entry.model || modelName || '—'}</span>
           <span style={cursorPointer} onClick={handleCopy}>
             {copied ? '✓ Copied' : <><CopyIcon size={12} /></>}
           </span>

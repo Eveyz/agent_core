@@ -37,12 +37,11 @@ export const SubagentDetailPage = memo(function SubagentDetailPage({
         <div ref={contentRef} style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
           <UserRow
             entry={{ id: `${subagent.id}-task`, type: 'user', text: taskText }}
-            modelName={defaultModel}
             isProcessing={isProcessing}
             hideActions={true}
           />
           <div className="message-row agent-row">
-            <AgentTurnUI entry={syntheticEntry} />
+            <AgentTurnUI entry={syntheticEntry} fallbackModel={defaultModel} />
           </div>
         </div>
       </div>

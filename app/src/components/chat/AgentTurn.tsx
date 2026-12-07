@@ -214,10 +214,12 @@ function FilesChangedCard({ files }: { files: FileChangeItem[] }) {
 
 export const AgentTurnUI = memo(function AgentTurnUI({
   entry,
+  fallbackModel,
   onSend,
   variant = 'default',
 }: {
   entry: ChatEntry;
+  fallbackModel?: string;
   onSend?: (msg: string | { text: string }) => void;
   variant?: 'default' | 'conversation';
 }) {
@@ -541,6 +543,7 @@ export const AgentTurnUI = memo(function AgentTurnUI({
 
       <TurnFooter
         entry={entry}
+        model={variant === 'default' ? (entry.model || fallbackModel) : undefined}
         sources={webSources}
         mapFeatures={mapFeatures}
         showProcessingIndicator={!compactProcessing}

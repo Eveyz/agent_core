@@ -28,11 +28,11 @@ export const EntryRow = memo(function EntryRow({
     if (entry.isSteer) {
       return <SteerRow entry={entry} />;
     }
-    return <UserRow entry={entry} modelName={defaultModel} onRetry={handleRetry} isProcessing={isProcessing} />;
+    return <UserRow entry={entry} onRetry={handleRetry} isProcessing={isProcessing} />;
   } else {
     return (
       <div className="message-row agent-row">
-        <AgentTurnUI entry={entry} onSend={onSend} />
+        <AgentTurnUI entry={entry} fallbackModel={defaultModel} onSend={onSend} />
       </div>
     );
   }

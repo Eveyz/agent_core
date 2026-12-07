@@ -95,7 +95,7 @@ export default function SettingsModal() {
             })}
           </nav>
 
-          <div className="settings-tab-panel">
+          <div className={`settings-tab-panel${activeTab === 'provider' ? ' settings-tab-panel--flush' : ''}`}>
             {loading && (
               <div className="settings-loading">
                 <LoaderIcon size={20} className="settings-spinner" />

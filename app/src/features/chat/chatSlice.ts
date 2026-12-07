@@ -419,6 +419,7 @@ function rebuildEntries(state: ChatState, sessionId: string) {
           type: 'turn',
           promptId: prompt.id,
           turnIndex: prompt.turn_index,
+          model: segmentAssistant?.model || prompt.model || undefined,
           blocks,
           subagentIds: hydrated.subagentIds.length > 0 ? hydrated.subagentIds : undefined,
           startTime: segmentMetadata?.startTime ?? promptStartTime,
@@ -539,6 +540,7 @@ function rebuildEntries(state: ChatState, sessionId: string) {
       type: 'turn',
       promptId: prompt.id,
       turnIndex: turnIdx,
+      model: assistantMsg?.model || prompt.model || undefined,
       blocks,
       subagentIds: subagentIds.length > 0 ? subagentIds : undefined,
       startTime,
@@ -572,7 +574,10 @@ function rebuildEntries(state: ChatState, sessionId: string) {
     if (entry.type === 'turn' && existing.type === 'turn') {
       const existingBlocks = existing.blocks?.length ?? 0;
       const rebuiltBlocks = entry.blocks?.length ?? 0;
-      return existingBlocks >= rebuiltBlocks ? existing : entry;
+      if (existingBlocks >= rebuiltBlocks) {
+        return existing.model || !entry.model ? existing : { ...existing, model: entry.model };
+      }
+      return entry.model || !existing.model ? entry : { ...entry, model: existing.model };
     }
     if (entry.type === 'user' && existing.type === 'user') {
       if (entry.isSteer) {
@@ -687,6 +692,7 @@ export const chatSlice = createSlice({
         type: 'turn',
         promptId: newPrompt.id,
         turnIndex: state.allPrompts[sid].length - 1,
+        model: action.payload.model,
         blocks: [],
         startTime: Date.now(),
       });
