@@ -188,6 +188,38 @@ impl SupervisedChild {
     }
 }
 
+/// RAII guard that kills a supervised child process group if the owning tool
+/// future is cancelled/dropped before explicit cleanup. Call [`Self::disarm`]
+/// once the child has been cleaned up on the normal exit path.
+pub struct SupervisedChildGuard {
+    supervisor: Arc<parking_lot::Mutex<ProcessSupervisor>>,
+    child_id: Option<String>,
+}
+
+impl SupervisedChildGuard {
+    pub fn new(supervisor: Arc<parking_lot::Mutex<ProcessSupervisor>>, child_id: String) -> Self {
+        Self {
+            supervisor,
+            child_id: Some(child_id),
+        }
+    }
+
+    pub fn disarm(&mut self) {
+        self.child_id = None;
+    }
+}
+
+impl Drop for SupervisedChildGuard {
+    fn drop(&mut self) {
+        if let Some(child_id) = self.child_id.take() {
+            let mut sup = self.supervisor.lock();
+            if let Err(e) = sup.kill(&child_id) {
+                tracing::warn!(child_id = %child_id, error = %e, "drop guard failed to kill supervised child");
+            }
+        }
+    }
+}
+
 /// Manages all child processes for a single Run.
 ///
 /// Each Run owns one of these. When the Run is cancelled or dropped,
@@ -240,16 +272,32 @@ impl ProcessSupervisor {
         self.spawn_shell(command, cwd)
     }
 
-    /// Spawn an arbitrary command (used by MCP stdio transport).
+    /// Spawn an arbitrary command with piped stdin (used by stateful REPL / stdio tools).
     pub fn spawn_process(
         &mut self,
         program: &str,
         args: &[String],
         cwd: Option<&str>,
     ) -> Result<String> {
+        self.spawn_process_with_stdin(program, args, cwd, false)
+    }
+
+    /// Spawn an arbitrary command, optionally binding stdin to `Stdio::null()` so
+    /// non-interactive scripts/commands get immediate EOF instead of hanging.
+    pub fn spawn_process_with_stdin(
+        &mut self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        stdin_null: bool,
+    ) -> Result<String> {
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(args)
-            .stdin(std::process::Stdio::piped())
+            .stdin(if stdin_null {
+                std::process::Stdio::null()
+            } else {
+                std::process::Stdio::piped()
+            })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(false);
@@ -313,7 +361,9 @@ impl ProcessSupervisor {
         }
     }
 
-    /// Kill a single child: SIGKILL the process group, then kill direct child + try reap.
+    /// Kill a single child: SIGKILL the process group, kill direct child, and
+    /// reap zombies (synchronously if already exited, else via a short async reaper
+    /// task when a Tokio runtime is available).
     fn kill_child(&self, sc: &mut SupervisedChild, reason: &str) -> Result<()> {
         // 1. Kill the process group (SIGKILL — we're tearing down).
         #[cfg(unix)]
@@ -327,16 +377,57 @@ impl ProcessSupervisor {
 
         // 2. Also kill the direct child (belt-and-suspenders, and for non-Unix)
         //    and reap if it has already exited.
-        if let Ok(mut guard) = sc.child.try_lock()
-            && let Some(ref mut child) = *guard
-        {
-            // start_kill is non-async, safe to call in sync context (incl. Drop)
-            let _ = child.start_kill();
-            if let Ok(Some(status)) = child.try_wait() {
-                let code = status.code().unwrap_or(-1);
-                *guard = None;
-                let _ = sc.exit_tx.send(Some(code));
+        let mut needs_async_reap = false;
+        match sc.child.try_lock() {
+            Ok(mut guard) => {
+                if let Some(ref mut child) = *guard {
+                    // start_kill is non-async, safe to call in sync context (incl. Drop)
+                    let _ = child.start_kill();
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            let code = status.code().unwrap_or(-1);
+                            *guard = None;
+                            let _ = sc.exit_tx.send(Some(code));
+                        }
+                        Ok(None) => {
+                            needs_async_reap = true;
+                        }
+                        Err(_) => {
+                            *guard = None;
+                            let _ = sc.exit_tx.send(Some(-1));
+                        }
+                    }
+                }
             }
+            Err(_) => {
+                // Waiter currently holds the async lock; schedule a reap fallback
+                // once the lock is released (e.g. after future cancellation).
+                needs_async_reap = true;
+            }
+        }
+
+        if needs_async_reap
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let child_arc = sc.child.clone();
+            let exit_tx = sc.exit_tx.clone();
+            handle.spawn(async move {
+                let mut guard = child_arc.lock().await;
+                if let Some(ref mut child) = *guard {
+                    let _ = child.start_kill();
+                    let code = match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        child.wait(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(status)) => status.code().unwrap_or(-1),
+                        _ => -1,
+                    };
+                    *guard = None;
+                    let _ = exit_tx.send(Some(code));
+                }
+            });
         }
 
         Ok(())

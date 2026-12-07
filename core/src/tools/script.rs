@@ -7,8 +7,35 @@ use std::sync::Arc;
 
 use super::{Tool, ToolUpdateFn};
 use crate::runtime::ProcessSupervisor;
+use crate::runtime::supervisor::SupervisedChildGuard;
 use crate::skills::ScriptEntry;
 use crate::types::EventSender;
+
+struct ScriptPgidGuard {
+    pid: Option<u32>,
+}
+
+impl ScriptPgidGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ScriptPgidGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take() {
+            // SAFETY: spawned with `process_group(0)` so pgid == pid.
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
 
 pub fn is_skill_script_tool_name(name: &str) -> bool {
     name.starts_with("skill.")
@@ -158,16 +185,20 @@ impl SkillScriptTool {
     ) -> Result<String> {
         use tokio::io::AsyncReadExt;
 
-        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
-            let mut child = tokio::process::Command::new(program)
-                .args(args)
-                .current_dir(working_dir)
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .context("failed to spawn script process")?;
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.args(args)
+            .current_dir(working_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
+        let mut child = cmd.spawn().context("failed to spawn script process")?;
+        let mut pgid_guard = ScriptPgidGuard::new(child.id());
+
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
             let (stdout, stderr) = {
                 let mut stdout_buf = Vec::new();
                 let mut stderr_buf = Vec::new();
@@ -190,10 +221,26 @@ impl SkillScriptTool {
             if exit_code != 0 {
                 result.push_str(&format!("\n[exit code: {exit_code}]"));
             }
-            Ok(result)
+            Ok::<String, anyhow::Error>(result)
         })
-        .await
-        .context("script execution timed out")?
+        .await;
+
+        match outcome {
+            Ok(res) => {
+                pgid_guard.disarm();
+                res
+            }
+            Err(_) => {
+                drop(pgid_guard);
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    child.wait(),
+                )
+                .await;
+                anyhow::bail!("script execution timed out after {timeout_secs}s");
+            }
+        }
     }
 }
 
@@ -279,23 +326,20 @@ async fn run_supervised(
     timeout_secs: u64,
     on_update: Option<ToolUpdateFn>,
 ) -> Result<String> {
+    // Bind stdin to Stdio::null() so non-interactive scripts get immediate EOF
+    // instead of hanging until timeout waiting on an open piped stdin.
     let child_id = {
         let mut supervisor = sup.lock();
-        supervisor.spawn_process(program, args, Some(working_dir))?
+        supervisor.spawn_process_with_stdin(program, args, Some(working_dir), true)?
     };
+    let mut child_guard = SupervisedChildGuard::new(sup.clone(), child_id.clone());
 
-    let stdout_handle = {
+    let (stdout_handle, stderr_handle, mut wait_handle) = {
         let mut supervisor = sup.lock();
-        supervisor
+        let child = supervisor
             .get_child(&child_id)
-            .and_then(|c| c.take_stdout())
-    };
-
-    let stderr_handle = {
-        let mut supervisor = sup.lock();
-        supervisor
-            .get_child(&child_id)
-            .and_then(|c| c.take_stderr())
+            .ok_or_else(|| anyhow::anyhow!("script child disappeared after spawn"))?;
+        (child.take_stdout(), child.take_stderr(), child.waiter())
     };
 
     // Read stdout — streaming line-by-line if on_update is provided.
@@ -346,34 +390,27 @@ async fn run_supervised(
         result
     };
 
-    // Poll exit code.
-    let sup_clone = sup.clone();
-    let child_id_clone = child_id.clone();
-    let wait_fut = async move {
-        loop {
-            let maybe_code = {
-                let mut supervisor = sup_clone.lock();
-                supervisor
-                    .get_child(&child_id_clone)
-                    .and_then(|c| c.try_exit_code())
-            };
-            if let Some(code) = maybe_code {
-                return code;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    };
-
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
-        tokio::join!(stdout_fut, stderr_fut, wait_fut)
+        tokio::join!(stdout_fut, stderr_fut, wait_handle.wait_exit())
     })
     .await;
 
     let (stdout_str, stderr_str, exit_code) = match outcome {
-        Ok(values) => values,
+        Ok(values) => {
+            child_guard.disarm();
+            values
+        }
         Err(_) => {
-            let mut supervisor = sup.lock();
-            let _ = supervisor.kill(&child_id);
+            child_guard.disarm();
+            {
+                let mut supervisor = sup.lock();
+                let _ = supervisor.kill(&child_id);
+            }
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                wait_handle.wait_exit(),
+            )
+            .await;
             anyhow::bail!("script execution timed out after {timeout_secs}s");
         }
     };
@@ -524,5 +561,32 @@ mod tests {
             .unwrap();
         assert_eq!(output, "ok; touch injected");
         assert!(!dir.path().join("injected").exists());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn supervised_script_stdin_is_null_eof_immediate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(
+            dir.path().join("scripts/read_stdin.sh"),
+            "#!/bin/sh\ncat\nprintf 'eof-ok'\n",
+        )
+        .unwrap();
+        let entry = ScriptEntry {
+            name: "read_stdin".into(),
+            description: "reads stdin".into(),
+            file: "scripts/read_stdin.sh".into(),
+            timeout_secs: 5,
+            schema: json!({"type": "object", "properties": {}}),
+        };
+        let sup = Arc::new(Mutex::new(ProcessSupervisor::new()));
+        let tool = SkillScriptTool::new("safe", &entry, dir.path().to_path_buf())
+            .with_supervisor(sup.clone());
+        let t0 = std::time::Instant::now();
+        let output = tool.execute(json!({})).await.unwrap();
+        assert_eq!(output, "eof-ok");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(sup.lock().active_count(), 0);
     }
 }

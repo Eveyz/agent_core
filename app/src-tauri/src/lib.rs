@@ -977,13 +977,30 @@ async fn replay_since(
 }
 
 /// Cancel a running Run. Kills all child processes and aborts all tasks.
+///
+/// Prefers `run_id`, falls back to `session_id` so aborting before `run_id`
+/// arrives never disturbs parallel Runs in other sessions. Only cancels all
+/// active Runs when neither `run_id` nor `session_id` is provided.
 #[tauri::command]
-async fn abort_agent(state: State<'_, AppState>, run_id: Option<String>) -> Result<(), String> {
+async fn abort_agent(
+    state: State<'_, AppState>,
+    run_id: Option<String>,
+    session_id: Option<String>,
+) -> Result<(), String> {
     let manager = state.run_manager.lock().await;
     if let Some(id) = run_id {
-        manager.cancel_run(&id).await.map_err(|e| e.to_string())?;
+        if let Err(err) = manager.cancel_run(&id).await {
+            if let Some(sid) = session_id.as_deref() {
+                if manager.cancel_runs_for_session(sid).await > 0 {
+                    return Ok(());
+                }
+            }
+            return Err(err.to_string());
+        }
+    } else if let Some(sid) = session_id {
+        manager.cancel_runs_for_session(&sid).await;
     } else {
-        // Cancel all active runs (backward compat with old abort_agent)
+        // Cancel all active runs (backward compat with unscoped abort_agent)
         manager.cancel_all().await;
     }
     Ok(())
@@ -3431,9 +3448,31 @@ pub fn run() {
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
                 let state = app.state::<AppState>();
-                let mgr = state.preview_manager.clone();
+                let run_mgr = state.run_manager.clone();
+                let mcp_mgr = state.mcp_manager.clone();
+                let preview_mgr = state.preview_manager.clone();
                 tauri::async_runtime::block_on(async {
-                    mgr.shutdown_all().await;
+                    // 1. Cancel all runs, kill supervised child process groups
+                    //    (shell/script/REPL/subagents), and drop in-flight tool futures.
+                    if let Ok(mgr) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        run_mgr.lock(),
+                    )
+                    .await
+                    {
+                        mgr.shutdown_all().await;
+                    }
+                    // 2. Shut down all MCP server process groups (npx/node/python/etc.).
+                    if let Ok(mut mcp) = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        mcp_mgr.lock(),
+                    )
+                    .await
+                    {
+                        let _ = mcp.shutdown_all().await;
+                    }
+                    // 3. Stop all localhost preview servers.
+                    preview_mgr.shutdown_all().await;
                 });
             }
         });

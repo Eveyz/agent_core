@@ -20,6 +20,9 @@ impl Run {
                     ),
                 });
                 self.force_compact(target_ratio).await;
+                if self.cancel.is_cancelled() {
+                    return RecoveryOutcome::GiveUp;
+                }
                 RecoveryOutcome::Retry
             }
             RecoveryAction::EscalateTokens { new_max_tokens } => {
@@ -46,8 +49,11 @@ impl Run {
                         self.recovery.max_retries(),
                     ),
                 });
+                let turn_cancel = self.steering.turn_token();
                 tokio::select! {
+                    biased;
                     _ = self.cancel.cancelled() => return RecoveryOutcome::GiveUp,
+                    _ = turn_cancel.cancelled() => return RecoveryOutcome::GiveUp,
                     _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(30_000))) => {}
                 }
                 RecoveryOutcome::Retry

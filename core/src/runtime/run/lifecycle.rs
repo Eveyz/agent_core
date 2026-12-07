@@ -23,18 +23,33 @@ impl Run {
     /// 3. Handles cancel/pause/approval mid-loop
     /// 4. Cleans up all resources on exit
     pub async fn run(mut self, intent: UserIntent) {
-        // Wait for Start command
+        // Wait for Start command (or immediate cancellation via CancellationToken)
         loop {
-            match self.cmd_rx.recv().await {
-                Some(RunCommand::Start) => break,
-                Some(RunCommand::Cancel) | None => {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    self.cleanup_on_exit();
                     self.transition(RunState::Cancelled);
                     self.emit(RunEvent::RunCancelled {
                         reason: "cancelled before start".into(),
                     });
                     return;
                 }
-                _ => { /* ignore other commands while Created */ }
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(RunCommand::Start) => break,
+                        Some(RunCommand::Cancel) | None => {
+                            self.cancel.cancel();
+                            self.cleanup_on_exit();
+                            self.transition(RunState::Cancelled);
+                            self.emit(RunEvent::RunCancelled {
+                                reason: "cancelled before start".into(),
+                            });
+                            return;
+                        }
+                        _ => { /* ignore other commands while Created */ }
+                    }
+                }
             }
         }
 
@@ -46,6 +61,14 @@ impl Run {
         if let UserIntent::Compact { focus } = &intent {
             self.refresh_context_segments();
             let outcome = self.manual_compact(focus.as_deref()).await;
+            if self.cancel.is_cancelled() {
+                self.cancel_and_cleanup().await;
+                self.transition(RunState::Cancelled);
+                self.emit(RunEvent::RunCancelled {
+                    reason: "cancelled during compaction".into(),
+                });
+                return;
+            }
             let final_text = if outcome.compacted {
                 format!(
                     "Compacted context ({}): {} → {} tokens.",
@@ -472,61 +495,69 @@ impl Run {
         Ok(injected)
     }
 
-    /// Block until Resume or Cancel is received.
+    /// Block until Resume or Cancel (via command channel or `CancellationToken`).
     pub(super) async fn wait_for_resume(&mut self) -> Result<(), RunError> {
         loop {
-            match self.cmd_rx.recv().await {
-                Some(RunCommand::Resume) => {
-                    self.transition(RunState::Running);
-                    self.emit(RunEvent::RunResumed);
-                    return Ok(());
-                }
-                Some(RunCommand::Cancel) | None => {
-                    self.cancel.cancel();
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
                     return Err(RunError::Cancelled);
                 }
-                Some(RunCommand::Steer { steer_id, message }) => {
-                    self.enqueue_steer(steer_id, message);
-                }
-                Some(RunCommand::CancelSteer { steer_id }) => {
-                    if self.steering.cancel_pending(&steer_id) {
-                        self.emit(RunEvent::SteerCancelled {
-                            steer_id,
-                            reason: "Cancelled by user".to_string(),
-                        });
+                cmd = self.cmd_rx.recv() => {
+                    match cmd {
+                        Some(RunCommand::Resume) => {
+                            self.transition(RunState::Running);
+                            self.emit(RunEvent::RunResumed);
+                            return Ok(());
+                        }
+                        Some(RunCommand::Cancel) | None => {
+                            self.cancel.cancel();
+                            return Err(RunError::Cancelled);
+                        }
+                        Some(RunCommand::Steer { steer_id, message }) => {
+                            self.enqueue_steer(steer_id, message);
+                        }
+                        Some(RunCommand::CancelSteer { steer_id }) => {
+                            if self.steering.cancel_pending(&steer_id) {
+                                self.emit(RunEvent::SteerCancelled {
+                                    steer_id,
+                                    reason: "Cancelled by user".to_string(),
+                                });
+                            }
+                        }
+                        Some(RunCommand::Approve { prompt_id, choice }) => {
+                            self.resolve_approval(&prompt_id, choice);
+                        }
+                        Some(RunCommand::Answer { prompt_id, answer }) => {
+                            self.resolve_input(&prompt_id, &answer);
+                        }
+                        Some(RunCommand::FollowUp { message }) => {
+                            let mut skill_misses: Vec<String> = Vec::new();
+                            if let Some(ref sm) = self.skill_manager {
+                                let mut mgr = sm.lock();
+                                let sid = self.session_id.as_deref();
+                                let (_activated, missing) = mgr.activate_mentions_in(sid, &message);
+                                skill_misses = missing;
+                            }
+                            for name in skill_misses {
+                                self.emit(RunEvent::Notice {
+                                    code: "skill_not_found".to_string(),
+                                    severity: "warning".to_string(),
+                                    recoverable: true,
+                                    message: format!(
+                                        "Skill '{name}' not found; use skill_list to see available skills."
+                                    ),
+                                });
+                            }
+                            self.follow_up_queue.push_back(Message::user(&message));
+                        }
+                        Some(RunCommand::ClearQueues) => {
+                            self.steering.clear();
+                            self.follow_up_queue.clear();
+                        }
+                        _ => {}
                     }
                 }
-                Some(RunCommand::Approve { prompt_id, choice }) => {
-                    self.resolve_approval(&prompt_id, choice);
-                }
-                Some(RunCommand::Answer { prompt_id, answer }) => {
-                    self.resolve_input(&prompt_id, &answer);
-                }
-                Some(RunCommand::FollowUp { message }) => {
-                    let mut skill_misses: Vec<String> = Vec::new();
-                    if let Some(ref sm) = self.skill_manager {
-                        let mut mgr = sm.lock();
-                        let sid = self.session_id.as_deref();
-                        let (_activated, missing) = mgr.activate_mentions_in(sid, &message);
-                        skill_misses = missing;
-                    }
-                    for name in skill_misses {
-                        self.emit(RunEvent::Notice {
-                            code: "skill_not_found".to_string(),
-                            severity: "warning".to_string(),
-                            recoverable: true,
-                            message: format!(
-                                "Skill '{name}' not found; use skill_list to see available skills."
-                            ),
-                        });
-                    }
-                    self.follow_up_queue.push_back(Message::user(&message));
-                }
-                Some(RunCommand::ClearQueues) => {
-                    self.steering.clear();
-                    self.follow_up_queue.clear();
-                }
-                _ => {}
             }
         }
     }

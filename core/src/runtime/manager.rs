@@ -36,6 +36,7 @@ use crate::runtime::intent::UserIntent;
 use crate::runtime::run::{Run, ScopedToolFactory, default_runs_dir};
 use crate::runtime::state::RunState;
 use crate::runtime::steering::{SteerAcceptError, SteeringController};
+use crate::runtime::supervisor::ProcessSupervisor;
 use crate::session::SessionManager;
 use crate::types::{ImageAttachment, Message};
 
@@ -158,6 +159,9 @@ pub struct RunHandle {
     /// hot-path checks in collect_stream() and ToolOrchestrator respond
     /// without waiting for the next poll_commands() turn boundary.
     pub(crate) cancel_token: CancellationToken,
+    /// Shared ProcessSupervisor for this Run so cancellation and app exit can
+    /// synchronously kill active child process groups (shell/script/REPL).
+    pub(crate) supervisor: Arc<parking_lot::Mutex<ProcessSupervisor>>,
     /// Wakeable mailbox used to interrupt a turn without ending the Run.
     pub(crate) steering: SteeringController,
     /// Shared context snapshot (refreshed by the Run at turn boundaries).
@@ -653,9 +657,11 @@ impl RunManager {
         // it in the RunHandle for direct (non-command-channel) resolution.
         let approval_resolver = run.approval_resolver().clone();
         let input_resolver = run.input_resolver().clone();
-        // Clone the cancel token so cancel_run() can trigger immediate
-        // cancellation without waiting for the next poll_commands() cycle.
+        // Clone the cancel token and process supervisor so cancel_run() / shutdown_all()
+        // can stop in-flight work and kill child process groups immediately without
+        // waiting for the next poll_commands() cycle.
         let cancel_token = run.cancel_token();
+        let supervisor = run.supervisor();
         let steering = run.steering_controller();
 
         let writer_run_id = run_id.clone();
@@ -928,6 +934,7 @@ impl RunManager {
             approval_resolver,
             input_resolver,
             cancel_token,
+            supervisor,
             steering,
             context_snapshot,
             usage_snapshot,
@@ -1032,32 +1039,98 @@ impl RunManager {
 
     /// Cancel a specific Run.
     ///
-    /// **Two-phase cancellation**: (1) the CancellationToken is cancelled
-    /// immediately, so hot-path checks in collect_stream() and
-    /// ToolOrchestrator bail out on the next iteration/boundary without
-    /// waiting for poll_commands() to drain the command channel. (2) the
-    /// RunCommand::Cancel is queued so that poll_commands() still performs
-    /// the proper state transition to RunCancelled and cleanup on the next
-    /// turn boundary.
+    /// **Two-phase cancellation**: (1) the CancellationToken is cancelled and
+    /// all supervised child process groups are killed synchronously, so hot-path
+    /// checks in `collect_stream()`, `ToolOrchestrator`, and active shell/script/REPL
+    /// processes terminate immediately without waiting for `poll_commands()`.
+    /// (2) `RunCommand::Cancel` is queued so the Run transitions cleanly to
+    /// `RunCancelled` and runs cleanup.
     pub async fn cancel_run(&self, run_id: &str) -> Result<()> {
         let runs = self.runs.lock().await;
         let handle = runs
             .get(run_id)
             .with_context(|| format!("run '{run_id}' not found"))?;
-        // Fast path: set the token immediately so in-flight work stops now.
+        // Fast path: set the token and kill active child process groups synchronously.
         handle.cancel_token.cancel();
+        handle.supervisor.lock().kill_all();
+        if handle.is_done() {
+            return Ok(());
+        }
         // Slow path: queue the command for proper state transition.
         handle.command(RunCommand::Cancel)
     }
 
-    /// Cancel all active Runs (used on app shutdown).
+    /// Cancel all active (non-terminal) Runs belonging to `session_id`.
+    ///
+    /// Used when a UI session aborts before `run_id` has been populated (e.g.
+    /// clicking Stop / pressing Esc immediately after sending) so parallel Runs
+    /// in other sessions are never disturbed.
+    pub async fn cancel_runs_for_session(&self, session_id: &str) -> usize {
+        let runs = self.runs.lock().await;
+        let mut cancelled = 0usize;
+        for handle in runs.values() {
+            if handle.session_id.as_deref() == Some(session_id) && !handle.is_done() {
+                handle.cancel_token.cancel();
+                handle.supervisor.lock().kill_all();
+                let _ = handle.command(RunCommand::Cancel);
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
+    /// Cancel all active Runs (used on unscoped abort or app shutdown).
     pub async fn cancel_all(&self) {
         let runs = self.runs.lock().await;
         for handle in runs.values() {
-            // Fast path: cancel the token immediately.
+            // Fast path: cancel the token and kill child process groups immediately.
             handle.cancel_token.cancel();
+            handle.supervisor.lock().kill_all();
             // Slow path: queue the command for state transition.
             let _ = handle.command(RunCommand::Cancel);
+        }
+    }
+
+    /// Gracefully cancel and tear down all active Runs on application exit.
+    ///
+    /// Cancels all tokens, kills all supervised process groups synchronously,
+    /// allows up to 1 second total for active Run tasks to unwind cleanly (dropping
+    /// in-flight tool/MCP futures), then aborts any remaining tasks and runs a
+    /// final process-group cleanup sweep.
+    pub async fn shutdown_all(&self) {
+        let (handles, supervisors): (
+            Vec<JoinHandle<()>>,
+            Vec<Arc<parking_lot::Mutex<ProcessSupervisor>>>,
+        ) = {
+            let mut runs = self.runs.lock().await;
+            let mut join_handles = Vec::new();
+            let mut sups = Vec::new();
+            for handle in runs.values_mut() {
+                handle.cancel_token.cancel();
+                handle.supervisor.lock().kill_all();
+                let _ = handle.command(RunCommand::Cancel);
+                sups.push(handle.supervisor.clone());
+                if let Some(jh) = handle.join_handle.take() {
+                    join_handles.push(jh);
+                }
+            }
+            (join_handles, sups)
+        };
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        for mut jh in handles {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                jh.abort();
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut jh).await.is_err() {
+                jh.abort();
+            }
+        }
+
+        for sup in supervisors {
+            sup.lock().kill_all();
         }
     }
 
@@ -1405,11 +1478,20 @@ default = {{ model_id = "mock", max_context_tokens = 100000 }}
             r#"{"goal":"test","decisions":[],"files":{},"errors_open":[],"facts":[],"notes":[]}"#;
         let mock = start_mock_server(MockScript {
             steps: vec![
+                // 1. Fast LLM summary response for first_run's `maybe_compact`.
                 MockStep::Text {
                     text: summary_json.into(),
                     cache_hit: 0,
                     cache_miss: 0,
                 },
+                // 2. Hold first_run's model turn open so the test deterministically
+                //    observes the live (pre-terminal) compaction checkpoint before
+                //    cancelling first_run.
+                MockStep::DelayedText {
+                    text: "done".into(),
+                    delay_ms: 5_000,
+                },
+                // 3. Fast completion for second_run after resuming the compacted window.
                 MockStep::Text {
                     text: "done".into(),
                     cache_hit: 0,
@@ -1895,6 +1977,49 @@ default = {{ model_id = "mock", max_context_tokens = 100000 }}
         manager.cancel_all().await;
         // After cancel_all, runs are still tracked (they transition to Cancelled)
         // but they should eventually be done.
+    }
+
+    #[tokio::test]
+    async fn cancel_runs_for_session_only_cancels_matching_session() {
+        let brain = Brain::from_config(test_config()).unwrap();
+        let manager = RunManager::new(brain);
+
+        let id1 = manager
+            .create_run("task 1", Some("sess-a".into()), vec![])
+            .await
+            .unwrap();
+        let id2 = manager
+            .create_run("task 2", Some("sess-b".into()), vec![])
+            .await
+            .unwrap();
+
+        let mut rx1 = manager.subscribe(&id1.run_id).await.unwrap();
+        let cancelled = manager.cancel_runs_for_session("sess-a").await;
+        assert_eq!(cancelled, 1);
+
+        // sess-a should transition to Cancelled even before Start is ever sent.
+        let mut saw_cancelled = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(env)) =
+                tokio::time::timeout(std::time::Duration::from_millis(200), rx1.recv()).await
+            {
+                if matches!(env.event, RunEvent::RunCancelled { .. }) {
+                    saw_cancelled = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_cancelled, "sess-a run should emit RunCancelled");
+
+        // sess-b must still be untouched in Created state.
+        assert_eq!(
+            manager.run_state(&id2.run_id).await.unwrap(),
+            RunState::Created
+        );
+
+        // Clean up remaining run cleanly via shutdown_all.
+        manager.shutdown_all().await;
     }
 
     #[tokio::test]

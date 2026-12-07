@@ -633,6 +633,12 @@ impl Run {
         &self.input_resolver
     }
 
+    /// Access the shared ProcessSupervisor so RunManager can synchronously kill
+    /// active child process groups on cancellation or application shutdown.
+    pub fn supervisor(&self) -> Arc<Mutex<ProcessSupervisor>> {
+        self.supervisor.clone()
+    }
+
     // ── State machine helpers ─────────────────────────────────────
 
     fn transition(&mut self, to: RunState) {

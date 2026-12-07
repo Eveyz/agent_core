@@ -7,6 +7,7 @@
 //! The `Mcp-Session-Id` header (if returned) is captured and reused.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -15,21 +16,27 @@ use tokio::sync::Mutex;
 
 use super::protocol::{JsonRpcRequest, JsonRpcResponse};
 
-/// Build a reqwest client with optional default headers (e.g. Authorization).
+const MCP_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MCP_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Build a reqwest client with bounded timeouts and optional default headers
+/// (e.g. Authorization) so hung remote MCP endpoints cannot block forever.
 pub(crate) fn client_with_headers(headers: &HashMap<String, String>) -> Result<reqwest::Client> {
-    if headers.is_empty() {
-        return Ok(reqwest::Client::new());
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(MCP_HTTP_CONNECT_TIMEOUT)
+        .timeout(MCP_HTTP_REQUEST_TIMEOUT);
+    if !headers.is_empty() {
+        let mut map = HeaderMap::new();
+        for (k, v) in headers {
+            let name = HeaderName::try_from(k.as_str())
+                .with_context(|| format!("Invalid MCP header name: {k}"))?;
+            let value = HeaderValue::try_from(v.as_str())
+                .with_context(|| format!("Invalid MCP header value for {k}"))?;
+            map.insert(name, value);
+        }
+        builder = builder.default_headers(map);
     }
-    let mut map = HeaderMap::new();
-    for (k, v) in headers {
-        let name = HeaderName::try_from(k.as_str())
-            .with_context(|| format!("Invalid MCP header name: {k}"))?;
-        let value = HeaderValue::try_from(v.as_str())
-            .with_context(|| format!("Invalid MCP header value for {k}"))?;
-        map.insert(name, value);
-    }
-    reqwest::Client::builder()
-        .default_headers(map)
+    builder
         .build()
         .context("Failed to build MCP HTTP client")
 }

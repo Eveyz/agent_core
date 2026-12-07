@@ -169,7 +169,7 @@ impl Language {
 
 enum SessionBackend {
     Supervised { child_id: String },
-    Direct { child: Child },
+    Direct { child: Child, pgid: Option<i32> },
 }
 
 struct ReplSession {
@@ -182,6 +182,45 @@ struct ReplSession {
     requested_interpreter: Option<String>,
     spawned_at: Instant,
     pid: Option<u32>,
+}
+
+impl ReplSession {
+    fn is_alive(&mut self, supervisor: Option<&Arc<ParkingMutex<ProcessSupervisor>>>) -> bool {
+        match self.backend {
+            SessionBackend::Supervised { ref child_id } => {
+                let Some(sup) = supervisor else {
+                    return false;
+                };
+                let mut guard = sup.lock();
+                guard
+                    .get_child(child_id)
+                    .is_some_and(|c| !c.try_is_exited())
+            }
+            SessionBackend::Direct { ref mut child, .. } => {
+                matches!(child.try_wait(), Ok(None))
+            }
+        }
+    }
+}
+
+impl Drop for ReplSession {
+    fn drop(&mut self) {
+        if let SessionBackend::Direct {
+            ref mut child,
+            pgid,
+        } = self.backend
+        {
+            #[cfg(unix)]
+            if let Some(pgid) = pgid {
+                // SAFETY: direct REPL was spawned with `process_group(0)`.
+                unsafe {
+                    libc::killpg(pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.start_kill();
+            let _ = child.try_wait();
+        }
+    }
 }
 
 /// Stateful Python/Node REPL tool.
@@ -346,17 +385,20 @@ impl Tool for ReplTool {
 
 impl ReplTool {
     async fn status(&self, language: Language) -> Result<String> {
-        let sessions = self.sessions.lock().await;
-        match sessions.get(&language) {
-            Some(s) => Ok(format!(
-                "language={} alive=true interpreter={} pid={} uptime_secs={}",
-                language.as_str(),
-                s.interpreter,
-                s.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
-                s.spawned_at.elapsed().as_secs()
-            )),
-            None => Ok(format!("language={} alive=false", language.as_str())),
+        let mut sessions = self.sessions.lock().await;
+        if let Some(s) = sessions.get_mut(&language) {
+            if s.is_alive(self.supervisor.as_ref()) {
+                return Ok(format!(
+                    "language={} alive=true interpreter={} pid={} uptime_secs={}",
+                    language.as_str(),
+                    s.interpreter,
+                    s.pid.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+                    s.spawned_at.elapsed().as_secs()
+                ));
+            }
+            sessions.remove(&language);
         }
+        Ok(format!("language={} alive=false", language.as_str()))
     }
 
     async fn reset(&self, language: Language) -> Result<String> {
@@ -372,31 +414,35 @@ impl ReplTool {
         timeout_secs: u64,
         on_update: Option<ToolUpdateFn>,
     ) -> Result<String> {
-        // Fast path: reuse an already-running session matching the requested interpreter
-        // without spawning an external `--version` probe.
+        // Fast path: reuse an already-running, STILL-ALIVE session matching the
+        // requested interpreter without spawning an external `--version` probe.
+        // Dead entries (e.g. killed by supervisor.kill_all() on user steer) are
+        // evicted immediately so exec() transparently respawns a clean session.
         let reuse_existing = {
-            let sessions = self.sessions.lock().await;
-            sessions
-                .get(&language)
-                .is_some_and(|s| s.requested_interpreter.as_deref() == interpreter)
+            let mut sessions = self.sessions.lock().await;
+            let alive = sessions
+                .get_mut(&language)
+                .is_some_and(|s| s.is_alive(self.supervisor.as_ref()));
+            if !alive {
+                sessions.remove(&language);
+                false
+            } else {
+                sessions
+                    .get(&language)
+                    .is_some_and(|s| s.requested_interpreter.as_deref() == interpreter)
+            }
         };
 
         if !reuse_existing {
             let cwd = self.working_dir();
-            let interp_owned = interpreter.map(str::to_string);
-            let resolved = tokio::task::spawn_blocking(move || {
-                resolve_interpreter(&cwd, language, interp_owned.as_deref())
-            })
-            .await
-            .context("resolve_interpreter task failed")??;
+            let resolved = resolve_interpreter_async(&cwd, language, interpreter).await?;
 
-            // Ensure session exists and matches the resolved interpreter.
+            // Ensure session exists, is alive, and matches the resolved interpreter.
             let needs_spawn = {
-                let sessions = self.sessions.lock().await;
-                match sessions.get(&language) {
+                let mut sessions = self.sessions.lock().await;
+                match sessions.get_mut(&language) {
                     None => true,
-                    Some(s) if s.interpreter != resolved => true,
-                    Some(_) => false,
+                    Some(s) => !s.is_alive(self.supervisor.as_ref()) || s.interpreter != resolved,
                 }
             };
             if needs_spawn {
@@ -444,20 +490,26 @@ impl ReplTool {
     async fn kill_session(&self, language: Language) -> Result<()> {
         let mut sessions = self.sessions.lock().await;
         if let Some(mut session) = sessions.remove(&language) {
-            match session.backend {
+            match &mut session.backend {
                 SessionBackend::Supervised { child_id } => {
                     if let Some(ref sup) = self.supervisor {
                         let mut supervisor = sup.lock();
-                        let _ = supervisor.kill(&child_id);
+                        let _ = supervisor.kill(child_id);
                     }
                 }
-                SessionBackend::Direct { ref mut child } => {
+                SessionBackend::Direct { child, pgid } => {
+                    #[cfg(unix)]
+                    if let Some(pgid) = *pgid {
+                        // SAFETY: direct REPL was spawned with `process_group(0)`.
+                        unsafe {
+                            libc::killpg(pgid, libc::SIGKILL);
+                        }
+                    }
                     let _ = child.start_kill();
                     let _ = child.try_wait();
                 }
             }
-            drop(session.stdin);
-            drop(session.stdout);
+            drop(session);
         }
         Ok(())
     }
@@ -522,10 +574,16 @@ impl ReplTool {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("{interpreter} not found or failed to start"))?;
+        #[cfg(unix)]
+        let pgid = child.id().map(|p| p as i32);
+        #[cfg(not(unix))]
+        let pgid: Option<i32> = None;
 
         let stdin = child
             .stdin
@@ -549,7 +607,7 @@ impl ReplTool {
         let pid = child.id();
 
         Ok(ReplSession {
-            backend: SessionBackend::Direct { child },
+            backend: SessionBackend::Direct { child, pgid },
             stdin,
             stdout: BufReader::new(stdout),
             interpreter: interpreter.to_string(),
@@ -641,15 +699,37 @@ fn bootstrap_args(language: Language) -> Vec<String> {
     }
 }
 
-/// Resolve the interpreter binary path.
-///
-/// - If `interpreter` looks like a filesystem path (absolute, relative `./…`,
-///   or contains a separator): resolve against `working_dir` if needed and
-///   require the file to exist.
-/// - If `interpreter` is a bare name (`python3`, `node`): use it as a PATH
-///   program (same as default lookup).
-/// - If omitted: fall back to PATH (`python3`/`python` or `node`).
-fn resolve_interpreter(
+const INTERPRETER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn probe_binary_version(program: &str) -> bool {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    match tokio::time::timeout(INTERPRETER_PROBE_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => status.success(),
+        _ => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::killpg(pid as i32, libc::SIGKILL);
+                }
+            }
+            let _ = child.start_kill();
+            false
+        }
+    }
+}
+
+/// Async, cancellable, timeout-bounded interpreter resolution.
+async fn resolve_interpreter_async(
     working_dir: &str,
     language: Language,
     interpreter: Option<&str>,
@@ -688,26 +768,31 @@ fn resolve_interpreter(
             raw.to_string()
         };
 
-        let status = std::process::Command::new(&program)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        if !matches!(status, Ok(s) if s.success()) {
-            bail!("interpreter is not runnable: {program} (`--version` failed)");
+        if !probe_binary_version(&program).await {
+            bail!("interpreter is not runnable: {program} (`--version` failed or timed out)");
         }
         return Ok(program);
     }
 
     match language {
-        Language::Python => resolve_binary(&["python3", "python"]).context(
-            "python3/python not found on PATH (pass interpreter= to a venv/conda/uv python)",
-        ),
-        Language::Node => resolve_binary(&["node"])
-            .context("node not found on PATH (pass interpreter= to a specific node binary)"),
+        Language::Python => {
+            for name in ["python3", "python"] {
+                if probe_binary_version(name).await {
+                    return Ok(name.to_string());
+                }
+            }
+            bail!("python3/python not found on PATH (pass interpreter= to a venv/conda/uv python)")
+        }
+        Language::Node => {
+            if probe_binary_version("node").await {
+                return Ok("node".to_string());
+            }
+            bail!("node not found on PATH (pass interpreter= to a specific node binary)")
+        }
     }
 }
 
+#[cfg(test)]
 fn resolve_binary(candidates: &[&str]) -> Option<String> {
     for name in candidates {
         let status = std::process::Command::new(name)

@@ -85,6 +85,9 @@ impl Run {
 
         // Stage: Compact (on-demand only — avoid per-turn cache invalidation)
         self.maybe_compact().await;
+        if self.cancel.is_cancelled() {
+            return Err(RunError::Cancelled);
+        }
 
         // Stage: Model
         tracing::info!("TURN: calling model_turn");
@@ -797,7 +800,14 @@ impl Run {
                     }
                     let msg = e.to_string();
                     self.recovery_ctx.record_error(&msg);
-                    match self.try_recover(&msg).await {
+                    let recovery = self.try_recover(&msg).await;
+                    if self.cancel.is_cancelled() {
+                        return Err(ModelTurnFailure::Cancelled);
+                    }
+                    if turn_cancel.is_cancelled() {
+                        return Err(ModelTurnFailure::Interrupted(checkpoint.lock().clone()));
+                    }
+                    match recovery {
                         RecoveryOutcome::Retry => {
                             tracing::info!("recovery engine retrying after stream errors");
                             continue;

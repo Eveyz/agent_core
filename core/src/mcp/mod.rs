@@ -384,11 +384,13 @@ impl McpClientManager {
         self.connections.keys().map(|s| s.as_str()).collect()
     }
 
-    /// Shut down all connections.
+    /// Shut down all connections, continuing even if one server reports an error.
     pub async fn shutdown_all(&mut self) -> Result<()> {
         for (name, conn) in self.connections.drain() {
             tracing::info!(server = %name, "shutting down MCP server");
-            transport_shutdown(conn.transport).await?;
+            if let Err(e) = transport_shutdown(conn.transport).await {
+                tracing::warn!(server = %name, error = %e, "MCP server shutdown error");
+            }
         }
         Ok(())
     }

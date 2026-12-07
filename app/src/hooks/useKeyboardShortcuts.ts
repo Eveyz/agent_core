@@ -18,7 +18,9 @@ export function useKeyboardShortcuts({ isProcessing, runId, sessionId }: UseKeyb
       if (e.key === 'Escape') {
         e.preventDefault();
         dispatch(agentAborted({ sessionId }));
-        invoke('abort_agent', { runId }).catch((err) => console.error('Failed to abort agent:', err));
+        invoke('abort_agent', { runId, sessionId }).catch((err) =>
+          console.error('Failed to abort agent:', err)
+        );
       }
     };
     document.addEventListener('keydown', handler);

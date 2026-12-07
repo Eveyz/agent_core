@@ -7,7 +7,38 @@ use std::sync::Arc;
 use super::{Tool, ToolUpdateFn};
 use crate::runtime::ProcessSupervisor;
 use crate::runtime::platform_shell::{self, shell_command};
+use crate::runtime::supervisor::SupervisedChildGuard;
 use crate::types::EventSender;
+
+/// RAII process-group kill guard for the legacy (unsupervised) shell path.
+/// Ensures that if the tool future is dropped mid-execution (e.g. via
+/// `tokio::select!` cancellation), grandchildren in the spawned process group
+/// are killed immediately instead of becoming orphans.
+struct LegacyPgidGuard {
+    pid: Option<u32>,
+}
+
+impl LegacyPgidGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for LegacyPgidGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid.take() {
+            // SAFETY: legacy child was spawned with `process_group(0)` so pgid == pid.
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
 
 /// Shell tool with optional process supervision.
 ///
@@ -168,6 +199,8 @@ impl ShellTool {
             let mut supervisor = sup.lock();
             supervisor.spawn_shell(command, working_dir)?
         };
+        // Ensure dropping this future on cancel immediately kills the process group.
+        let mut child_guard = SupervisedChildGuard::new(sup.clone(), child_id.clone());
 
         let (stdout_handle, stderr_handle, mut wait_handle) = {
             let mut supervisor = sup.lock();
@@ -214,6 +247,7 @@ impl ShellTool {
 
         match timed {
             Ok(exit_code) => {
+                child_guard.disarm();
                 {
                     let mut supervisor = sup.lock();
                     if let Err(e) = supervisor.kill(&child_id) {
@@ -225,6 +259,7 @@ impl ShellTool {
                 Ok(format_shell_output(stdout_str, &stderr_str, exit_code))
             }
             Err(_elapsed) => {
+                child_guard.disarm();
                 {
                     let mut supervisor = sup.lock();
                     if let Err(e) = supervisor.kill(&child_id) {
@@ -270,6 +305,7 @@ impl ShellTool {
         let mut child = cmd.spawn().with_context(|| {
             format!("failed to spawn {} command", platform_shell::shell_label())
         })?;
+        let mut pgid_guard = LegacyPgidGuard::new(child.id());
 
         let stdout_handle = child.stdout.take();
         let stderr_handle = child.stderr.take();
@@ -307,11 +343,13 @@ impl ShellTool {
 
         match timed {
             Ok(exit_code) => {
+                pgid_guard.disarm();
                 let stdout_str = String::from_utf8_lossy(&stdout_acc.lock()).into_owned();
                 let stderr_str = String::from_utf8_lossy(&stderr_acc.lock()).into_owned();
                 Ok(format_shell_output(stdout_str, &stderr_str, exit_code))
             }
             Err(_elapsed) => {
+                pgid_guard.disarm();
                 #[cfg(unix)]
                 if let Some(pid) = child.id() {
                     // SAFETY: child was placed in its own process group (`process_group(0)`).
@@ -720,5 +758,60 @@ mod tests {
             .unwrap();
         assert!(out2.is_empty());
         assert!(t1.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn test_shell_future_drop_kills_grandchild_for_supervised_and_legacy() {
+        for supervised_mode in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let pid_file = dir.path().join("drop_grandchild.pid");
+            let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+            let sup = Arc::new(Mutex::new(ProcessSupervisor::new()));
+            let tool = if supervised_mode {
+                ShellTool::with_supervisor(sup.clone(), None)
+            } else {
+                ShellTool::new()
+            };
+
+            let handle = tokio::spawn(async move {
+                let _ = tool
+                    .execute(json!({ "command": command, "timeout_secs": 30 }))
+                    .await;
+            });
+
+            // Wait until the grandchild PID file appears.
+            let mut pid = None;
+            for _ in 0..80 {
+                if let Ok(s) = std::fs::read_to_string(&pid_file)
+                    && let Ok(p) = s.trim().parse::<libc::pid_t>()
+                {
+                    pid = Some(p);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let pid = pid.expect("grandchild pid should be recorded");
+
+            // Abort the task (simulates tokio::select! cancellation dropping tool future).
+            handle.abort();
+            let _ = handle.await;
+
+            if supervised_mode {
+                assert_eq!(sup.lock().active_count(), 0);
+            }
+            let mut alive = true;
+            for _ in 0..30 {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    alive = false;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(
+                !alive,
+                "grandchild {pid} must be killed immediately on future drop (supervised={supervised_mode})"
+            );
+        }
     }
 }

@@ -5,6 +5,7 @@ use crate::client::OpenAIClient;
 use crate::context::{ContextEngine, usable_input_budget};
 use crate::runtime::FileLedger;
 use crate::types::Message;
+use tokio_util::sync::CancellationToken;
 
 use super::Run;
 
@@ -118,7 +119,30 @@ pub async fn compact_context_now(
     file_ledger: &FileLedger,
     focus: Option<&str>,
 ) -> ManualCompactOutcome {
+    compact_context_now_with_cancel(context, client, file_ledger, focus, None).await
+}
+
+/// Cancellation-aware variant of [`compact_context_now`].
+///
+/// When `cancel` fires during the semantic LLM summary request, compaction aborts
+/// immediately without waiting for the HTTP timeout or falling back to destructive
+/// drop passes.
+pub async fn compact_context_now_with_cancel(
+    context: &mut ContextEngine,
+    client: &OpenAIClient,
+    file_ledger: &FileLedger,
+    focus: Option<&str>,
+    cancel: Option<&CancellationToken>,
+) -> ManualCompactOutcome {
     let tokens_before = context.current_token_count();
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return ManualCompactOutcome {
+            strategy: "cancelled".to_string(),
+            tokens_before,
+            tokens_after: tokens_before,
+            compacted: false,
+        };
+    }
     let max_tokens = client.model.max_context_tokens;
     let max_output = client.model.max_tokens.map(|n| n as usize);
     let usable = usable_input_budget(max_tokens, max_output);
@@ -139,7 +163,23 @@ pub async fn compact_context_now(
             Message::system("You are a precise context summarizer. Output valid JSON only."),
             Message::user(&request.prompt),
         ];
-        if let Ok((result_text, _)) = client.chat_completion(&messages, &[]).await
+        let llm_res = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => {
+                    let tokens_after = context.current_token_count();
+                    return ManualCompactOutcome {
+                        strategy: "cancelled".to_string(),
+                        tokens_before,
+                        tokens_after,
+                        compacted: tokens_after < tokens_before,
+                    };
+                }
+                res = client.chat_completion(&messages, &[]) => res,
+            },
+            None => client.chat_completion(&messages, &[]).await,
+        };
+        if let Ok((result_text, _)) = llm_res
             && let Ok(summary) = parse_turn_summary(&result_text)
         {
             context.apply_summary_with_ledger(request.split_index, &summary, file_ledger);
@@ -151,6 +191,16 @@ pub async fn compact_context_now(
                 compacted: tokens_after < tokens_before,
             };
         }
+    }
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let tokens_after = context.current_token_count();
+        return ManualCompactOutcome {
+            strategy: "cancelled".to_string(),
+            tokens_before,
+            tokens_after,
+            compacted: tokens_after < tokens_before,
+        };
     }
 
     // Fallback: deterministic chunked_drop + ledger preservation, then micro_compact.
@@ -206,8 +256,15 @@ impl Run {
     /// Manual `/compact [focus]` triggered via `UserIntent::Compact`.
     pub(super) async fn manual_compact(&mut self, focus: Option<&str>) -> ManualCompactOutcome {
         let full_len_before = self.full_transcript.len();
-        let outcome = compact_context_now(&mut self.context, &self.client, &self.file_ledger, focus).await;
-        if outcome.compacted {
+        let outcome = compact_context_now_with_cancel(
+            &mut self.context,
+            &self.client,
+            &self.file_ledger,
+            focus,
+            Some(&self.cancel),
+        )
+        .await;
+        if outcome.compacted && !self.cancel.is_cancelled() {
             self.emit_context_compacted(&outcome.strategy, outcome.tokens_before, outcome.tokens_after)
                 .await;
         }
@@ -240,6 +297,9 @@ impl Run {
     /// Compaction mutates only the in-memory model window (`context.messages`).
     /// The full transcript used for UI / SQLite persistence is never touched.
     pub(super) async fn maybe_compact(&mut self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         let full_len_before = self.full_transcript.len();
         let current = self.context.current_token_count();
         let max_tokens = self.client.model.max_context_tokens;
@@ -299,7 +359,12 @@ impl Run {
                 Message::system("You are a precise context summarizer. Output valid JSON only."),
                 Message::user(&request.prompt),
             ];
-            match self.client.chat_completion(&messages, &[]).await {
+            let llm_res = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                res = self.client.chat_completion(&messages, &[]) => res,
+            };
+            match llm_res {
                 Ok((result_text, _)) => match parse_turn_summary(&result_text) {
                     Ok(summary) => {
                         self.context.apply_summary_with_ledger(
@@ -334,6 +399,10 @@ impl Run {
                     tracing::warn!(error = %e, "LLM summary call failed; falling back to chunked_drop");
                 }
             }
+        }
+
+        if self.cancel.is_cancelled() {
+            return;
         }
 
         // Tier 3 (Fallback): Zero-cost chunked_drop preserving FileLedger in RollingSummary.
@@ -383,6 +452,9 @@ impl Run {
     /// is guaranteed to shrink the window even when the LLM call fails or the
     /// estimate underestimated provider tokens. Does not touch `full_transcript`.
     pub(super) async fn force_compact(&mut self, target_ratio: f64) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         let full_len_before = self.full_transcript.len();
         let tokens_before = self.context.current_token_count();
         let max_tokens = self.client.model.max_context_tokens;
@@ -404,7 +476,12 @@ impl Run {
                 Message::system("You are a precise context summarizer. Output valid JSON only."),
                 Message::user(&request.prompt),
             ];
-            if let Ok((result_text, _)) = self.client.chat_completion(&messages, &[]).await
+            let llm_res = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return,
+                res = self.client.chat_completion(&messages, &[]) => res,
+            };
+            if let Ok((result_text, _)) = llm_res
                 && let Ok(summary) = parse_turn_summary(&result_text)
             {
                 self.context.apply_summary_with_ledger(
@@ -420,6 +497,10 @@ impl Run {
                     return;
                 }
             }
+        }
+
+        if self.cancel.is_cancelled() {
+            return;
         }
 
         // 3. Fallback: chunked_drop_to_target so we always make real progress.
@@ -734,5 +815,61 @@ mod tests {
         let res = engine.trim_to_fit_with_budget(usable);
         assert!(res.stages_ran.contains(&"dedupCompact"), "stages={:?}", res.stages_ran);
         assert!(res.tokens_after < before);
+    }
+
+    #[tokio::test]
+    async fn compact_context_now_with_cancel_aborts_slow_llm_call_immediately() {
+        use crate::eval::mock_llm::{MockScript, MockStep, start_mock_server};
+
+        let mock = start_mock_server(MockScript {
+            steps: vec![MockStep::DelayedText {
+                text: r#"{"decisions":[],"facts":[]}"#.into(),
+                delay_ms: 10_000,
+            }],
+        })
+        .await
+        .unwrap();
+
+        let model = crate::config::ModelConfig {
+            name: "mock".into(),
+            model_id: "mock".into(),
+            base_url: mock.base_url.clone(),
+            api_key: "test".into(),
+            max_context_tokens: 10_000,
+            ..Default::default()
+        };
+        let client = OpenAIClient::new(model);
+        let mut engine = ContextEngine::new("id", 10_000);
+        for i in 0..8 {
+            engine.add(Message::user(&format!("turn {i} {}", "payload ".repeat(60))));
+            engine.add(Message::assistant(&format!("reply {i} {}", "detail ".repeat(60))));
+        }
+        let len_before = engine.len();
+        let ledger = FileLedger::new();
+        let token = CancellationToken::new();
+        let trigger = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let outcome =
+            compact_context_now_with_cancel(&mut engine, &client, &ledger, None, Some(&token))
+                .await;
+        let elapsed = start.elapsed();
+
+        assert_eq!(outcome.strategy, "cancelled");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "compaction should cancel immediately, took {:?}",
+            elapsed
+        );
+        assert_eq!(
+            engine.len(),
+            len_before,
+            "cancelled compaction must not run destructive fallback drops"
+        );
+        mock.shutdown().await;
     }
 }

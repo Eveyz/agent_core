@@ -303,7 +303,9 @@ function App() {
   const handleAbort = useCallback(() => {
     if (!activeSessionId) return;
     dispatch(agentAborted({ sessionId: activeSessionId }));
-    invoke('abort_agent', { runId }).catch((e) => console.error('Failed to abort agent:', e));
+    invoke('abort_agent', { runId, sessionId: activeSessionId }).catch((e) =>
+      console.error('Failed to abort agent:', e)
+    );
   }, [dispatch, runId, activeSessionId]);
 
   const handleSteer = useCallback(async (message: string) => {
