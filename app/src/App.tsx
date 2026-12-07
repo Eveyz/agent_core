@@ -24,7 +24,7 @@ import {
   goalCleared,
   plansHydrated,
 } from './features/chat/chatSlice';
-import { openSettings, fetchConfig } from './features/settings/settingsSlice';
+import { openSettings, fetchConfig, setAppearance, setThemePreset } from './features/settings/settingsSlice';
 import { fetchAgents } from './features/agents/agentSlice';
 import {
   fetchProjects,
@@ -114,6 +114,7 @@ function App() {
   const isResuming = useSelector(selectIsResumingActive);
   const defaultModel = useSelector((state: RootState) => state.settings.config?.default_model || '');
   const appearance = useSelector((state: RootState) => state.settings.appearance);
+  const themePreset = useSelector((state: RootState) => state.settings.themePreset);
   
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
@@ -163,7 +164,14 @@ function App() {
   usePreviewEvents();
   usePreviewToolHandler();
 
-  useThemeEffect(appearance);
+  const handleExternalThemeSync = useCallback(
+    (next: { appearance?: 'system' | 'dark' | 'light'; themePreset?: 'warm-paper' | 'swiss-hairline' | 'precision-graphite' | 'nordic-mist' }) => {
+      if (next.appearance) dispatch(setAppearance(next.appearance));
+      if (next.themePreset) dispatch(setThemePreset(next.themePreset));
+    },
+    [dispatch],
+  );
+  useThemeEffect(appearance, themePreset, handleExternalThemeSync);
 
   const runId = useSelector((state: RootState) => {
     const sid = state.project.activeSessionId;

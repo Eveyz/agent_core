@@ -239,8 +239,8 @@
 }
 
 .agent-monogram {
-  border: 1px solid color-mix(in oklab, var(--agent-color) 28%, var(--border-color));
-  background: color-mix(in oklab, var(--agent-color) 12%, var(--bg-main));
+  border: 1px solid color-mix(in oklab, var(--agent-color) 25%, var(--border-color));
+  background: color-mix(in oklab, var(--agent-color) 11%, var(--bg-elevated, var(--bg-main)));
   color: color-mix(in oklab, var(--agent-color) 88%, var(--text-main));
 }
 
@@ -489,7 +489,7 @@
   padding: 0 5px;
   border-radius: 999px;
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-ink, var(--text-inverse));
   font-size: 10px;
   font-weight: 600;
   line-height: 17px;

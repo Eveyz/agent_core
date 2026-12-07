@@ -15,6 +15,7 @@
     "general": {
       "application": "Application",
       "appearance": "Appearance",
+      "themeStyle": "Theme Style",
       "language": "Language",
       "showThinking": "Show thinking",
       "showThinkingEnabled": "Show thinking process in the chat timeline",
@@ -26,8 +27,27 @@
       "noConfig": "No configuration loaded.",
       "themes": {
         "system": "System",
+        "systemWithResolved": "System ({{mode}})",
         "dark": "Dark",
         "light": "Light"
+      },
+      "themePresets": {
+        "warmPaper": {
+          "name": "Warm Paper",
+          "description": "Warm alabaster canvas with elevated sheets and terracotta accents"
+        },
+        "swissHairline": {
+          "name": "Swiss Hairline",
+          "description": "Zero-box editorial grid with fine rules and monochrome ink"
+        },
+        "precisionGraphite": {
+          "name": "Precision",
+          "description": "Porcelain & graphite craft with tactile elevation and indigo focus"
+        },
+        "nordicMist": {
+          "name": "Nordic Mist",
+          "description": "Low-fatigue sage canvas with pine accents for long sessions"
+        }
       }
     }
   },

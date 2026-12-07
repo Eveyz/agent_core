@@ -1,5 +1,15 @@
 import { createSlice, createAsyncThunk, PayloadAction } from '@reduxjs/toolkit';
 import { invoke } from '@tauri-apps/api/core';
+import {
+  APPEARANCE_STORAGE_KEY,
+  THEME_PRESET_STORAGE_KEY,
+  loadAppearance,
+  loadThemePreset,
+  normalizeAppearance,
+  normalizeThemePreset,
+  type AppearanceMode,
+  type ThemePresetId,
+} from './themePresets';
 
 export interface ProviderModelEntry {
   model_id: string;
@@ -94,8 +104,12 @@ export interface AppConfig {
 export type AgentTraceMode = 'concise' | 'verbose';
 
 function loadAgentTrace(): AgentTraceMode {
-  const raw = localStorage.getItem('agent_core_agent_trace');
-  return raw === 'verbose' ? 'verbose' : 'concise';
+  try {
+    const raw = localStorage.getItem('agent_core_agent_trace');
+    return raw === 'verbose' ? 'verbose' : 'concise';
+  } catch {
+    return 'concise';
+  }
 }
 
 interface SettingsState {
@@ -105,7 +119,8 @@ interface SettingsState {
   loading: boolean;
   saving: boolean;
   error: string | null;
-  appearance: 'system' | 'dark' | 'light';
+  appearance: AppearanceMode;
+  themePreset: ThemePresetId;
   agentTrace: AgentTraceMode;
 }
 
@@ -116,7 +131,8 @@ const initialState: SettingsState = {
   loading: false,
   saving: false,
   error: null,
-  appearance: (localStorage.getItem('agent_core_appearance') as 'system' | 'dark' | 'light') || 'system',
+  appearance: loadAppearance(),
+  themePreset: loadThemePreset(),
   agentTrace: loadAgentTrace(),
 };
 
@@ -323,9 +339,27 @@ export const settingsSlice = createSlice({
   name: 'settings',
   initialState,
   reducers: {
-    setAppearance: (state, action: PayloadAction<'system' | 'dark' | 'light'>) => {
-      state.appearance = action.payload;
-      localStorage.setItem('agent_core_appearance', action.payload);
+    setAppearance: (state, action: PayloadAction<AppearanceMode>) => {
+      const next = normalizeAppearance(action.payload);
+      state.appearance = next;
+      try {
+        if (next === 'system') {
+          localStorage.removeItem(APPEARANCE_STORAGE_KEY);
+        } else {
+          localStorage.setItem(APPEARANCE_STORAGE_KEY, next);
+        }
+      } catch {
+        // Storage may be unavailable in restricted contexts; keep in-memory state.
+      }
+    },
+    setThemePreset: (state, action: PayloadAction<ThemePresetId>) => {
+      const next = normalizeThemePreset(action.payload);
+      state.themePreset = next;
+      try {
+        localStorage.setItem(THEME_PRESET_STORAGE_KEY, next);
+      } catch {
+        // Storage may be unavailable in restricted contexts; keep in-memory state.
+      }
     },
     setAgentTrace: (state, action: PayloadAction<AgentTraceMode>) => {
       state.agentTrace = action.payload;
@@ -443,5 +477,5 @@ export const settingsSlice = createSlice({
   },
 });
 
-export const { setAppearance, setAgentTrace, openSettings, closeSettings, setActiveTab, upsertProvider, deleteProvider, setDefaultModel, updateProvider, upsertMcpServer, deleteMcpServer, toggleMcpServer } = settingsSlice.actions;
+export const { setAppearance, setThemePreset, setAgentTrace, openSettings, closeSettings, setActiveTab, upsertProvider, deleteProvider, setDefaultModel, updateProvider, upsertMcpServer, deleteMcpServer, toggleMcpServer } = settingsSlice.actions;
 export default settingsSlice.reducer;

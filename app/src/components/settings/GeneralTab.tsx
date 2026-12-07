@@ -1,52 +1,182 @@
+import { useEffect, useState } from 'react';
 import { useSelector, useDispatch } from 'react-redux';
 import { RootState } from '../../store';
 import InfoIcon from 'lucide-react/dist/esm/icons/info.mjs';
-import { setAppearance, setAgentTrace } from '../../features/settings/settingsSlice';
+import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
+import MonitorIcon from 'lucide-react/dist/esm/icons/monitor.mjs';
+import SunIcon from 'lucide-react/dist/esm/icons/sun.mjs';
+import MoonIcon from 'lucide-react/dist/esm/icons/moon.mjs';
+import {
+  setAppearance,
+  setThemePreset,
+  setAgentTrace,
+} from '../../features/settings/settingsSlice';
+import {
+  THEME_PRESETS,
+  type AppearanceMode,
+} from '../../features/settings/themePresets';
 import { useTranslation } from 'react-i18next';
+
+function useSystemPrefersDark(): boolean {
+  const [prefersDark, setPrefersDark] = useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-color-scheme: dark)').matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    setPrefersDark(mq.matches);
+    const handler = (e: MediaQueryListEvent) => setPrefersDark(e.matches);
+    mq.addEventListener('change', handler);
+    return () => mq.removeEventListener('change', handler);
+  }, []);
+
+  return prefersDark;
+}
 
 export default function GeneralTab() {
   const { t, i18n } = useTranslation();
   const config = useSelector((state: RootState) => state.settings.config);
   const appearance = useSelector((state: RootState) => state.settings.appearance);
+  const themePreset = useSelector((state: RootState) => state.settings.themePreset);
   const agentTrace = useSelector((state: RootState) => state.settings.agentTrace);
   const dispatch = useDispatch();
+  const systemPrefersDark = useSystemPrefersDark();
 
-  if (!config) {
-    return (
-      <div className="settings-tab-content">
-        <div className="settings-empty">{t('settings.general.noConfig')}</div>
-      </div>
-    );
-  }
+  const resolvedMode: 'dark' | 'light' =
+    appearance === 'system' ? (systemPrefersDark ? 'dark' : 'light') : appearance;
 
   const handleLanguageChange = (lang: string) => {
     i18n.changeLanguage(lang);
-    localStorage.setItem('agent_core_language', lang);
+    try {
+      localStorage.setItem('agent_core_language', lang);
+    } catch {
+      // ignore storage failure
+    }
   };
 
-  const totalModels = Object.values(config.providers).reduce(
-    (sum, p) => sum + Object.keys(p.models).length,
-    0
-  );
+  const totalModels = config
+    ? Object.values(config.providers).reduce(
+        (sum, p) => sum + Object.keys(p.models).length,
+        0,
+      )
+    : 0;
+
+  const appearanceOptions: Array<{
+    value: AppearanceMode;
+    label: string;
+    icon: typeof MonitorIcon;
+  }> = [
+    {
+      value: 'system',
+      label: t('settings.general.themes.systemWithResolved', {
+        mode: t(systemPrefersDark ? 'settings.general.themes.dark' : 'settings.general.themes.light'),
+      }),
+      icon: MonitorIcon,
+    },
+    { value: 'light', label: t('settings.general.themes.light'), icon: SunIcon },
+    { value: 'dark', label: t('settings.general.themes.dark'), icon: MoonIcon },
+  ];
 
   return (
     <div className="settings-tab-content">
       <div className="settings-section">
         <h3 className="settings-section-title">{t('settings.general.application')}</h3>
-        
-        <div className="settings-field">
+
+        <div className="settings-field settings-field-top">
           <label className="settings-label">{t('settings.general.appearance')}</label>
-          <div className="settings-value">
-            <select
-              className="settings-input"
-              style={{ width: '150px' }}
-              value={appearance}
-              onChange={(e) => dispatch(setAppearance(e.target.value as 'system' | 'dark' | 'light'))}
-            >
-              <option value="system">{t('settings.general.themes.system')}</option>
-              <option value="dark">{t('settings.general.themes.dark')}</option>
-              <option value="light">{t('settings.general.themes.light')}</option>
-            </select>
+          <div
+            className="settings-segmented"
+            role="radiogroup"
+            aria-label={t('settings.general.appearance')}
+          >
+            {appearanceOptions.map(({ value, label, icon: Icon }) => {
+              const active = appearance === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`settings-segmented-btn${active ? ' active' : ''}`}
+                  onClick={() => dispatch(setAppearance(value))}
+                >
+                  <Icon size={13} aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="settings-field settings-field-top">
+          <label className="settings-label">{t('settings.general.themeStyle')}</label>
+          <div
+            className="theme-preset-grid"
+            role="radiogroup"
+            aria-label={t('settings.general.themeStyle')}
+          >
+            {THEME_PRESETS.map((preset) => {
+              const active = themePreset === preset.id;
+              const palette = preset.swatches[resolvedMode];
+              const isHairline = preset.id === 'swiss-hairline';
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`theme-preset-card${active ? ' active' : ''}`}
+                  onClick={() => dispatch(setThemePreset(preset.id))}
+                >
+                  <span
+                    className={`theme-preset-preview${isHairline ? ' is-hairline' : ''}`}
+                    style={{ background: palette.canvas }}
+                    aria-hidden="true"
+                  >
+                    <span
+                      className="theme-preset-preview-sidebar"
+                      style={{ background: palette.sidebar }}
+                    />
+                    <span className="theme-preset-preview-main">
+                      <span
+                        className="theme-preset-preview-bar"
+                        style={{ background: palette.accent }}
+                      />
+                      <span className="theme-preset-preview-cards">
+                        <span
+                          className="theme-preset-preview-card"
+                          style={{ background: palette.surface }}
+                        />
+                        <span
+                          className="theme-preset-preview-card"
+                          style={{ background: palette.surface }}
+                        />
+                      </span>
+                    </span>
+                  </span>
+
+                  <span className="theme-preset-info">
+                    <span className="theme-preset-header">
+                      <span className="theme-preset-name">{t(preset.nameKey)}</span>
+                      {active ? (
+                        <span className="theme-preset-check" aria-hidden="true">
+                          <CheckIcon size={11} strokeWidth={2.8} />
+                        </span>
+                      ) : (
+                        <span className="theme-preset-dots" aria-hidden="true">
+                          <span style={{ background: palette.canvas }} />
+                          <span style={{ background: palette.accent }} />
+                        </span>
+                      )}
+                    </span>
+                    <span className="theme-preset-desc">{t(preset.descriptionKey)}</span>
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -82,23 +212,31 @@ export default function GeneralTab() {
           </div>
         </div>
 
-        <div className="settings-field">
-          <label className="settings-label">{t('settings.general.defaultModel')}</label>
-          <div className="settings-value">{config.default_model}</div>
-        </div>
+        {config ? (
+          <>
+            <div className="settings-field">
+              <label className="settings-label">{t('settings.general.defaultModel')}</label>
+              <div className="settings-value">{config.default_model}</div>
+            </div>
 
-        <div className="settings-field">
-          <label className="settings-label">{t('settings.general.availableModels')}</label>
-          <div className="settings-value">
-            {t('settings.general.modelsConfigured', { count: totalModels })}
-          </div>
-        </div>
+            <div className="settings-field">
+              <label className="settings-label">{t('settings.general.availableModels')}</label>
+              <div className="settings-value">
+                {t('settings.general.modelsConfigured', { count: totalModels })}
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="settings-empty">{t('settings.general.noConfig')}</div>
+        )}
       </div>
 
-      <div className="settings-info-box">
-        <InfoIcon size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-        <span>{t('settings.general.tip')}</span>
-      </div>
+      {config && (
+        <div className="settings-info-box">
+          <InfoIcon size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <span>{t('settings.general.tip')}</span>
+        </div>
+      )}
     </div>
   );
 }

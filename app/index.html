@@ -4,6 +4,24 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="/agverse-icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var preset = localStorage.getItem('agent_core_theme_preset') || 'warm-paper';
+        var validPresets = { 'warm-paper': 1, 'swiss-hairline': 1, 'precision-graphite': 1, 'nordic-mist': 1 };
+        document.documentElement.setAttribute('data-theme-preset', validPresets[preset] ? preset : 'warm-paper');
+        var appearance = localStorage.getItem('agent_core_appearance');
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (appearance === 'light' || appearance === 'dark') {
+          if (meta) meta.setAttribute('content', appearance);
+          document.documentElement.setAttribute('data-theme', appearance);
+        } else {
+          if (meta) meta.setAttribute('content', 'light dark');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          document.documentElement.setAttribute('data-theme', prefersDark ? 'dark' : 'light');
+        }
+      } catch (_) {}
+    </script>
     <title>Agverse</title>
   </head>
 

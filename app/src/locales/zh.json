@@ -14,7 +14,8 @@
     "error": "加载配置失败: {{error}}",
     "general": {
       "application": "应用程序",
-      "appearance": "主题外观",
+      "appearance": "深浅模式",
+      "themeStyle": "主题风格",
       "language": "语言",
       "showThinking": "显示思考过程",
       "showThinkingEnabled": "在对话时间线中显示思考过程",
@@ -26,8 +27,27 @@
       "noConfig": "未加载任何配置。",
       "themes": {
         "system": "跟随系统",
+        "systemWithResolved": "跟随系统 ({{mode}})",
         "dark": "深色",
         "light": "浅色"
+      },
+      "themePresets": {
+        "warmPaper": {
+          "name": "暖纸工艺",
+          "description": "暖米纸画布 + 纯白浮卡 + 陶土红点缀"
+        },
+        "swissHairline": {
+          "name": "瑞士无框",
+          "description": "彻底去灰框，细发丝线与纯黑白排版"
+        },
+        "precisionGraphite": {
+          "name": "精密工程师",
+          "description": "冷瓷底 + 立体键帽卡 + 靛蓝焦点"
+        },
+        "nordicMist": {
+          "name": "北欧雾青",
+          "description": "低疲劳雾青纸面 + 深松绿，适合久看"
+        }
       }
     }
   },

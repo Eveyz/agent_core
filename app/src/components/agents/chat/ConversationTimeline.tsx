@@ -181,21 +181,28 @@ export function ConversationTimeline({
           <div className="agent-empty-meta">
             {memberCount > 1 ? (
               channelMembers.map((member) => (
-                <span className="agent-empty-chip" key={member.id}>
+                <span className="agent-empty-member" key={member.id}>
                   <AgentMonogram name={member.name} color={member.color} size="xs" />
                   <span>{member.name}</span>
                 </span>
               ))
             ) : (
               <>
-                <span className="agent-empty-chip mono">
+                <span className="agent-empty-spec-model">
                   {shortModelLabel(agentModel)}
                 </span>
-                <span className="agent-empty-chip">
+                <span className="agent-empty-sep" aria-hidden="true">·</span>
+                <span className="agent-empty-spec-item">
                   {agentToolsCount > 0 ? `${agentToolsCount} tools` : "All tools"}
                 </span>
                 {agentMemoryEnabled && (
-                  <span className="agent-empty-chip">Memory on</span>
+                  <>
+                    <span className="agent-empty-sep" aria-hidden="true">·</span>
+                    <span className="agent-empty-spec-item agent-empty-spec-status">
+                      <span className="agent-empty-status-dot" aria-hidden="true" />
+                      <span>Memory on</span>
+                    </span>
+                  </>
                 )}
               </>
             )}
@@ -210,8 +217,11 @@ export function ConversationTimeline({
                     onSetInput("Split the current task across the team, note key decisions on the board, and get started.")
                   }
                 >
-                  <span className="agent-starter-title">Coordinate & divide work</span>
-                  <span className="agent-starter-hint">Assign roles, update the room board, and begin</span>
+                  <span className="agent-starter-copy">
+                    <span className="agent-starter-title">Coordinate & divide work</span>
+                    <span className="agent-starter-hint">Assign roles, update the room board, and begin</span>
+                  </span>
+                  <span className="agent-starter-arrow" aria-hidden="true">↗</span>
                 </button>
                 <button
                   type="button"
@@ -219,8 +229,11 @@ export function ConversationTimeline({
                     onSetInput("Review our current approach together and call out any risks or blind spots.")
                   }
                 >
-                  <span className="agent-starter-title">Review & critique</span>
-                  <span className="agent-starter-hint">Get independent perspectives from each member</span>
+                  <span className="agent-starter-copy">
+                    <span className="agent-starter-title">Review & critique</span>
+                    <span className="agent-starter-hint">Get independent perspectives from each member</span>
+                  </span>
+                  <span className="agent-starter-arrow" aria-hidden="true">↗</span>
                 </button>
               </>
             ) : (
@@ -231,8 +244,11 @@ export function ConversationTimeline({
                     onSetInput("Inspect the current task and highlight the key issues or next steps.")
                   }
                 >
-                  <span className="agent-starter-title">Inspect & diagnose</span>
-                  <span className="agent-starter-hint">Check current context and surface key findings</span>
+                  <span className="agent-starter-copy">
+                    <span className="agent-starter-title">Inspect & diagnose</span>
+                    <span className="agent-starter-hint">Check current context and surface key findings</span>
+                  </span>
+                  <span className="agent-starter-arrow" aria-hidden="true">↗</span>
                 </button>
                 <button
                   type="button"
@@ -240,8 +256,11 @@ export function ConversationTimeline({
                     onSetInput("Break down the goal into concrete steps with risks and verification.")
                   }
                 >
-                  <span className="agent-starter-title">Draft an execution plan</span>
-                  <span className="agent-starter-hint">Outline ordered steps before making changes</span>
+                  <span className="agent-starter-copy">
+                    <span className="agent-starter-title">Draft an execution plan</span>
+                    <span className="agent-starter-hint">Outline ordered steps before making changes</span>
+                  </span>
+                  <span className="agent-starter-arrow" aria-hidden="true">↗</span>
                 </button>
               </>
             )}
