@@ -179,6 +179,11 @@ const TurnFooter = memo(function TurnFooter({
     return t('chat.footer.working');
   }, [entry.blocks, isProcessing, streamFingerprint, idleMs, t]);
 
+  const modelDisplay = useMemo(
+    () => formatModelDisplay(model),
+    [model],
+  );
+
   if (isProcessing) {
     if (!showProcessingIndicator) return null;
     return (
@@ -188,11 +193,6 @@ const TurnFooter = memo(function TurnFooter({
       </div>
     );
   }
-
-  const modelDisplay = useMemo(
-    () => formatModelDisplay(model),
-    [model],
-  );
 
   if (!endTimeText && !rawOutput && !modelDisplay && sources.length === 0 && mapFeatures.length === 0) {
     return null;

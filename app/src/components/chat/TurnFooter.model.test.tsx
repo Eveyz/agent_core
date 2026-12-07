@@ -65,4 +65,28 @@ describe('Model attribution placement', () => {
     // Model label sits immediately after the copy button.
     expect(copyBtn?.nextElementSibling).toBe(modelLabel);
   });
+
+  it('transitions cleanly from streaming to completed without violating Rules of Hooks', () => {
+    const streamingEntry: ChatEntry = {
+      id: 'turn-2',
+      type: 'turn',
+      model: 'nividia/nvidia/nemotron-3-ultra-550b-a55b',
+      startTime: 1000,
+      blocks: [{ type: 'assistant', text: 'Streaming…', isStreaming: true }],
+    };
+    act(() => {
+      root.render(<TurnFooter entry={streamingEntry} model={streamingEntry.model} />);
+    });
+    expect(container.querySelector('.turn-footer-processing')).not.toBeNull();
+
+    const completedEntry: ChatEntry = {
+      ...streamingEntry,
+      endTime: 2500,
+      blocks: [{ type: 'assistant', text: 'Done!', isStreaming: false }],
+    };
+    act(() => {
+      root.render(<TurnFooter entry={completedEntry} model={completedEntry.model} />);
+    });
+    expect(container.querySelector('.turn-model-label')?.textContent).toBe('nemotron-3-ultra-550b-a55b');
+  });
 });
