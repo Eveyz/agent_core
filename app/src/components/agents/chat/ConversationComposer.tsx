@@ -1,5 +1,4 @@
 import AlertTriangleIcon from "lucide-react/dist/esm/icons/alert-triangle.mjs";
-import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
 import XIcon from "lucide-react/dist/esm/icons/x.mjs";
 import StopCircleIcon from "lucide-react/dist/esm/icons/circle-stop.mjs";
 import SendIcon from "lucide-react/dist/esm/icons/send.mjs";
@@ -7,6 +6,7 @@ import LoaderIcon from "lucide-react/dist/esm/icons/loader.mjs";
 import type { AgentDef } from "../../../features/agents/types";
 import type { SelectedAgentMention } from "../../chat/agentMentions";
 import { MentionPicker, type MentionOption } from "./MentionPicker";
+import { AgentMonogram } from "../AgentAvatar";
 
 export interface ConversationComposerProps {
   input: string;
@@ -71,14 +71,17 @@ export function ConversationComposer({
           <div className="agent-selected-mentions">
             {selectedMentions.map((mention) => {
               const mentionedAgent = agentsById.get(mention.agent_id);
+              const label = mentionedAgent?.name || mention.token.slice(1);
               return (
                 <span key={mention.agent_id}>
-                  <BotIcon size={11} /> {mentionedAgent?.name || mention.token.slice(1)}
+                  <AgentMonogram name={label} color={mentionedAgent?.color} size="xs" />
+                  <span>{label}</span>
                   <button
+                    type="button"
                     onClick={() => onRemoveMention(mention)}
-                    aria-label={`Remove ${mentionedAgent?.name || mention.token}`}
+                    aria-label={`Remove ${label}`}
                   >
-                    <XIcon size={11} />
+                    <XIcon size={11} aria-hidden="true" />
                   </button>
                 </span>
               );

@@ -4,9 +4,10 @@ import { AgentTabs } from "./AgentTabs";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { deleteAgent, setSelectedAgent } from "../../features/agents/agentSlice";
 import { useConfirmDialog } from "../ui/DialogManager";
-import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
 import TrashIcon from "lucide-react/dist/esm/icons/trash.mjs";
 import MessageSquareIcon from "lucide-react/dist/esm/icons/message-square.mjs";
+import { AgentMonogram } from "./AgentAvatar";
+import { shortModelLabel } from "./agentIdentity";
 import "./AgentDashboard.css";
 
 interface AgentDashboardProps {
@@ -37,13 +38,11 @@ export function AgentDashboard({ agent, onBackToChat }: AgentDashboardProps) {
     <div className="agent-dashboard">
       <div className="agent-dashboard-header">
         <div className="agent-header-main">
-          <div className="agent-header-icon">
-            <BotIcon size={24} color={agent.color || "var(--accent)"} />
-          </div>
+          <AgentMonogram name={agent.name} color={agent.color} size="lg" />
           <div className="agent-header-info">
             <h1 className="agent-name">{agent.name}</h1>
             <div className="agent-meta">
-              <span className="meta-badge">{agent.model || "Default Model"}</span>
+              <span className="meta-badge">{shortModelLabel(agent.model) || "Default Model"}</span>
               <span className="meta-badge">Mem: {agent.memory_enabled ? "Enabled" : "Disabled"}</span>
               <span className="meta-badge">{agent.permission_mode} mode</span>
             </div>

@@ -1,4 +1,3 @@
-import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
 import ZapIcon from "lucide-react/dist/esm/icons/zap.mjs";
 import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
 import { AgentTurnUI } from "../chat/AgentTurn";
@@ -6,6 +5,8 @@ import { AssistantMarkdownContent } from "../chat/AssistantMarkdownContent";
 import { ElapsedTime } from "../chat/ProcessingTimer";
 import type { ChatEntry } from "../../features/chat/types";
 import { stripContextStatus } from "../../utils/chatUtils";
+import { AgentMonogram } from "./AgentAvatar";
+import { resolveAgentColor } from "./agentIdentity";
 
 export function AgentTurnFrame({
   name,
@@ -22,22 +23,20 @@ export function AgentTurnFrame({
   error?: string;
   isGroupStart?: boolean;
 }) {
+  const resolvedColor = resolveAgentColor(name, color);
   return (
     <div
       className={`agent-assistant-turn${error ? " has-error" : ""}${isGroupStart ? "" : " continued"}`}
       data-group-start={isGroupStart || undefined}
       data-role="assistant"
-      style={{ "--current-agent-color": color || "var(--accent)" } as React.CSSProperties}
+      style={{ "--current-agent-color": resolvedColor } as React.CSSProperties}
     >
       <div
         className={`agent-turn-avatar${working ? " working" : ""}`}
         aria-hidden={!isGroupStart && !working}
       >
         {(isGroupStart || working) ? (
-          <>
-            <BotIcon size={14} />
-            {working && <span className="agent-presence-dot working" />}
-          </>
+          <AgentMonogram name={name} color={resolvedColor} size="md" working={working} />
         ) : null}
       </div>
       <div className="agent-turn-content">
@@ -85,11 +84,8 @@ export function PeerMessageCard({
 }) {
   return (
     <div className={`agent-protocol-event${pending ? " pending" : ""}`}>
-      <div
-        className="agent-protocol-avatar"
-        style={{ "--peer-color": senderColor || "var(--accent)" } as React.CSSProperties}
-      >
-        <BotIcon size={14} />
+      <div className="agent-protocol-avatar">
+        <AgentMonogram name={senderName} color={senderColor} size="md" />
       </div>
       <div className="agent-protocol-body">
         <div className="agent-peer-message-label">

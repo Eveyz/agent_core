@@ -36,6 +36,7 @@ import { useConfirmDialog } from "../ui/DialogManager";
 import { ChannelSettingsModal } from "../ui/ChannelSettingsModal";
 import { channelWaitLabel } from "./channelWaitReason";
 import { channelWorkStatus } from "./channelWorkStatus";
+import { resolveAgentColor, shortModelLabel } from "./agentIdentity";
 import { ConversationHeader } from "./chat/ConversationHeader";
 import { RoomBoardBar } from "./chat/RoomBoardBar";
 import { ConversationTimeline } from "./chat/ConversationTimeline";
@@ -780,7 +781,27 @@ export function AgentConversationChat({
         (currentSpeaker ? `${currentSpeaker} is speaking` : agentIsWorking ? "Working" : "Ready");
 
   const headerMeta =
-    memberCount > 1 ? `${memberCount} members` : agent.model || "Default model";
+    memberCount > 1 ? `${memberCount} members` : shortModelLabel(agent.model);
+
+  const channelMembers = useMemo(
+    () =>
+      memberIds
+        .map((id) => agentsById.get(id))
+        .filter((item): item is AgentDef => Boolean(item)),
+    [agentsById, memberIds],
+  );
+
+  const activeSpeakerIds = useMemo(() => {
+    const active = new Set<string>();
+    for (const turn of view?.active_run?.turns ?? []) {
+      if (turn.status === "running") active.add(turn.agent_id);
+    }
+    if (currentSpeakerId) active.add(currentSpeakerId);
+    for (const live of parallelLiveTurns) {
+      if (live.agentId) active.add(live.agentId);
+    }
+    return Array.from(active);
+  }, [currentSpeakerId, parallelLiveTurns, view?.active_run?.turns]);
 
   const queueDepth = view?.queued_runs?.length ?? 0;
   const passFold = foldPassedTurns(view?.active_run?.turns ?? []);
@@ -814,7 +835,7 @@ export function AgentConversationChat({
   return (
     <div
       className="agent-conversation"
-      style={{ "--current-agent-color": agent.color || "var(--accent)" } as React.CSSProperties}
+      style={{ "--current-agent-color": resolveAgentColor(agent.name, agent.color) } as React.CSSProperties}
     >
       <ConversationHeader
         title={headerTitle}
@@ -823,7 +844,10 @@ export function AgentConversationChat({
         agentIsWorking={agentIsWorking}
         waitLabel={waitLabel}
         agentName={agent.name}
+        agentColor={agent.color}
         memberCount={memberCount}
+        members={channelMembers}
+        activeSpeakerIds={activeSpeakerIds}
         hasChannel={Boolean(view?.channel)}
         onOpenSettings={handleOpenSettings}
       />
@@ -835,6 +859,12 @@ export function AgentConversationChat({
         hasHistory={hasHistory}
         agentName={agent.name}
         agentColor={agent.color}
+        agentDescription={agent.description}
+        agentModel={agent.model}
+        agentToolsCount={agent.tools.length}
+        agentMemoryEnabled={agent.memory_enabled === 1}
+        channelInstructions={view?.channel?.instructions}
+        channelMembers={channelMembers}
         headerTitle={headerTitle}
         memberCount={memberCount}
         conversationItems={conversationItems}

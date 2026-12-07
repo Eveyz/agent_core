@@ -1224,4 +1224,47 @@ describe("AgentConversationChat contact experience", () => {
     expect(board?.textContent).toContain("Use native handoff_to tool");
     expect(board?.textContent).toContain("core/src/channel/driver.rs");
   });
+
+  it("renders left-aligned Slack-style empty states for team channels and direct agents", async () => {
+    const teamEmpty = conversationView();
+    teamEmpty.session.messages = [];
+    teamEmpty.messaging.events = [];
+    mocks.invoke.mockImplementation((command: string) =>
+      command === "open_agent_conversation" ? Promise.resolve(teamEmpty) : Promise.resolve(null),
+    );
+
+    await act(async () => {
+      root.render(<AgentConversationChat agent={coder} />);
+    });
+
+    const teamEl = container.querySelector(".agent-conversation-empty");
+    expect(teamEl).not.toBeNull();
+    expect(teamEl?.querySelector(".channel-mark-hash")?.textContent).toBe("#");
+    expect(teamEl?.textContent).toContain("Coder");
+    expect(teamEl?.textContent).toContain("Debugger");
+    expect(teamEl?.textContent).not.toContain("What can we do?");
+    expect(teamEl?.querySelectorAll(".agent-starter-grid button").length).toBe(2);
+
+    const directEmpty = conversationView();
+    directEmpty.session.messages = [];
+    directEmpty.messaging.events = [];
+    if (directEmpty.channel) {
+      directEmpty.channel.title = "Coder";
+      directEmpty.channel.members = [directEmpty.channel.members[0]];
+    }
+    mocks.invoke.mockImplementation((command: string) =>
+      command === "open_agent_conversation" ? Promise.resolve(directEmpty) : Promise.resolve(null),
+    );
+
+    await act(async () => {
+      root.render(<AgentConversationChat key="direct" agent={coder} />);
+    });
+
+    const directEl = container.querySelector(".agent-conversation-empty");
+    expect(directEl).not.toBeNull();
+    expect(directEl?.querySelector(".agent-monogram-glyph")?.textContent).toBe("C");
+    expect(directEl?.textContent).toContain("Memory on");
+    expect(directEl?.textContent).not.toContain("What can we do?");
+    expect(directEl?.querySelectorAll(".agent-starter-grid button").length).toBe(2);
+  });
 });

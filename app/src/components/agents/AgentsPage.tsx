@@ -1,15 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppDispatch, useAppSelector } from "../../hooks/useAppDispatch";
 import { fetchAgents, setSelectedAgent, setSelectedChannel } from "../../features/agents/agentSlice";
-import type { AgentConversationView } from "../../features/agents/types";
+import type { AgentConversationView, ChannelListPage } from "../../features/agents/types";
 import { AgentDashboard } from "./AgentDashboard";
 import { AgentConversationChat } from "./AgentConversationChat";
 import { NewAgentModal } from "../ui/NewAgentModal";
-import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
 import PlusIcon from "lucide-react/dist/esm/icons/plus.mjs";
-import MessageSquareIcon from "lucide-react/dist/esm/icons/message-square.mjs";
-import SettingsIcon from "lucide-react/dist/esm/icons/settings.mjs";
 import "./AgentsPage.css";
 
 export function AgentsPage() {
@@ -19,6 +16,8 @@ export function AgentsPage() {
   const agents = useAppSelector((s) => s.agents.agents);
   const activeProjectId = useAppSelector((s) => s.project.activeProjectId);
   const [newAgentOpen, setNewAgentOpen] = useState(false);
+  const [resolvingDefault, setResolvingDefault] = useState(false);
+  const autoOpenedForProject = useRef<string | null>(null);
 
   useEffect(() => {
     dispatch(fetchAgents());
@@ -26,7 +25,7 @@ export function AgentsPage() {
 
   const selectedAgent = agents.find((a) => a.id === selectedAgentId);
   const channelLead = selectedChannelId
-    ? agents.find((a) => a.id === selectedAgentId)
+    ? agents.find((a) => a.id === selectedAgentId) ?? agents[0]
     : undefined;
 
   const openLatestDirect = useCallback(
@@ -50,6 +49,44 @@ export function AgentsPage() {
     [dispatch],
   );
 
+  // Slack-style: when landing on the Agents surface with nothing selected,
+  // jump straight into the most recent channel or first agent instead of an
+  // intermediate directory screen.
+  useEffect(() => {
+    if (selectedChannelId || selectedAgent || agents.length === 0) return;
+    const scope = activeProjectId ?? "__adhoc_chat__";
+    if (autoOpenedForProject.current === scope) return;
+    autoOpenedForProject.current = scope;
+    let cancelled = false;
+    setResolvingDefault(true);
+    void (async () => {
+      try {
+        const page = await invoke<ChannelListPage>("list_channels", { projectId: scope });
+        if (cancelled) return;
+        const recent = page.items[0];
+        if (recent) {
+          dispatch(setSelectedAgent(recent.lead_agent_id));
+          dispatch(setSelectedChannel(recent.channel_id));
+          return;
+        }
+        await openLatestDirect(agents[0].id);
+      } catch {
+        if (!cancelled) {
+          try {
+            await openLatestDirect(agents[0].id);
+          } catch {
+            // Leave quiet fallback below.
+          }
+        }
+      } finally {
+        if (!cancelled) setResolvingDefault(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, agents, dispatch, openLatestDirect, selectedAgent, selectedChannelId]);
+
   return (
     <div className="agents-page-container">
       <div className="agents-main">
@@ -65,66 +102,23 @@ export function AgentsPage() {
             agent={selectedAgent}
             onBackToChat={() => void openLatestDirect(selectedAgent.id)}
           />
+        ) : resolvingDefault ? (
+          <div className="agents-quiet-fallback" />
         ) : (
-          <div className="agent-swarm-home">
-            <div className="agent-swarm-home-hero">
-              <div className="agent-swarm-home-mark">
-                <BotIcon size={25} />
-              </div>
-              <span className="agent-swarm-home-eyebrow">Agent Directory</span>
-              <h1>Meet your AI team.</h1>
+          <div className="agents-quiet-fallback">
+            <div className="agents-quiet-card">
+              <h1>No agents yet</h1>
               <p>
-                Create and configure custom AI personas with specialized skills and memory.
-                Click an agent to open its Direct chat, or create a Channel to collaborate with several agents together.
+                Create an agent from the sidebar or start below. Once created, you can chat 1:1 or group multiple agents into a channel.
               </p>
-              <button className="agent-swarm-create" onClick={() => setNewAgentOpen(true)}>
-                <PlusIcon size={15} /> Create agent
+              <button
+                type="button"
+                className="agents-quiet-create"
+                onClick={() => setNewAgentOpen(true)}
+              >
+                <PlusIcon size={14} aria-hidden="true" /> New agent
               </button>
             </div>
-
-            {agents.length > 0 ? (
-              <div className="agent-swarm-contact-grid">
-                {agents.map((agent) => (
-                  <div
-                    key={agent.id}
-                    className="agent-swarm-contact-card"
-                    style={{ "--agent-color": agent.color || "var(--accent)" } as React.CSSProperties}
-                  >
-                    <button
-                      className="agent-directory-open"
-                      onClick={() => openSettings(agent.id)}
-                    >
-                      <span className="agent-swarm-contact-avatar">
-                        <BotIcon size={20} />
-                        <span />
-                      </span>
-                      <span className="agent-swarm-contact-details">
-                        <strong>{agent.name}</strong>
-                        <small>{agent.description || "Custom agent"}</small>
-                      </span>
-                    </button>
-                    <span className="agent-directory-card-actions">
-                      <button
-                        type="button"
-                        onClick={() => openSettings(agent.id)}
-                        title="Settings"
-                      >
-                        <SettingsIcon size={14} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void openLatestDirect(agent.id)}
-                      >
-                        <MessageSquareIcon size={14} /> Chat
-                      </button>
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="agent-swarm-home-empty">Create your first agent to start chatting.</div>
-            )}
-
             <NewAgentModal
               isOpen={newAgentOpen}
               onClose={() => setNewAgentOpen(false)}

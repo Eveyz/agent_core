@@ -1,6 +1,5 @@
-import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
-import UsersIcon from "lucide-react/dist/esm/icons/users.mjs";
 import type { AgentDef } from "../../../features/agents/types";
+import { AgentMonogram, ChannelMark } from "../AgentAvatar";
 
 export type MentionOption =
   | { kind: "all"; id: "all"; name: string; description: string }
@@ -35,16 +34,9 @@ export function MentionPicker({
           onClick={() => onChoose(option)}
         >
           {option.kind === "all" ? (
-            <span className="agent-mention-avatar">
-              <UsersIcon size={13} />
-            </span>
+            <ChannelMark size="xs" />
           ) : (
-            <span
-              className="agent-mention-avatar"
-              style={{ "--mention-color": option.agent.color || "var(--accent)" } as React.CSSProperties}
-            >
-              <BotIcon size={13} />
-            </span>
+            <AgentMonogram name={option.agent.name} color={option.agent.color} size="xs" />
           )}
           <span>{option.name}</span>
           <small>{option.description}</small>

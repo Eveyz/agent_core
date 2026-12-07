@@ -1,9 +1,6 @@
 import { useEffect, useRef } from "react";
-import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
 import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
 import LoaderIcon from "lucide-react/dist/esm/icons/loader.mjs";
-import MessageSquareIcon from "lucide-react/dist/esm/icons/message-square.mjs";
-import SparklesIcon from "lucide-react/dist/esm/icons/sparkles.mjs";
 import ZapIcon from "lucide-react/dist/esm/icons/zap.mjs";
 import type {
   AgentConversationApprovalRequired,
@@ -19,6 +16,8 @@ import {
   PeerMessageCard,
   ReplyReceipt,
 } from "../AgentConversationCards";
+import { AgentMonogram, ChannelMark } from "../AgentAvatar";
+import { shortModelLabel } from "../agentIdentity";
 import {
   agentSpeechKey,
   createSpeechGroupCursor,
@@ -40,6 +39,12 @@ export interface ConversationTimelineProps {
   hasHistory: boolean;
   agentName: string;
   agentColor?: string;
+  agentDescription?: string;
+  agentModel?: string;
+  agentToolsCount?: number;
+  agentMemoryEnabled?: boolean;
+  channelInstructions?: string;
+  channelMembers?: AgentDef[];
   headerTitle: string;
   memberCount: number;
   conversationItems: ConversationRenderItem[];
@@ -77,6 +82,12 @@ export function ConversationTimeline({
   hasHistory,
   agentName,
   agentColor,
+  agentDescription,
+  agentModel,
+  agentToolsCount = 0,
+  agentMemoryEnabled = false,
+  channelInstructions,
+  channelMembers = [],
   headerTitle,
   memberCount,
   conversationItems,
@@ -149,23 +160,91 @@ export function ConversationTimeline({
       )}
       {!loading && !hasHistory && extraPendingMessages.length === 0 && !pendingUserMessage && (
         <div className="agent-conversation-empty">
-          <span className="agent-conversation-empty-avatar">
-            <BotIcon size={26} />
-            <span />
-          </span>
-          <h2>{memberCount > 1 ? headerTitle : `Message ${agentName}`}</h2>
-          <p>
-            {memberCount > 1
-              ? "Talk to the room. Anyone who has something useful to add can reply. Use @ if you want a specific person."
-              : "Work directly with this agent. Use @ to bring someone else into this channel."}
-          </p>
+          <div className="agent-empty-intro">
+            {memberCount > 1 ? (
+              <ChannelMark size="lg" />
+            ) : (
+              <AgentMonogram name={agentName} color={agentColor} size="lg" />
+            )}
+            <div className="agent-empty-copy">
+              <h2>{memberCount > 1 ? headerTitle : agentName}</h2>
+              <p>
+                {memberCount > 1
+                  ? channelInstructions?.trim() ||
+                    "Shared room for the team. Mention @name to direct a specific agent, or post to let relevant teammates respond."
+                  : agentDescription?.trim() ||
+                    "Direct conversation. Use @ in the composer at any time to bring another agent in."}
+              </p>
+            </div>
+          </div>
+
+          <div className="agent-empty-meta">
+            {memberCount > 1 ? (
+              channelMembers.map((member) => (
+                <span className="agent-empty-chip" key={member.id}>
+                  <AgentMonogram name={member.name} color={member.color} size="xs" />
+                  <span>{member.name}</span>
+                </span>
+              ))
+            ) : (
+              <>
+                <span className="agent-empty-chip mono">
+                  {shortModelLabel(agentModel)}
+                </span>
+                <span className="agent-empty-chip">
+                  {agentToolsCount > 0 ? `${agentToolsCount} tools` : "All tools"}
+                </span>
+                {agentMemoryEnabled && (
+                  <span className="agent-empty-chip">Memory on</span>
+                )}
+              </>
+            )}
+          </div>
+
           <div className="agent-starter-grid">
-            <button onClick={() => onSetInput("What can we do from here?")}>
-              <SparklesIcon size={14} /> What can we do?
-            </button>
-            <button onClick={() => onSetInput("Investigate the current task and report what you find.")}>
-              <MessageSquareIcon size={14} /> Start an investigation
-            </button>
+            {memberCount > 1 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSetInput("Split the current task across the team, note key decisions on the board, and get started.")
+                  }
+                >
+                  <span className="agent-starter-title">Coordinate & divide work</span>
+                  <span className="agent-starter-hint">Assign roles, update the room board, and begin</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSetInput("Review our current approach together and call out any risks or blind spots.")
+                  }
+                >
+                  <span className="agent-starter-title">Review & critique</span>
+                  <span className="agent-starter-hint">Get independent perspectives from each member</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSetInput("Inspect the current task and highlight the key issues or next steps.")
+                  }
+                >
+                  <span className="agent-starter-title">Inspect & diagnose</span>
+                  <span className="agent-starter-hint">Check current context and surface key findings</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onSetInput("Break down the goal into concrete steps with risks and verification.")
+                  }
+                >
+                  <span className="agent-starter-title">Draft an execution plan</span>
+                  <span className="agent-starter-hint">Outline ordered steps before making changes</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}
