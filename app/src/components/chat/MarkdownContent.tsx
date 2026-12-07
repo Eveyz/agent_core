@@ -33,11 +33,33 @@ const PURIFY_CONFIG = {
   FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'onmouseover'],
 };
 
+// ── Bounded LRU cache for static markdown HTML (eliminates DOMPurify spikes on scroll re-mount) ──
+const MAX_MARKDOWN_CACHE_ENTRIES = 250;
+const markdownHtmlCache = new Map<string, { __html: string }>();
+
 export function parseMarkdown(raw: string): { __html: string } {
+  // Include KaTeX readiness in key only when math delimiters are present, so
+  // non-math entries hit immediately and math entries refresh once KaTeX loads.
+  const katexFlag = hasPotentialMathDelimiters(raw) ? (isKatexLoaded() ? '1' : '0') : 'n';
+  const cacheKey = `${katexFlag}:${raw}`;
+  const cached = markdownHtmlCache.get(cacheKey);
+  if (cached) {
+    markdownHtmlCache.delete(cacheKey);
+    markdownHtmlCache.set(cacheKey, cached);
+    return cached;
+  }
+
   const { text, htmls } = extractMath(raw);
   const html = markedInstance.parse(text);
   const htmlStr = typeof html === 'string' ? html : '';
-  return sanitizeMarkdownHtml(htmlStr, htmls);
+  const result = sanitizeMarkdownHtml(htmlStr, htmls);
+
+  if (markdownHtmlCache.size >= MAX_MARKDOWN_CACHE_ENTRIES) {
+    const oldest = markdownHtmlCache.keys().next().value;
+    if (oldest !== undefined) markdownHtmlCache.delete(oldest);
+  }
+  markdownHtmlCache.set(cacheKey, result);
+  return result;
 }
 
 function sanitizeMarkdownHtml(html: string, mathHtmls: string[] = []): { __html: string } {

@@ -37,6 +37,121 @@ interface FileChangeItem {
  *  content, collapse it so the timeline stays scannable. */
 const PROGRESS_COLLAPSE_CHARS = 160;
 
+// Module-level WeakMap caches keyed by entry.blocks so LazyEntry scroll re-mounts
+// skip redundant block grouping, JSON/diff parsing, and map extraction completely.
+const renderItemsCache = new WeakMap<TurnBlock[], ReturnType<typeof groupBlocksIntoItems>>();
+const filesChangedCache = new WeakMap<TurnBlock[], FileChangeItem[]>();
+const mapFeaturesCache = new WeakMap<TurnBlock[], ReturnType<typeof extractMapFeaturesFromBlocks>>();
+
+function getCachedRenderItems(blocks: TurnBlock[]): ReturnType<typeof groupBlocksIntoItems> {
+  const hit = renderItemsCache.get(blocks);
+  if (hit) return hit;
+  const computed = groupBlocksIntoItems(blocks);
+  renderItemsCache.set(blocks, computed);
+  return computed;
+}
+
+function getCachedMapFeatures(blocks: TurnBlock[]): ReturnType<typeof extractMapFeaturesFromBlocks> {
+  const hit = mapFeaturesCache.get(blocks);
+  if (hit) return hit;
+  const computed = extractMapFeaturesFromBlocks(blocks);
+  mapFeaturesCache.set(blocks, computed);
+  return computed;
+}
+
+function computeTurnFilesChanged(blocks: TurnBlock[]): FileChangeItem[] {
+  const hit = filesChangedCache.get(blocks);
+  if (hit) return hit;
+
+  const files = new Map<string, FileChangeItem>();
+
+  const getParsedArgs = (rawArgs: any) => {
+    if (typeof rawArgs === 'string') {
+      try {
+        return JSON.parse(rawArgs);
+      } catch {
+        return {};
+      }
+    }
+    return rawArgs || {};
+  };
+
+  const getFileDiffStats = (result?: string, toolName?: string, rawArgs?: any) => {
+    if (!result) return { additions: 0, deletions: 0 };
+
+    const summary = parseEditSummary(result);
+    if (summary) {
+      return { additions: summary.additions, deletions: summary.deletions };
+    }
+
+    const diffStart = result.indexOf('--- ');
+    if (diffStart !== -1) {
+      const rows = parseUnifiedDiff(result.slice(diffStart));
+      let additions = 0;
+      let deletions = 0;
+      for (const r of rows) {
+        if (r.type === 'add') additions++;
+        else if (r.type === 'del') deletions++;
+      }
+      return { additions, deletions };
+    }
+
+    const args = getParsedArgs(rawArgs);
+    if (
+      (toolName === 'write_to_file' && args?.CodeContent) ||
+      (toolName === 'write_file' && args?.content)
+    ) {
+      const contentStr = args?.CodeContent || args?.content || '';
+      const lines = contentStr.split('\n').length;
+      return { additions: lines, deletions: 0 };
+    }
+
+    return { additions: 0, deletions: 0 };
+  };
+
+  for (const b of blocks) {
+    if (b.type === 'tool' && !b.is_error && b.result) {
+      const name = b.name;
+      if (
+        name === 'edit_file' ||
+        name === 'replace_file_content' ||
+        name === 'multi_replace_file_content' ||
+        name === 'write_to_file' ||
+        name === 'edit' ||
+        name === 'write_file'
+      ) {
+        const args = getParsedArgs(b.args);
+        const path = args?.file_path || args?.TargetFile || args?.path;
+        if (path) {
+          const stats = getFileDiffStats(b.result, name, b.args);
+          const isNew = (name === 'write_to_file' && !args?.Overwrite) || (name === 'write_file' && !args?.overwrite);
+          const existing = files.get(path);
+          if (existing) {
+            existing.additions += stats.additions;
+            existing.deletions += stats.deletions;
+          } else {
+            files.set(path, {
+              path,
+              name: basename(path),
+              additions: stats.additions,
+              deletions: stats.deletions,
+              isNew,
+            });
+          }
+        }
+      }
+    }
+  }
+  const computed = Array.from(files.values()).filter(f => f.additions > 0 || f.deletions > 0);
+  filesChangedCache.set(blocks, computed);
+  return computed;
+}
+
+const EMPTY_RENDER_ITEMS: ReturnType<typeof groupBlocksIntoItems> = [];
+const EMPTY_FILES_CHANGED: FileChangeItem[] = [];
+const EMPTY_WEB_SOURCES: ReturnType<typeof extractWebSourcesFromBlocks> = [];
+const EMPTY_MAP_FEATURES: ReturnType<typeof extractMapFeaturesFromBlocks> = [];
+
 function RecoveryNotice({
   text,
   code,
@@ -229,8 +344,9 @@ export const AgentTurnUI = memo(function AgentTurnUI({
   const isProcessing = !!(entry.startTime && !entry.endTime);
   const isDone = !!(entry.endTime);
 
-  // Auto-collapse intermediate steps when turn is done
-  const [collapsed, setCollapsed] = useState(false);
+  // Initialize collapsed from isDone so completed turns re-mounted during scroll
+  // NEVER flash expanded (mounting all tool/thinking widgets) and then collapse on effect.
+  const [collapsed, setCollapsed] = useState(isDone);
   useEffect(() => {
     if (isDone) setCollapsed(true);
   }, [isDone]);
@@ -276,7 +392,10 @@ export const AgentTurnUI = memo(function AgentTurnUI({
     ) ?? false;
   }, [entry.blocks]);
 
-  const renderItems = useMemo(() => groupBlocksIntoItems(entry.blocks || []), [entry.blocks]);
+  const renderItems = useMemo(
+    () => (entry.blocks && entry.blocks.length > 0 ? getCachedRenderItems(entry.blocks) : EMPTY_RENDER_ITEMS),
+    [entry.blocks],
+  );
   const lastIterIdx = useMemo(() => {
     for (let i = renderItems.length - 1; i >= 0; i--) {
       if (renderItems[i].type === 'iteration') return i;
@@ -284,97 +403,18 @@ export const AgentTurnUI = memo(function AgentTurnUI({
     return -1;
   }, [renderItems]);
 
-  const turnFilesChanged = useMemo<FileChangeItem[]>(() => {
-    if (!isDone || !entry.blocks) return [];
-    const files = new Map<string, FileChangeItem>();
-    
-    const getParsedArgs = (rawArgs: any) => {
-      if (typeof rawArgs === 'string') {
-        try {
-          return JSON.parse(rawArgs);
-        } catch {
-          return {};
-        }
-      }
-      return rawArgs || {};
-    };
-
-    const getFileDiffStats = (result?: string, toolName?: string, rawArgs?: any) => {
-      if (!result) return { additions: 0, deletions: 0 };
-      
-      const summary = parseEditSummary(result);
-      if (summary) {
-        return { additions: summary.additions, deletions: summary.deletions };
-      }
-      
-      const diffStart = result.indexOf('--- ');
-      if (diffStart !== -1) {
-        const rows = parseUnifiedDiff(result.slice(diffStart));
-        let additions = 0;
-        let deletions = 0;
-        for (const r of rows) {
-          if (r.type === 'add') additions++;
-          else if (r.type === 'del') deletions++;
-        }
-        return { additions, deletions };
-      }
-
-      const args = getParsedArgs(rawArgs);
-      if (
-        (toolName === 'write_to_file' && args?.CodeContent) ||
-        (toolName === 'write_file' && args?.content)
-      ) {
-        const contentStr = args?.CodeContent || args?.content || '';
-        const lines = contentStr.split('\n').length;
-        return { additions: lines, deletions: 0 };
-      }
-
-      return { additions: 0, deletions: 0 };
-    };
-
-    for (const b of entry.blocks) {
-      if (b.type === 'tool' && !b.is_error && b.result) {
-        const name = b.name;
-        if (
-          name === 'edit_file' || 
-          name === 'replace_file_content' || 
-          name === 'multi_replace_file_content' || 
-          name === 'write_to_file' ||
-          name === 'edit' ||
-          name === 'write_file'
-        ) {
-          const args = getParsedArgs(b.args);
-          const path = args?.file_path || args?.TargetFile || args?.path;
-          if (path) {
-            const stats = getFileDiffStats(b.result, name, b.args);
-            const isNew = (name === 'write_to_file' && !args?.Overwrite) || (name === 'write_file' && !args?.overwrite);
-            const existing = files.get(path);
-            if (existing) {
-              existing.additions += stats.additions;
-              existing.deletions += stats.deletions;
-            } else {
-              files.set(path, {
-                path,
-                name: basename(path),
-                additions: stats.additions,
-                deletions: stats.deletions,
-                isNew,
-              });
-            }
-          }
-        }
-      }
-    }
-    return Array.from(files.values()).filter(f => f.additions > 0 || f.deletions > 0);
-  }, [isDone, entry.blocks]);
+  const turnFilesChanged = useMemo<FileChangeItem[]>(
+    () => (isDone && entry.blocks ? computeTurnFilesChanged(entry.blocks) : EMPTY_FILES_CHANGED),
+    [isDone, entry.blocks],
+  );
 
   const webSources = useMemo(
-    () => (isDone && entry.blocks ? extractWebSourcesFromBlocks(entry.blocks) : []),
+    () => (isDone && entry.blocks ? extractWebSourcesFromBlocks(entry.blocks) : EMPTY_WEB_SOURCES),
     [isDone, entry.blocks],
   );
 
   const mapFeatures = useMemo(
-    () => (isDone && entry.blocks ? extractMapFeaturesFromBlocks(entry.blocks) : []),
+    () => (isDone && entry.blocks ? getCachedMapFeatures(entry.blocks) : EMPTY_MAP_FEATURES),
     [isDone, entry.blocks],
   );
 

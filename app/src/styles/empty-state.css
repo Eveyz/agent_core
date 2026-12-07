@@ -18,6 +18,9 @@
   pointer-events: none;
   overflow: hidden;
   contain: strict;
+  /* Flatten nebula glows + star field into a single static GPU-cached layer. */
+  isolation: isolate;
+  transform: translateZ(0);
 }
 
 .cosmic-glow {

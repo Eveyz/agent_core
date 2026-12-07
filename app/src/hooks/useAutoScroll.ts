@@ -46,6 +46,13 @@ export function useAutoScroll<
   const scrollRef = useRef<T | null>(null);
   const contentRef = useRef<U | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
+  const isAtBottomRef = useRef(true);
+  const setIsAtBottomIfChanged = useCallback((next: boolean) => {
+    if (isAtBottomRef.current !== next) {
+      isAtBottomRef.current = next;
+      setIsAtBottom(next);
+    }
+  }, []);
 
   /** When true, keep the viewport pinned to the latest content. */
   const stickToBottom = useRef(true);
@@ -73,22 +80,22 @@ export function useAutoScroll<
   const syncAtBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el || el.clientHeight === 0) return;
-    setIsAtBottom(isNearBottom(el));
-  }, []);
+    setIsAtBottomIfChanged(isNearBottom(el));
+  }, [setIsAtBottomIfChanged]);
 
   const pinToBottom = useCallback(() => {
     const el = scrollRef.current;
     if (!el || el.clientHeight === 0) return;
     markProgrammatic();
     el.scrollTop = maxScrollTop(el);
-    setIsAtBottom(true);
-  }, [markProgrammatic]);
+    setIsAtBottomIfChanged(true);
+  }, [markProgrammatic, setIsAtBottomIfChanged]);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     // Always re-enable stick first so a no-op (ref not mounted yet, e.g.
     // EmptyState → ChatArea) still leaves stick on for the next layout pin.
     stickToBottom.current = true;
-    setIsAtBottom(true);
+    setIsAtBottomIfChanged(true);
 
     const el = scrollRef.current;
     if (!el || el.clientHeight === 0) return;
@@ -100,7 +107,7 @@ export function useAutoScroll<
     } else {
       el.scrollTo({ top, behavior: 'smooth' });
     }
-  }, [markProgrammatic]);
+  }, [markProgrammatic, setIsAtBottomIfChanged]);
 
   const applyPin = useCallback(() => {
     const el = scrollRef.current;
@@ -120,8 +127,8 @@ export function useAutoScroll<
       el.scrollTop = next;
     }
     const effectiveScrollTop = next ?? scrollTop;
-    setIsAtBottom(isNearBottomMetrics(effectiveScrollTop, scrollHeight, clientHeight));
-  }, [markProgrammatic]);
+    setIsAtBottomIfChanged(isNearBottomMetrics(effectiveScrollTop, scrollHeight, clientHeight));
+  }, [markProgrammatic, setIsAtBottomIfChanged]);
 
   // Non-streaming updates (new entry, session switch, stream end): pin once in layout.
   // If the user has left the bottom, still refresh the jump-button flag from geometry
@@ -176,16 +183,18 @@ export function useAutoScroll<
     if (!el) return;
 
     let touchLastY: number | null = null;
+    let scrollRafId: number | null = null;
 
-    // Release auto-follow only. Never force-show the jump button here — a
-    // trackpad nudge at the true bottom used to flip isAtBottom false with no
-    // scroll event, leaving the chevron stuck until the user clicked it.
+    // Release auto-follow only. Skip layout reads once stickToBottom is already
+    // false so continued upward trackpad scrolling pays zero sync layout cost.
     const leaveBottom = () => {
+      if (!stickToBottom.current) return;
       stickToBottom.current = false;
-      setIsAtBottom(isNearBottom(el));
+      setIsAtBottomIfChanged(isNearBottom(el));
     };
 
-    const handleScroll = () => {
+    const evaluateScroll = () => {
+      scrollRafId = null;
       if (programmaticScroll.current) return;
       const next = decideStickAfterScroll(
         el.scrollTop,
@@ -196,7 +205,13 @@ export function useAutoScroll<
       );
       if (!next) return;
       stickToBottom.current = next.stickToBottom;
-      setIsAtBottom(next.isAtBottom);
+      setIsAtBottomIfChanged(next.isAtBottom);
+    };
+
+    // Coalesce high-frequency 120Hz trackpad scroll events to 1 rAF check per frame.
+    const handleScroll = () => {
+      if (programmaticScroll.current || scrollRafId != null) return;
+      scrollRafId = requestAnimationFrame(evaluateScroll);
     };
 
     // Wheel up is the reliable "user wants to leave the bottom" signal.
@@ -230,6 +245,10 @@ export function useAutoScroll<
     el.addEventListener('touchcancel', handleTouchEnd, { passive: true });
 
     return () => {
+      if (scrollRafId != null) {
+        cancelAnimationFrame(scrollRafId);
+        scrollRafId = null;
+      }
       el.removeEventListener('scroll', handleScroll);
       el.removeEventListener('wheel', handleWheel);
       el.removeEventListener('touchstart', handleTouchStart);

@@ -128,6 +128,10 @@ export const ConversationTimeline = memo(function ConversationTimeline({
   const historyRef = useRef<HTMLDivElement>(null);
   const isAtBottomRef = useRef(true);
   const lastMarkedSeqRef = useRef<number>(-1);
+  const onMarkReadRef = useRef(onMarkRead);
+  onMarkReadRef.current = onMarkRead;
+  const maxEntrySequenceRef = useRef(maxEntrySequence);
+  maxEntrySequenceRef.current = maxEntrySequence;
   const takeSpeechGroup = createSpeechGroupCursor();
 
   useEffect(() => {
@@ -136,23 +140,65 @@ export const ConversationTimeline = memo(function ConversationTimeline({
     }
   }, [maxEntrySequence, headerTitle]);
 
-  const handleScroll = () => {
+  // Coalesce scroll metrics to 1 rAF check per frame and defer mark_channel_read
+  // IPC until scrollend (with a debounced fallback where scrollend is unavailable).
+  useEffect(() => {
     const node = historyRef.current;
     if (!node) return;
-    const atBottom = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
-    isAtBottomRef.current = atBottom;
+    let rafId: number | null = null;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    const supportsScrollEnd = 'onscrollend' in window;
 
-    if (
-      atBottom &&
-      onMarkRead &&
-      maxEntrySequence != null &&
-      maxEntrySequence > lastMarkedSeqRef.current &&
-      document.hasFocus()
-    ) {
-      lastMarkedSeqRef.current = maxEntrySequence;
-      onMarkRead(maxEntrySequence);
+    const flushMarkRead = () => {
+      const seq = maxEntrySequenceRef.current;
+      const markRead = onMarkReadRef.current;
+      if (
+        isAtBottomRef.current &&
+        markRead &&
+        seq != null &&
+        seq > lastMarkedSeqRef.current &&
+        document.hasFocus()
+      ) {
+        lastMarkedSeqRef.current = seq;
+        markRead(seq);
+      }
+    };
+
+    const evaluateScroll = () => {
+      rafId = null;
+      isAtBottomRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
+      if (!supportsScrollEnd) {
+        if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+        fallbackTimer = setTimeout(() => {
+          fallbackTimer = null;
+          flushMarkRead();
+        }, 120);
+      }
+    };
+
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(evaluateScroll);
+    };
+
+    const onScrollEnd = () => {
+      isAtBottomRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 96;
+      flushMarkRead();
+    };
+
+    node.addEventListener('scroll', onScroll, { passive: true });
+    if (supportsScrollEnd) {
+      node.addEventListener('scrollend', onScrollEnd);
     }
-  };
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+      node.removeEventListener('scroll', onScroll);
+      if (supportsScrollEnd) {
+        node.removeEventListener('scrollend', onScrollEnd);
+      }
+    };
+  }, []);
 
   // Smart auto-scroll: use instant "auto" scrolling during streaming to avoid
   // smooth-scroll animation fighting on every frame.
@@ -175,7 +221,7 @@ export const ConversationTimeline = memo(function ConversationTimeline({
   const showLiveTurn = liveTurn != null;
 
   return (
-    <div className="agent-conversation-history" ref={historyRef} onScroll={handleScroll}>
+    <div className="agent-conversation-history" ref={historyRef}>
       {loading && (
         <div className="agent-conversation-state">
           <LoaderIcon className="animate-spin" size={18} /> Opening {agentName}…
@@ -383,6 +429,7 @@ export const ConversationTimeline = memo(function ConversationTimeline({
           <div
             key={item.key}
             className={`agent-turn-with-receipts${isDeferredHistorical ? " agent-turn-deferred" : ""}`}
+            data-group-start={isGroupStart || undefined}
           >
             <AgentTurnFrame
               name={speakerName(item.agentId)}
@@ -467,7 +514,11 @@ export const ConversationTimeline = memo(function ConversationTimeline({
       {visibleFinishedLiveTurns.map((turn) => {
         const isGroupStart = takeSpeechGroup(agentSpeechKey(turn.agentId));
         return (
-          <div key={`finished-${turn.turnId}`} className="agent-turn-with-receipts">
+          <div
+            key={`finished-${turn.turnId}`}
+            className="agent-turn-with-receipts"
+            data-group-start={isGroupStart || undefined}
+          >
             <AgentTurnFrame
               name={speakerName(turn.agentId)}
               working={false}
@@ -479,37 +530,47 @@ export const ConversationTimeline = memo(function ConversationTimeline({
         );
       })}
 
-      {parallelLiveTurns.map((turn) => (
-        <div key={`parallel-${turn.turnId}`} className="agent-turn-with-receipts">
-          <AgentTurnFrame
-            name={speakerName(turn.agentId)}
-            working={!turn.endTime}
-            color={speakerColor(turn.agentId)}
-            entry={liveTurnEntry(turn)}
-            isGroupStart={takeSpeechGroup(agentSpeechKey(turn.agentId))}
-          />
-        </div>
-      ))}
-
-      {showLiveTurn && liveTurn && (
-        <div className="agent-turn-with-receipts">
-          <AgentTurnFrame
-            name={speakerName(liveTurn.agentId)}
-            working={!liveTurn.endTime}
-            color={speakerColor(liveTurn.agentId)}
-            entry={liveTurnEntry(liveTurn)}
-            isGroupStart={takeSpeechGroup(agentSpeechKey(liveTurn.agentId))}
-          />
-          {liveReplyReceipts.map((event) => (
-            <ReplyReceipt
-              key={`reply-live-${event.message_id ?? event.payload.to}`}
-              fromName={agentName}
-              toName={event.payload.to}
-              status={deliveryStatus(event.message_id, "Delivered")}
+      {parallelLiveTurns.map((turn) => {
+        const isGroupStart = takeSpeechGroup(agentSpeechKey(turn.agentId));
+        return (
+          <div
+            key={`parallel-${turn.turnId}`}
+            className="agent-turn-with-receipts"
+            data-group-start={isGroupStart || undefined}
+          >
+            <AgentTurnFrame
+              name={speakerName(turn.agentId)}
+              working={!turn.endTime}
+              color={speakerColor(turn.agentId)}
+              entry={liveTurnEntry(turn)}
+              isGroupStart={isGroupStart}
             />
-          ))}
-        </div>
-      )}
+          </div>
+        );
+      })}
+
+      {showLiveTurn && liveTurn && (() => {
+        const isGroupStart = takeSpeechGroup(agentSpeechKey(liveTurn.agentId));
+        return (
+          <div className="agent-turn-with-receipts" data-group-start={isGroupStart || undefined}>
+            <AgentTurnFrame
+              name={speakerName(liveTurn.agentId)}
+              working={!liveTurn.endTime}
+              color={speakerColor(liveTurn.agentId)}
+              entry={liveTurnEntry(liveTurn)}
+              isGroupStart={isGroupStart}
+            />
+            {liveReplyReceipts.map((event) => (
+              <ReplyReceipt
+                key={`reply-live-${event.message_id ?? event.payload.to}`}
+                fromName={agentName}
+                toName={event.payload.to}
+                status={deliveryStatus(event.message_id, "Delivered")}
+              />
+            ))}
+          </div>
+        );
+      })()}
 
       {pendingApprovals.map((approval) => (
         <ApprovalCard

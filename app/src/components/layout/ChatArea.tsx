@@ -12,6 +12,7 @@ import {
 
 const PREPEND_PREPARE_THRESHOLD_PX = 800;
 const SCROLL_IDLE_FALLBACK_MS = 120;
+const EMPTY_FORCE_MOUNT = new Set<string>();
 
 interface ChatAreaProps {
   entryIds: string[];
@@ -42,6 +43,8 @@ export const ChatArea = memo(function ChatArea({
   const allPrompts = useSelector((state: RootState) => state.chat.allPrompts[activeSessionId ?? '']);
   const visiblePromptsCount = useSelector((state: RootState) => state.chat.visiblePromptsCount[activeSessionId ?? '']);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const isLoadingOlderRef = useRef(false);
+  isLoadingOlderRef.current = isLoadingOlder;
   const prependAnchorRef = useRef(new PrependScrollAnchor());
   const entriesBeforePrependRef = useRef<Set<string> | null>(null);
   const seenPrependedEntriesRef = useRef(new Set<string>());
@@ -133,10 +136,11 @@ export const ChatArea = memo(function ChatArea({
     }
   }, [entryIds, isLoadingOlder, restoreAnchor, scheduleInitialPrependSettle]);
 
-  // Keep correcting while the user is idle at the prepend boundary. There is
-  // intentionally no timeout: syntax highlighting and images can resolve well
-  // after one second. Explicit wheel/touch/pointer intent cancels preservation.
+  // Keep correcting while the user is idle at the prepend boundary. Only observe
+  // content resizes while a prepend transaction is active so normal scrolling
+  // and streaming pay zero duplicate ResizeObserver cost.
   useEffect(() => {
+    if (!isLoadingOlder) return;
     const content = contentRef.current;
     if (!content || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => {
@@ -154,7 +158,7 @@ export const ChatArea = memo(function ChatArea({
     return () => {
       ro.disconnect();
     };
-  }, [contentRef, restoreAnchor, scheduleInitialPrependSettle]);
+  }, [contentRef, isLoadingOlder, restoreAnchor, scheduleInitialPrependSettle]);
 
   useEffect(() => () => cancelSettleFrames(), [cancelSettleFrames]);
 
@@ -172,11 +176,12 @@ export const ChatArea = memo(function ChatArea({
   const forceMountIds = useMemo(
     () => isLoadingOlder
       ? entriesThroughAnchor(entryIds, prependAnchorRef.current.anchorId())
-      : new Set<string>(),
+      : EMPTY_FORCE_MOUNT,
     [entryIds, isLoadingOlder],
   );
 
   const cancelPrependPreservation = useCallback(() => {
+    if (!prependAnchorRef.current.isActive() && !isLoadingOlderRef.current) return;
     prependAnchorRef.current.cancel();
     entriesBeforePrependRef.current = null;
     seenPrependedEntriesRef.current.clear();
@@ -192,20 +197,23 @@ export const ChatArea = memo(function ChatArea({
     }
   }, [cancelPendingPrepend, cancelPrependPreservation, isProcessing]);
 
+  const hasMorePrompts = visiblePromptsCount < (allPrompts?.length ?? 0);
+
+  // Check pure JS guards BEFORE touching target.scrollTop so normal scrolling
+  // when all prompts are already loaded triggers zero layout reads.
   const canPrepend = useCallback((target: HTMLDivElement) => (
-    target.scrollTop <= PREPEND_PREPARE_THRESHOLD_PX &&
-    visiblePromptsCount < allPrompts.length &&
+    hasMorePrompts &&
     !isLoadingOlder &&
     !isProcessing &&
     Boolean(activeSessionId) &&
-    entryIds.length > 0
+    entryIds.length > 0 &&
+    target.scrollTop <= PREPEND_PREPARE_THRESHOLD_PX
   ), [
     activeSessionId,
-    allPrompts.length,
     entryIds.length,
+    hasMorePrompts,
     isLoadingOlder,
     isProcessing,
-    visiblePromptsCount,
   ]);
 
   const commitPendingPrepend = useCallback(() => {
@@ -256,31 +264,51 @@ export const ChatArea = memo(function ChatArea({
 
   useEffect(() => () => cancelPendingPrepend(), [cancelPendingPrepend]);
 
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
+  const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    if (!hasMorePrompts && !pendingPrependRef.current) return;
     const target = e.currentTarget;
     if (!canPrepend(target)) {
-      cancelPendingPrepend();
+      if (pendingPrependRef.current) cancelPendingPrepend();
       return;
     }
     schedulePendingPrepend();
-  };
+  }, [canPrepend, cancelPendingPrepend, hasMorePrompts, schedulePendingPrepend]);
 
-  const handleMovingScrollIntent = () => {
-    cancelPrependPreservation();
+  const handleMovingScrollIntent = useCallback(() => {
+    if (prependAnchorRef.current.isActive() || isLoadingOlderRef.current) {
+      cancelPrependPreservation();
+    }
+    if (!hasMorePrompts) {
+      if (pendingPrependRef.current) cancelPendingPrepend();
+      return;
+    }
     const target = scrollRef.current;
     if (target && canPrepend(target)) {
       schedulePendingPrepend();
-    } else {
+    } else if (pendingPrependRef.current) {
       cancelPendingPrepend();
     }
-  };
+  }, [canPrepend, cancelPendingPrepend, cancelPrependPreservation, hasMorePrompts, schedulePendingPrepend, scrollRef]);
 
-  const handlePointerDown = () => {
-    cancelPendingPrepend();
+  // Attach wheel & touchmove as passive native listeners so macOS WKWebView
+  // keeps trackpad scrolling on the 120Hz compositor thread without waiting on JS.
+  useEffect(() => {
+    const target = scrollRef.current;
+    if (!target) return;
+    target.addEventListener('wheel', handleMovingScrollIntent, { passive: true });
+    target.addEventListener('touchmove', handleMovingScrollIntent, { passive: true });
+    return () => {
+      target.removeEventListener('wheel', handleMovingScrollIntent);
+      target.removeEventListener('touchmove', handleMovingScrollIntent);
+    };
+  }, [handleMovingScrollIntent, scrollRef]);
+
+  const handlePointerDown = useCallback(() => {
+    if (pendingPrependRef.current) cancelPendingPrepend();
     cancelPrependPreservation();
-  };
+  }, [cancelPendingPrepend, cancelPrependPreservation]);
 
-  const handleScrollKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+  const handleScrollKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (
       [
         'ArrowUp',
@@ -294,7 +322,7 @@ export const ChatArea = memo(function ChatArea({
     ) {
       handleMovingScrollIntent();
     }
-  };
+  }, [handleMovingScrollIntent]);
 
   return (
     <div className="chat-container">
@@ -302,8 +330,6 @@ export const ChatArea = memo(function ChatArea({
         className="chat-history"
         ref={scrollRef}
         onScroll={handleScroll}
-        onWheel={handleMovingScrollIntent}
-        onTouchMove={handleMovingScrollIntent}
         onPointerDown={handlePointerDown}
         onKeyDown={handleScrollKeyDown}
       >
@@ -324,7 +350,7 @@ export const ChatArea = memo(function ChatArea({
               forceVisible={forceMountIds.has(id) || index >= entryIds.length - 3}
               estimatedHeight={entryHeightLedgerRef.current.get(id)}
               onHeightChange={handleEntryHeightChange}
-              onReady={handleEntryReady}
+              onReady={isLoadingOlder ? handleEntryReady : undefined}
               onSend={onSend}
             />
           ))}

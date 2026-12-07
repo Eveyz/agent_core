@@ -1,4 +1,4 @@
-import { useRef, useEffect, useState, memo, RefObject } from 'react';
+import { useRef, useEffect, useState, startTransition, memo, RefObject } from 'react';
 import { EntryRow } from './EntryRow';
 
 interface LazyEntryProps {
@@ -20,7 +20,8 @@ interface LazyEntryProps {
 }
 
 const PLACEHOLDER_MIN_HEIGHT = 160;
-const ROOT_MARGIN = '400px 0px 400px 0px';
+// Generous pre-render buffer so fast macOS trackpad flicks rarely hit unmounted placeholders.
+const ROOT_MARGIN = '1400px 0px 1400px 0px';
 
 // ── Shared observer pools (1 observer per scroll root instead of 1 per entry) ──
 
@@ -144,7 +145,11 @@ export const LazyEntry = memo(function LazyEntry({
   useEffect(() => {
     const el = wrapperRef.current;
     if (!el) return;
-    return observeIntersection(scrollRoot, el, setNearViewport);
+    return observeIntersection(scrollRoot, el, (isIntersecting) => {
+      startTransition(() => {
+        setNearViewport(isIntersecting);
+      });
+    });
   }, [scrollRoot]);
 
   useEffect(() => {

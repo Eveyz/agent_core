@@ -485,10 +485,13 @@
   gap: 8px;
   padding: 28px max(var(--conversation-gutter), calc((100% - var(--conversation-column)) / 2)) 16px;
   scroll-padding-bottom: 20px;
+  overscroll-behavior-y: contain;
+  will-change: scroll-position;
+  transform: translateZ(0);
 }
 
 .agent-conversation-user-group[data-group-start],
-.agent-turn-with-receipts:has(.agent-assistant-turn[data-group-start]),
+.agent-turn-with-receipts[data-group-start],
 .agent-protocol-event {
   margin-top: 14px;
 }

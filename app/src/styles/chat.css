@@ -97,6 +97,7 @@
   position: relative;
   z-index: 1;
   width: 100%;
+  contain: layout style paint;
 }
 
 .chat-history {
@@ -107,6 +108,11 @@
   position: relative;
   z-index: 1;
   overflow-anchor: none;
+  overscroll-behavior-y: contain;
+  /* Promote scroller to its own GPU compositing layer so macOS WKWebView
+     tracks 120Hz trackpad momentum without re-rasterizing background layers. */
+  will-change: scroll-position;
+  transform: translateZ(0);
 }
 
 /* Overlay so the spinner does not change scrollHeight while loading older prompts. */
