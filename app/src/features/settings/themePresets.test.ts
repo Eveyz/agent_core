@@ -2,15 +2,20 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   APPEARANCE_STORAGE_KEY,
+  DEFAULT_FONT_PRESET,
   DEFAULT_THEME_PRESET,
+  FONT_PRESETS,
+  FONT_PRESET_STORAGE_KEY,
   THEME_PRESETS,
   THEME_PRESET_STORAGE_KEY,
   loadAppearance,
+  loadFontPreset,
   loadThemePreset,
   normalizeAppearance,
+  normalizeFontPreset,
   normalizeThemePreset,
 } from './themePresets';
-import settingsReducer, { setAppearance, setThemePreset } from './settingsSlice';
+import settingsReducer, { setAppearance, setFontPreset, setThemePreset } from './settingsSlice';
 
 describe('themePresets', () => {
   beforeEach(() => {
@@ -63,5 +68,24 @@ describe('themePresets', () => {
     expect(backToSystem.appearance).toBe('system');
     expect(localStorage.getItem(APPEARANCE_STORAGE_KEY)).toBeNull();
     expect(loadAppearance()).toBe('system');
+  });
+
+  it('defaults to editorial-serif and persists all 4 font presets cleanly', () => {
+    expect(FONT_PRESETS.map((p) => p.id)).toEqual([
+      'editorial-serif',
+      'claude-hybrid',
+      'modern-sans',
+      'terminal-mono',
+    ]);
+    expect(normalizeFontPreset('claude-hybrid')).toBe('claude-hybrid');
+    expect(normalizeFontPreset('bogus-font')).toBe(DEFAULT_FONT_PRESET);
+
+    const initial = settingsReducer(undefined, { type: '@@INIT' });
+    expect(initial.fontPreset).toBe('editorial-serif');
+
+    const withHybrid = settingsReducer(initial, setFontPreset('claude-hybrid'));
+    expect(withHybrid.fontPreset).toBe('claude-hybrid');
+    expect(localStorage.getItem(FONT_PRESET_STORAGE_KEY)).toBe('claude-hybrid');
+    expect(loadFontPreset()).toBe('claude-hybrid');
   });
 });

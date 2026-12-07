@@ -1,10 +1,13 @@
 import { useEffect } from 'react';
 import {
   APPEARANCE_STORAGE_KEY,
+  FONT_PRESET_STORAGE_KEY,
   THEME_PRESET_STORAGE_KEY,
   normalizeAppearance,
+  normalizeFontPreset,
   normalizeThemePreset,
   type AppearanceMode,
+  type FontPresetId,
   type ThemePresetId,
 } from '../features/settings/themePresets';
 
@@ -18,12 +21,22 @@ function syncColorSchemeMeta(appearance: AppearanceMode) {
 export function useThemeEffect(
   appearance: AppearanceMode,
   themePreset: ThemePresetId,
-  onExternalSync?: (next: { appearance?: AppearanceMode; themePreset?: ThemePresetId }) => void,
+  fontPreset: FontPresetId,
+  onExternalSync?: (next: {
+    appearance?: AppearanceMode;
+    themePreset?: ThemePresetId;
+    fontPreset?: FontPresetId;
+  }) => void,
 ) {
   useEffect(() => {
     const root = document.documentElement;
     root.setAttribute('data-theme-preset', normalizeThemePreset(themePreset));
   }, [themePreset]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-font-preset', normalizeFontPreset(fontPreset));
+  }, [fontPreset]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -53,6 +66,8 @@ export function useThemeEffect(
         onExternalSync({ appearance: normalizeAppearance(e.newValue) });
       } else if (e.key === THEME_PRESET_STORAGE_KEY) {
         onExternalSync({ themePreset: normalizeThemePreset(e.newValue) });
+      } else if (e.key === FONT_PRESET_STORAGE_KEY) {
+        onExternalSync({ fontPreset: normalizeFontPreset(e.newValue) });
       }
     };
     window.addEventListener('storage', handleStorage);

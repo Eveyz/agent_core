@@ -25,7 +25,7 @@ import {
   goalCleared,
   plansHydrated,
 } from './features/chat/chatSlice';
-import { openSettings, fetchConfig, setAppearance, setThemePreset } from './features/settings/settingsSlice';
+import { openSettings, fetchConfig, setAppearance, setThemePreset, setFontPreset } from './features/settings/settingsSlice';
 import { fetchAgents } from './features/agents/agentSlice';
 import {
   fetchProjects,
@@ -133,6 +133,7 @@ function App() {
   const defaultModel = useSelector((state: RootState) => state.settings.config?.default_model || '');
   const appearance = useSelector((state: RootState) => state.settings.appearance);
   const themePreset = useSelector((state: RootState) => state.settings.themePreset);
+  const fontPreset = useSelector((state: RootState) => state.settings.fontPreset);
   const settingsIsOpen = useSelector((state: RootState) => state.settings.isOpen);
   
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
@@ -203,13 +204,18 @@ function App() {
   usePreviewToolHandler();
 
   const handleExternalThemeSync = useCallback(
-    (next: { appearance?: 'system' | 'dark' | 'light'; themePreset?: 'warm-paper' | 'swiss-hairline' | 'precision-graphite' | 'nordic-mist' }) => {
+    (next: {
+      appearance?: 'system' | 'dark' | 'light';
+      themePreset?: 'warm-paper' | 'swiss-hairline' | 'precision-graphite' | 'nordic-mist';
+      fontPreset?: 'editorial-serif' | 'claude-hybrid' | 'modern-sans' | 'terminal-mono';
+    }) => {
       if (next.appearance) dispatch(setAppearance(next.appearance));
       if (next.themePreset) dispatch(setThemePreset(next.themePreset));
+      if (next.fontPreset) dispatch(setFontPreset(next.fontPreset));
     },
     [dispatch],
   );
-  useThemeEffect(appearance, themePreset, handleExternalThemeSync);
+  useThemeEffect(appearance, themePreset, fontPreset, handleExternalThemeSync);
 
   const runId = useSelector((state: RootState) => {
     const sid = state.project.activeSessionId;

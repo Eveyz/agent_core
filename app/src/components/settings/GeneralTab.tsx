@@ -9,9 +9,11 @@ import MoonIcon from 'lucide-react/dist/esm/icons/moon.mjs';
 import {
   setAppearance,
   setThemePreset,
+  setFontPreset,
   setAgentTrace,
 } from '../../features/settings/settingsSlice';
 import {
+  FONT_PRESETS,
   THEME_PRESETS,
   type AppearanceMode,
 } from '../../features/settings/themePresets';
@@ -41,6 +43,7 @@ export default function GeneralTab() {
   const config = useSelector((state: RootState) => state.settings.config);
   const appearance = useSelector((state: RootState) => state.settings.appearance);
   const themePreset = useSelector((state: RootState) => state.settings.themePreset);
+  const fontPreset = useSelector((state: RootState) => state.settings.fontPreset);
   const agentTrace = useSelector((state: RootState) => state.settings.agentTrace);
   const dispatch = useDispatch();
   const systemPrefersDark = useSystemPrefersDark();
@@ -169,6 +172,49 @@ export default function GeneralTab() {
                         <span className="theme-preset-dots" aria-hidden="true">
                           <span style={{ background: palette.canvas }} />
                           <span style={{ background: palette.accent }} />
+                        </span>
+                      )}
+                    </span>
+                    <span className="theme-preset-desc">{t(preset.descriptionKey)}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="settings-field settings-field-top">
+          <label className="settings-label">{t('settings.general.fontStyle')}</label>
+          <div
+            className="font-preset-grid"
+            role="radiogroup"
+            aria-label={t('settings.general.fontStyle')}
+          >
+            {FONT_PRESETS.map((preset) => {
+              const active = fontPreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`font-preset-card${active ? ' active' : ''}`}
+                  onClick={() => dispatch(setFontPreset(preset.id))}
+                >
+                  <span
+                    className="font-preset-specimen"
+                    style={{ fontFamily: preset.previewFont }}
+                    aria-hidden="true"
+                  >
+                    <span className="font-preset-latin">{preset.sampleLatin}</span>
+                    <span className="font-preset-cjk">{preset.sampleCjk}</span>
+                  </span>
+                  <span className="font-preset-info">
+                    <span className="theme-preset-header">
+                      <span className="theme-preset-name">{t(preset.nameKey)}</span>
+                      {active && (
+                        <span className="theme-preset-check" aria-hidden="true">
+                          <CheckIcon size={11} strokeWidth={2.8} />
                         </span>
                       )}
                     </span>

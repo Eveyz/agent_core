@@ -16,6 +16,7 @@
       "application": "Application",
       "appearance": "Appearance",
       "themeStyle": "Theme Style",
+      "fontStyle": "Typography",
       "language": "Language",
       "showThinking": "Show thinking",
       "showThinkingEnabled": "Show thinking process in the chat timeline",
@@ -47,6 +48,24 @@
         "nordicMist": {
           "name": "Nordic Mist",
           "description": "Low-fatigue sage canvas with pine accents for long sessions"
+        }
+      },
+      "fontPresets": {
+        "editorialSerif": {
+          "name": "Editorial Serif",
+          "description": "Newsreader & Songti serif for warm newspaper-grade reading"
+        },
+        "claudeHybrid": {
+          "name": "Editorial Hybrid",
+          "description": "Newsreader serif Latin & headings paired with crisp PingFang CJK"
+        },
+        "modernSans": {
+          "name": "Modern Sans",
+          "description": "Clean geometric Geist Sans across UI and conversation"
+        },
+        "terminalMono": {
+          "name": "Terminal Mono",
+          "description": "Geist Mono prose for a focused Claude Code CLI feel"
         }
       }
     }

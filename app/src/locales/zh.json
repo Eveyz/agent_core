@@ -16,6 +16,7 @@
       "application": "应用程序",
       "appearance": "深浅模式",
       "themeStyle": "主题风格",
+      "fontStyle": "字体排版",
       "language": "语言",
       "showThinking": "显示思考过程",
       "showThinkingEnabled": "在对话时间线中显示思考过程",
@@ -47,6 +48,24 @@
         "nordicMist": {
           "name": "北欧雾青",
           "description": "低疲劳雾青纸面 + 深松绿，适合久看"
+        }
+      },
+      "fontPresets": {
+        "editorialSerif": {
+          "name": "报刊衬线",
+          "description": "Newsreader + 宋体，温润克制的报刊长文质感"
+        },
+        "claudeHybrid": {
+          "name": "杂志混排",
+          "description": "衬线英文与标题 + 苹方清晰中文，暗色极佳"
+        },
+        "modernSans": {
+          "name": "现代无衬线",
+          "description": "Geist Sans 几何无衬线，利落干净"
+        },
+        "terminalMono": {
+          "name": "终端等宽",
+          "description": "Geist Mono 等宽排版，Claude Code CLI 风格"
         }
       }
     }

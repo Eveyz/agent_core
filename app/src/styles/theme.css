@@ -139,14 +139,21 @@
   --overlay-0_6:   rgba(255, 248, 236, 0.60);
 
   /* ── Fonts ──
-     UI keeps Geist + a narrow CJK-punctuation override so ，。！？「」
-     don't inherit Latin em-box widths.
-     Chat prose additionally remaps ASCII () , . : ; ! ? to the same
-     Chinese face — models often emit half-width punct in Chinese, and
-     Geist's glyphs read as thin "boxes" / jam into neighbors. */
+     UI chrome stays crisp Geist Sans; reading prose & display headings default
+     to Newsreader Variable (optical-size editorial newspaper serif) paired with
+     Songti / Source Han Serif CJK, switchable via [data-font-preset]. */
   --font-sans: 'CJK Punctuation', 'Geist Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  --font-prose: 'CJK Prose Punctuation', 'Geist Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-display: 'CJK Serif Punctuation', 'Newsreader Variable', ui-serif, 'New York', Georgia, 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC', 'STSong', 'PingFang SC', serif;
+  --font-prose: 'CJK Serif Punctuation', 'Newsreader Variable', ui-serif, 'New York', Georgia, 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC', 'STSong', 'PingFang SC', serif;
   --font-mono: 'Geist Mono', 'SF Mono', 'Menlo', 'Consolas', monospace;
+
+  /* ── Prose Typographic Scale (Editorial Serif default) ── */
+  --prose-font-size: 0.96875rem;
+  --prose-user-font-size: 0.9375rem;
+  --prose-line-height: 1.82;
+  --prose-heading-weight: 500;
+  --prose-heading-tracking: -0.02em;
+  --prose-blockquote-style: italic;
 
   /* ── Radius ── */
   --radius-xs:   4px;
@@ -635,10 +642,64 @@
   --code-scrollbar-thumb-hover: #9fb3a5;
 }
 
+/* ── Typography Presets (independent of color theme) ───────────── */
+[data-font-preset="claude-hybrid"] {
+  --font-display: 'CJK Prose Punctuation', 'Newsreader Variable', ui-serif, 'New York', Georgia, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', serif;
+  --font-prose: 'CJK Prose Punctuation', 'Newsreader Variable', ui-serif, 'New York', Georgia, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans SC', 'Microsoft YaHei', serif;
+  --prose-font-size: 0.9375rem;
+  --prose-user-font-size: 0.90625rem;
+  --prose-line-height: 1.78;
+  --prose-heading-weight: 500;
+  --prose-heading-tracking: -0.018em;
+  --prose-blockquote-style: italic;
+}
+
+[data-font-preset="modern-sans"] {
+  --font-display: var(--font-sans);
+  --font-prose: 'CJK Prose Punctuation', 'Geist Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --prose-font-size: 0.875rem;
+  --prose-user-font-size: 0.875rem;
+  --prose-line-height: 1.75;
+  --prose-heading-weight: 600;
+  --prose-heading-tracking: -0.01em;
+  --prose-blockquote-style: normal;
+}
+
+[data-font-preset="terminal-mono"] {
+  --font-display: 'CJK Prose Punctuation', 'Geist Mono', 'SF Mono', 'Menlo', 'PingFang SC', monospace;
+  --font-prose: 'CJK Prose Punctuation', 'Geist Mono', 'SF Mono', 'Menlo', 'PingFang SC', monospace;
+  --prose-font-size: 0.84375rem;
+  --prose-user-font-size: 0.84375rem;
+  --prose-line-height: 1.72;
+  --prose-heading-weight: 600;
+  --prose-heading-tracking: -0.015em;
+  --prose-blockquote-style: normal;
+}
+
 /* ── CJK punctuation override ─────────────────────────────────────
    Latin UI fonts often ship half-width / wrong-metric glyphs for
    full-width Chinese punctuation. These faces only cover punctuation
    ranges and resolve to local system Chinese fonts. */
+@font-face {
+  font-family: 'CJK Serif Punctuation';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src:
+    local('Source Han Serif SC'),
+    local('Noto Serif SC'),
+    local('Noto Serif CJK SC'),
+    local('Songti SC'),
+    local('STSong'),
+    local('PingFang SC');
+  unicode-range:
+    U+3000-303F, /* CJK Symbols and Punctuation */
+    U+FF00-FFEF, /* Halfwidth and Fullwidth Forms */
+    U+2010-2027, /* General punctuation (quotes, dashes, ellipsis) */
+    U+00B7,      /* · middle dot */
+    U+30FB;      /* ・ */
+}
+
 @font-face {
   font-family: 'CJK Punctuation';
   font-style: normal;

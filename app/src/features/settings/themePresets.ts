@@ -6,6 +6,21 @@ export type ThemePresetId =
 
 export type AppearanceMode = 'system' | 'dark' | 'light';
 
+export type FontPresetId =
+  | 'editorial-serif'
+  | 'claude-hybrid'
+  | 'modern-sans'
+  | 'terminal-mono';
+
+export interface FontPresetMeta {
+  id: FontPresetId;
+  nameKey: string;
+  descriptionKey: string;
+  sampleLatin: string;
+  sampleCjk: string;
+  previewFont: string;
+}
+
 export interface ThemePresetMeta {
   id: ThemePresetId;
   nameKey: string;
@@ -19,6 +34,43 @@ export interface ThemePresetMeta {
 export const DEFAULT_THEME_PRESET: ThemePresetId = 'warm-paper';
 export const THEME_PRESET_STORAGE_KEY = 'agent_core_theme_preset';
 export const APPEARANCE_STORAGE_KEY = 'agent_core_appearance';
+export const DEFAULT_FONT_PRESET: FontPresetId = 'editorial-serif';
+export const FONT_PRESET_STORAGE_KEY = 'agent_core_font_preset';
+
+export const FONT_PRESETS: readonly FontPresetMeta[] = [
+  {
+    id: 'editorial-serif',
+    nameKey: 'settings.general.fontPresets.editorialSerif.name',
+    descriptionKey: 'settings.general.fontPresets.editorialSerif.description',
+    sampleLatin: 'Aa',
+    sampleCjk: '报刊',
+    previewFont: "'Newsreader Variable', ui-serif, 'New York', Georgia, 'Source Han Serif SC', 'Noto Serif SC', 'Songti SC', serif",
+  },
+  {
+    id: 'claude-hybrid',
+    nameKey: 'settings.general.fontPresets.claudeHybrid.name',
+    descriptionKey: 'settings.general.fontPresets.claudeHybrid.description',
+    sampleLatin: 'Aa',
+    sampleCjk: '混排',
+    previewFont: "'Newsreader Variable', ui-serif, 'New York', Georgia, 'PingFang SC', 'Hiragino Sans GB', sans-serif",
+  },
+  {
+    id: 'modern-sans',
+    nameKey: 'settings.general.fontPresets.modernSans.name',
+    descriptionKey: 'settings.general.fontPresets.modernSans.description',
+    sampleLatin: 'Aa',
+    sampleCjk: '现代',
+    previewFont: "'Geist Sans', -apple-system, 'PingFang SC', sans-serif",
+  },
+  {
+    id: 'terminal-mono',
+    nameKey: 'settings.general.fontPresets.terminalMono.name',
+    descriptionKey: 'settings.general.fontPresets.terminalMono.description',
+    sampleLatin: 'Aa',
+    sampleCjk: '终端',
+    previewFont: "'Geist Mono', 'SF Mono', 'Menlo', 'PingFang SC', monospace",
+  },
+] as const;
 
 export const THEME_PRESETS: readonly ThemePresetMeta[] = [
   {
@@ -60,12 +112,20 @@ export const THEME_PRESETS: readonly ThemePresetMeta[] = [
 ] as const;
 
 const VALID_THEME_PRESETS = new Set<string>(THEME_PRESETS.map((p) => p.id));
+const VALID_FONT_PRESETS = new Set<string>(FONT_PRESETS.map((p) => p.id));
 
 export function normalizeThemePreset(raw: unknown): ThemePresetId {
   if (typeof raw === 'string' && VALID_THEME_PRESETS.has(raw)) {
     return raw as ThemePresetId;
   }
   return DEFAULT_THEME_PRESET;
+}
+
+export function normalizeFontPreset(raw: unknown): FontPresetId {
+  if (typeof raw === 'string' && VALID_FONT_PRESETS.has(raw)) {
+    return raw as FontPresetId;
+  }
+  return DEFAULT_FONT_PRESET;
 }
 
 export function normalizeAppearance(raw: unknown): AppearanceMode {
@@ -80,6 +140,14 @@ export function loadThemePreset(): ThemePresetId {
     return normalizeThemePreset(localStorage.getItem(THEME_PRESET_STORAGE_KEY));
   } catch {
     return DEFAULT_THEME_PRESET;
+  }
+}
+
+export function loadFontPreset(): FontPresetId {
+  try {
+    return normalizeFontPreset(localStorage.getItem(FONT_PRESET_STORAGE_KEY));
+  } catch {
+    return DEFAULT_FONT_PRESET;
   }
 }
 
