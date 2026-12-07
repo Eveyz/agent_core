@@ -567,6 +567,40 @@ Shenzhen ok
       'weather-shanghai',
     );
   });
+
+  it('restores the latest assistant cacheHitRate across multi-iteration tool prompts', async () => {
+    const { reducer } = await loadModules();
+    let state = reducer(undefined, { type: '@@INIT' });
+
+    state = reducer(state, {
+      type: 'project/resumeSession/fulfilled',
+      payload: {
+        meta: { id: 's-cache' },
+        messages: [],
+        prompts: [{
+          id: 'p-cache',
+          session_id: 's-cache',
+          turn_index: 1,
+          status: 'completed',
+          model: 'anthropic/claude-sonnet-4',
+          token_usage: {},
+          started_at: null,
+          ended_at: null,
+          created_at: '',
+          messages: [
+            { role: 'user', content: 'run diagnostics' },
+            { role: 'assistant', content: 'step 1', metadata: { cacheHitRate: 0 } },
+            { role: 'tool', content: 'ok', tool_call_id: 'c1', name: 'bash' },
+            { role: 'assistant', content: 'final answer', metadata: { cacheHitRate: 0.84 } },
+          ],
+        }],
+      },
+      meta: { arg: 's-cache' },
+    });
+
+    const turn = state.entries['s-cache'].find((entry) => entry.type === 'turn');
+    expect(turn?.cacheHitRate).toBe(0.84);
+  });
 });
 
 describe('runtime notice and error events', () => {

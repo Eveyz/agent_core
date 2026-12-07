@@ -313,6 +313,14 @@ function rebuildEntries(state: ChatState, sessionId: string) {
 
         const segmentAssistant = segment.messages.find((message) => message.role === 'assistant');
         const segmentMetadata = segmentAssistant?.metadata;
+        let segmentCacheHitRate: number | undefined = undefined;
+        for (let i = segment.messages.length - 1; i >= 0; i--) {
+          const msg = segment.messages[i];
+          if (msg.role === 'assistant' && typeof msg.metadata?.cacheHitRate === 'number' && msg.metadata.cacheHitRate >= 0) {
+            segmentCacheHitRate = msg.metadata.cacheHitRate;
+            break;
+          }
+        }
         let blocks = Array.isArray(segmentMetadata?.blocks)
           ? [...segmentMetadata.blocks] as TurnBlock[]
           : canonicalBlocks(segment.messages);
@@ -329,7 +337,7 @@ function rebuildEntries(state: ChatState, sessionId: string) {
           subagentIds: hydrated.subagentIds.length > 0 ? hydrated.subagentIds : undefined,
           startTime: segmentMetadata?.startTime ?? promptStartTime,
           endTime: segmentMetadata?.endTime ?? (isCompletedStatus ? promptEndTime : undefined),
-          cacheHitRate: segmentMetadata?.cacheHitRate,
+          cacheHitRate: segmentCacheHitRate,
           turnIds: segmentMetadata?.turnIds,
           interrupted: prompt.status === 'interrupted' || prompt.status === 'cancelled',
         });
@@ -393,6 +401,14 @@ function rebuildEntries(state: ChatState, sessionId: string) {
       endTime = meta.endTime;
       cacheHitRate = meta.cacheHitRate;
       turnIds = meta.turnIds;
+    }
+    // Prefer the most recent assistant message's cacheHitRate in multi-iteration tool prompts.
+    for (let i = prompt.messages.length - 1; i >= 0; i--) {
+      const msg = prompt.messages[i];
+      if (msg.role === 'assistant' && typeof msg.metadata?.cacheHitRate === 'number' && msg.metadata.cacheHitRate >= 0) {
+        cacheHitRate = msg.metadata.cacheHitRate;
+        break;
+      }
     }
 
     // Canonical fallback: fold every provider message in order. A prompt may

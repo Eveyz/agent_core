@@ -191,6 +191,9 @@ pub enum StreamEvent {
         function_name: Option<String>,
         arguments_delta: Option<String>,
     },
+    /// Terminal `finish_reason` arrived without inline usage. Continue reading
+    /// briefly for a trailing usage-only chunk (`choices: []`) or `[DONE]`.
+    FinishReason,
     Done,
     /// Usage statistics observed before the stream's terminal event.
     CacheUsage {

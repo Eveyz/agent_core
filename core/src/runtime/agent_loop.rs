@@ -312,6 +312,23 @@ pub struct StreamCollectOptions {
 }
 
 /// Collect one SSE stream into text / thinking / tool calls.
+/// Maximum time to wait for a trailing usage chunk / `[DONE]` after a
+/// `finish_reason` chunk without inline usage. Normal OpenAI/OpenRouter/vLLM
+/// streams deliver the usage chunk within milliseconds; this cap prevents a
+/// broken proxy that omits `[DONE]` from stalling the turn.
+const TRAILING_USAGE_GRACE: Duration = Duration::from_secs(2);
+
+fn merge_cache_usage(dst: &mut CacheUsage, hit: Option<u64>, miss: Option<u64>) {
+    let hit_tokens = hit.unwrap_or(0);
+    let miss_tokens = miss.unwrap_or(0);
+    // Preserve prior non-zero usage (e.g. Anthropic `message_start`) if a later
+    // delta reports zero input/cache tokens.
+    if hit_tokens + miss_tokens > 0 || dst.total() == 0 {
+        dst.hit_tokens = hit_tokens;
+        dst.miss_tokens = miss_tokens;
+    }
+}
+
 pub async fn collect_model_stream(
     stream: impl futures::Stream<Item = Result<StreamEvent>>,
     partial: &mut StreamPartial,
@@ -393,9 +410,18 @@ pub async fn collect_model_stream(
         }
     };
 
+    let mut saw_finish_reason = false;
     tokio::pin!(stream);
     loop {
         let flush_delay = tokens.pending_flush_delay();
+        let read_timeout = if saw_finish_reason {
+            Some(
+                opts.idle_timeout
+                    .map_or(TRAILING_USAGE_GRACE, |t| t.min(TRAILING_USAGE_GRACE)),
+            )
+        } else {
+            opts.idle_timeout
+        };
         let next = tokio::select! {
             biased;
             _ = async {
@@ -415,11 +441,18 @@ pub async fn collect_model_stream(
                 emit_flush(&mut tokens, false);
                 continue;
             }
-            result = next_event(&mut stream, opts.idle_timeout) => result,
+            result = next_event(&mut stream, read_timeout) => result,
         };
-        let event = match next? {
-            Some(event) => event?,
-            None => break,
+        let event = match next {
+            Ok(Some(event)) => event?,
+            Ok(None) => break,
+            Err(_) if saw_finish_reason => {
+                // Model already delivered a terminal finish_reason; proxy
+                // never sent a trailing usage chunk or [DONE] within grace.
+                tracing::debug!("stream ended cleanly after finish_reason grace window");
+                break;
+            }
+            Err(e) => return Err(e),
         };
         let now = Instant::now();
         let since = now.duration_since(stream_t0).as_millis() as u64;
@@ -574,6 +607,21 @@ pub async fn collect_model_stream(
                     }
                 }
             }
+            StreamEvent::FinishReason => {
+                stamp(
+                    "finish_reason",
+                    now,
+                    &mut last_event_at,
+                    &mut last_event_kind,
+                    &mut max_gap_ms,
+                    &mut max_gap_from,
+                    &mut max_gap_to,
+                );
+                // Flush buffered text immediately so waiting for the trailing
+                // usage chunk adds zero perceived latency for the user.
+                emit_flush(&mut tokens, true);
+                saw_finish_reason = true;
+            }
             StreamEvent::Done => {
                 stamp(
                     "done",
@@ -590,10 +638,11 @@ pub async fn collect_model_stream(
                 prompt_cache_hit_tokens,
                 prompt_cache_miss_tokens,
             } => {
-                cache_usage = CacheUsage {
-                    hit_tokens: prompt_cache_hit_tokens.unwrap_or(0),
-                    miss_tokens: prompt_cache_miss_tokens.unwrap_or(0),
-                };
+                merge_cache_usage(
+                    &mut cache_usage,
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                );
             }
             StreamEvent::CompleteWithUsage {
                 prompt_cache_hit_tokens,
@@ -608,10 +657,11 @@ pub async fn collect_model_stream(
                     &mut max_gap_from,
                     &mut max_gap_to,
                 );
-                cache_usage = CacheUsage {
-                    hit_tokens: prompt_cache_hit_tokens.unwrap_or(0),
-                    miss_tokens: prompt_cache_miss_tokens.unwrap_or(0),
-                };
+                merge_cache_usage(
+                    &mut cache_usage,
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                );
                 break;
             }
         }
@@ -909,5 +959,139 @@ mod tests {
             err.to_string().contains("interrupted"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn collect_model_stream_captures_trailing_openrouter_usage_chunk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let sse_wire = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10000,\"completion_tokens\":42,\"prompt_tokens_details\":{\"cached_tokens\":8000}}}\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse_wire.len(),
+                    sse_wire
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let stream = crate::client::streaming::SseParser::parse_stream(resp);
+        let mut partial = StreamPartial::default();
+        let on_delta = |_: &str, _: MessageDelta| {};
+        let callbacks = StreamCallbacks {
+            on_delta: &on_delta,
+            on_tool_preparing: None,
+            on_partial: None,
+        };
+        let collected = collect_model_stream(
+            stream,
+            &mut partial,
+            StreamCollectOptions {
+                lifetime_cancel: None,
+                turn_cancel: None,
+                idle_timeout: Some(Duration::from_secs(5)),
+                latency_trace: false,
+            },
+            &callbacks,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(collected.text, "ok");
+        assert_eq!(collected.cache_usage.hit_tokens, 8000);
+        assert_eq!(collected.cache_usage.miss_tokens, 2000);
+        assert!((collected.cache_usage.hit_rate() - 0.8).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn collect_model_stream_preserves_anthropic_usage_and_ignores_empty_filter_chunks() {
+        let events = vec![
+            // Leading empty-choices filter chunk (becomes empty TextDelta)
+            Ok(StreamEvent::TextDelta(String::new())),
+            // Anthropic message_start carries full prompt cache breakdown
+            Ok(StreamEvent::CacheUsage {
+                prompt_cache_hit_tokens: Some(7000),
+                prompt_cache_miss_tokens: Some(3000),
+            }),
+            Ok(StreamEvent::TextDelta("done".into())),
+            // Subsequent message_delta with zero input tokens must not clobber hit/miss
+            Ok(StreamEvent::CacheUsage {
+                prompt_cache_hit_tokens: Some(0),
+                prompt_cache_miss_tokens: Some(0),
+            }),
+            Ok(StreamEvent::FinishReason),
+            Ok(StreamEvent::Done),
+        ];
+        let mut partial = StreamPartial::default();
+        let on_delta = |_: &str, _: MessageDelta| {};
+        let callbacks = StreamCallbacks {
+            on_delta: &on_delta,
+            on_tool_preparing: None,
+            on_partial: None,
+        };
+        let collected = collect_model_stream(
+            futures::stream::iter(events),
+            &mut partial,
+            StreamCollectOptions {
+                lifetime_cancel: None,
+                turn_cancel: None,
+                idle_timeout: Some(Duration::from_secs(5)),
+                latency_trace: false,
+            },
+            &callbacks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(collected.text, "done");
+        assert_eq!(collected.cache_usage.hit_tokens, 7000);
+        assert_eq!(collected.cache_usage.miss_tokens, 3000);
+    }
+
+    #[tokio::test]
+    async fn collect_model_stream_finishes_cleanly_if_proxy_stalls_after_finish_reason() {
+        let stream = futures::stream::iter(vec![
+            Ok(StreamEvent::TextDelta("reply".into())),
+            Ok(StreamEvent::FinishReason),
+        ])
+        .chain(futures::stream::pending());
+        let mut partial = StreamPartial::default();
+        let on_delta = |_: &str, _: MessageDelta| {};
+        let callbacks = StreamCallbacks {
+            on_delta: &on_delta,
+            on_tool_preparing: None,
+            on_partial: None,
+        };
+        let collected = collect_model_stream(
+            stream,
+            &mut partial,
+            StreamCollectOptions {
+                lifetime_cancel: None,
+                turn_cancel: None,
+                idle_timeout: Some(Duration::from_millis(80)),
+                latency_trace: false,
+            },
+            &callbacks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(collected.text, "reply");
+        assert_eq!(collected.cache_usage.total(), 0);
     }
 }

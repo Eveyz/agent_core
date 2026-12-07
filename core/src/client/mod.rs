@@ -186,22 +186,18 @@ impl OpenAIClient {
                 let has_trailing_system = has_trailing_non_leading_system(messages);
                 inject_anthropic_cache_breakpoints(&mut body, has_trailing_system);
             } else if api_mode == ApiMode::ChatCompletions {
-                let is_anthropic = self.model.base_url.contains("anthropic.com")
-                    || self.model.base_url.contains("api.anthropic");
-                if is_anthropic && hint.can_reuse_cache && hint.strategy != "none" {
-                    if let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut())
-                        && let Some(m) = msgs.first_mut()
-                        && m.get("role").and_then(|r| r.as_str()) == Some("system")
-                        && let Some(text) = m.get("content").and_then(|c| c.as_str())
-                    {
-                        m["content"] = serde_json::json!([
-                            {
-                                "type": "text",
-                                "text": text,
-                                "cache_control": { "type": "ephemeral" }
-                            }
-                        ]);
-                    }
+                let base_lower = self.model.base_url.to_ascii_lowercase();
+                let model_lower = self.model.model_id.to_ascii_lowercase();
+                let is_anthropic_compat = base_lower.contains("anthropic.com")
+                    || base_lower.contains("api.anthropic");
+                let is_openrouter_cacheable = base_lower.contains("openrouter.ai")
+                    && (model_lower.starts_with("anthropic/")
+                        || model_lower.starts_with("google/gemini"));
+                if (is_anthropic_compat || is_openrouter_cacheable)
+                    && hint.can_reuse_cache
+                    && hint.strategy != "none"
+                {
+                    inject_chat_completions_cache_breakpoints(&mut body, is_openrouter_cacheable);
                 }
             }
         }
@@ -513,6 +509,62 @@ fn is_context_injection_block(block: &Value) -> bool {
                 trimmed.starts_with("<context_injection>")
                     && trimmed.ends_with("</context_injection>")
             })
+}
+
+fn inject_chat_completions_cache_breakpoints(body: &mut Value, mark_history_turn: bool) {
+    let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+
+    // (1) Leading frozen system prompt block.
+    if let Some(first) = msgs.first_mut()
+        && first.get("role").and_then(|r| r.as_str()) == Some("system")
+    {
+        attach_ephemeral_cache_control_to_message(first);
+    }
+
+    if !mark_history_turn {
+        return;
+    }
+
+    // (2) For OpenRouter Claude/Gemini routes, also place a breakpoint on the
+    //     most recent user message before any trailing `<context_injection>`
+    //     system message so multi-turn conversation history hits KV cache.
+    for msg in msgs.iter_mut().skip(1).rev() {
+        let role = msg.get("role").and_then(|r| r.as_str());
+        if role != Some("user") {
+            continue;
+        }
+        if attach_ephemeral_cache_control_to_message(msg) {
+            return;
+        }
+    }
+}
+
+fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
+    match msg.get_mut("content") {
+        Some(Value::String(text)) if !text.is_empty() => {
+            let owned = text.clone();
+            msg["content"] = serde_json::json!([
+                {
+                    "type": "text",
+                    "text": owned,
+                    "cache_control": { "type": "ephemeral" }
+                }
+            ]);
+            true
+        }
+        Some(Value::Array(parts)) => {
+            for part in parts.iter_mut().rev() {
+                if part.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    part["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                    return true;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 fn inject_anthropic_cache_breakpoints(body: &mut Value, has_trailing_system: bool) {
@@ -857,6 +909,49 @@ mod tests {
             serde_json::json!({ "type": "ephemeral" })
         );
         assert!(api_msgs[2]["content"].is_string());
+    }
+
+    #[test]
+    fn chat_completions_openrouter_claude_and_gemini_get_system_and_history_breakpoints() {
+        for model_id in ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro"] {
+            let mut model = ModelConfig::default();
+            model.base_url = "https://openrouter.ai/api/v1".to_string();
+            model.model_id = model_id.to_string();
+            model.api_mode = Some(ApiMode::ChatCompletions);
+            let client = OpenAIClient::new(model);
+
+            let msgs = vec![
+                Message::system("Frozen system"),
+                Message::user("first question"),
+                Message::assistant("first answer"),
+                Message::user("follow-up question"),
+                Message::system("<context_injection>\nCurrent Time: 10:00\n</context_injection>"),
+            ];
+            let body = client.build_request_body(&msgs, &[], true, Some(test_cache_hint()), None);
+            let api_msgs = body["messages"].as_array().unwrap();
+            assert_eq!(
+                api_msgs[0]["content"][0]["cache_control"],
+                serde_json::json!({ "type": "ephemeral" })
+            );
+            assert_eq!(
+                api_msgs[3]["content"][0]["cache_control"],
+                serde_json::json!({ "type": "ephemeral" })
+            );
+            // Trailing dynamic context_injection remains uncached plain string.
+            assert!(api_msgs[4]["content"].is_string());
+        }
+
+        // Non-Claude/Gemini models on OpenRouter must not receive cache_control blocks.
+        let mut nemotron = ModelConfig::default();
+        nemotron.base_url = "https://openrouter.ai/api/v1".to_string();
+        nemotron.model_id = "nvidia/nemotron-3-ultra-550b-a55b:free".to_string();
+        nemotron.api_mode = Some(ApiMode::ChatCompletions);
+        let client = OpenAIClient::new(nemotron);
+        let msgs = vec![Message::system("Frozen system"), Message::user("hello")];
+        let body = client.build_request_body(&msgs, &[], true, Some(test_cache_hint()), None);
+        let api_msgs = body["messages"].as_array().unwrap();
+        assert!(api_msgs[0]["content"].is_string());
+        assert!(api_msgs[1]["content"].is_string());
     }
 
     #[test]

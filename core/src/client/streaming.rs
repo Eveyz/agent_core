@@ -33,7 +33,8 @@ impl SseParser {
                             continue;
                         }
 
-                        if let Some(data) = line.strip_prefix("data: ") {
+                        if let Some(raw_data) = line.strip_prefix("data:") {
+                            let data = raw_data.trim_start();
                             if data == "[DONE]" {
                                 done = true;
                                 return Some((
@@ -241,7 +242,10 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
         ]);
     }
     if v["type"].as_str() == Some("message_delta") {
-        return Ok(vec![cache_usage_event(&v).unwrap_or(StreamEvent::Done)]);
+        if let Some(usage_event) = cache_usage_snapshot_event(&v) {
+            return Ok(vec![usage_event, StreamEvent::FinishReason]);
+        }
+        return Ok(vec![StreamEvent::FinishReason]);
     }
     if v["type"].as_str() == Some("message_stop") {
         return Ok(vec![StreamEvent::Done]);
@@ -257,7 +261,13 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
     };
 
     if choices.is_empty() {
-        return Ok(vec![cache_usage_event(&v).unwrap_or(StreamEvent::Done)]);
+        // Providers like OpenAI/OpenRouter send a trailing usage-only chunk
+        // with `choices: []` right after `finish_reason` and before `[DONE]`.
+        // Gateways like Azure also emit leading prompt-filter chunks with
+        // `choices: []` and no `usage` — those must be ignored, not treated as Done.
+        return Ok(vec![
+            cache_usage_event(&v).unwrap_or_else(|| StreamEvent::TextDelta(String::new())),
+        ]);
     }
 
     let choice = &choices[0];
@@ -294,7 +304,10 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
     if let Some(finish_reason) = choice["finish_reason"].as_str()
         && (finish_reason == "stop" || finish_reason == "tool_calls")
     {
-        events.push(cache_usage_event(&v).unwrap_or(StreamEvent::Done));
+        // If usage is bundled in the same chunk (e.g. DeepSeek), complete immediately.
+        // Otherwise emit `FinishReason` so the loop drains the trailing usage chunk
+        // (`choices: []`, `usage: {...}`) sent before `[DONE]` by OpenAI/OpenRouter/vLLM.
+        events.push(cache_usage_event(&v).unwrap_or(StreamEvent::FinishReason));
     }
 
     if events.is_empty() {

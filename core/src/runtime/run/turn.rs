@@ -12,7 +12,22 @@ use crate::runtime::agent_loop::{
 use crate::runtime::event::{CacheStatus, Envelope, RunEvent};
 use crate::runtime::guard::{EventGuard, LoopAction, LoopGuard};
 use crate::runtime::tool_orchestrator::ToolOrchestrator;
-use crate::types::{Message, MessageDelta};
+use crate::types::{CacheUsage, Message, MessageDelta};
+
+fn attach_cache_hit_metadata(msg: &mut Message, cache_usage: &CacheUsage) {
+    if cache_usage.total() == 0 {
+        return;
+    }
+    let rate = cache_usage.hit_rate();
+    match msg.metadata.as_mut() {
+        Some(serde_json::Value::Object(map)) => {
+            map.insert("cacheHitRate".to_string(), serde_json::json!(rate));
+        }
+        _ => {
+            msg.metadata = Some(serde_json::json!({ "cacheHitRate": rate }));
+        }
+    }
+}
 
 use super::{CACHE_IDLE_WARN_SECS, ModelTurnFailure, RecoveryOutcome, Run, RunError, TurnOutcome};
 
@@ -191,6 +206,7 @@ impl Run {
             if !reasoning.is_empty() {
                 assistant_msg = assistant_msg.with_reasoning(reasoning);
             }
+            attach_cache_hit_metadata(&mut assistant_msg, &cache_usage);
             self.append_conversation(assistant_msg.clone());
             self.save_session_snapshot();
             self.emit(RunEvent::MessageEnd {
@@ -323,6 +339,7 @@ impl Run {
         if !reasoning.is_empty() {
             assistant_msg = assistant_msg.with_reasoning(reasoning);
         }
+        attach_cache_hit_metadata(&mut assistant_msg, &cache_usage);
         self.append_conversation(assistant_msg.clone());
         let after_context_ms = post_model_t0.elapsed().as_millis() as u64;
         self.save_session_snapshot();

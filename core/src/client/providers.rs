@@ -193,7 +193,10 @@ fn build_chat_completions_body_with_base_url(
             })
         });
 
-    let api_messages = if has_images || has_active_reasoning_tools {
+    let has_non_wire_fields = messages
+        .iter()
+        .any(|m| m.metadata.is_some() || m.model.is_some());
+    let api_messages = if has_images || has_active_reasoning_tools || has_non_wire_fields {
         Value::Array(
             messages
                 .iter()
@@ -1192,5 +1195,34 @@ mod tests {
             false,
         );
         assert!(openai_body["messages"][2].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn chat_completions_strips_internal_message_metadata_and_model() {
+        let mut assistant = Message::assistant("cached answer");
+        assistant.model = Some("openrouter/model".into());
+        assistant.metadata = Some(serde_json::json!({ "cacheHitRate": 0.85 }));
+
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("hi"),
+            assistant,
+            Message::user("next"),
+        ];
+        let body = build_chat_completions_body_with_base_url(
+            Some("https://openrouter.ai/api/v1"),
+            "nvidia/nemotron-3-ultra-550b-a55b:free",
+            &msgs,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        let asst_msg = &body["messages"][2];
+        assert_eq!(asst_msg["role"], "assistant");
+        assert_eq!(asst_msg["content"], "cached answer");
+        assert!(asst_msg.get("metadata").is_none());
+        assert!(asst_msg.get("model").is_none());
     }
 }
