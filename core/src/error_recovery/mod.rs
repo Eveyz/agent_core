@@ -69,7 +69,7 @@ impl Default for RecoveryEngine {
             fallback_model: None,
             max_retries: 3,
             token_escalation_factor: 1.5,
-            compact_threshold: 0.8,
+            compact_threshold: 0.55,
         }
     }
 }
@@ -95,13 +95,30 @@ impl RecoveryEngine {
 
     pub fn determine_strategy(&self, ctx: &RecoveryContext) -> RecoveryAction {
         if let Some(ref error) = ctx.last_error {
-            if error.contains("too long") || error.contains("context length") {
+            let err_lower = error.to_ascii_lowercase();
+            let is_context_overflow = [
+                "too long",
+                "context length",
+                "context_length_exceeded",
+                "context window",
+                "maximum token",
+                "token limit",
+                "input is too large",
+                "request too large",
+                "exceeds the maximum",
+            ]
+            .iter()
+            .any(|kw| err_lower.contains(kw));
+            if is_context_overflow {
+                let escalated_target = (self.compact_threshold
+                    - 0.1 * (ctx.attempt.saturating_sub(1) as f64))
+                    .clamp(0.25, self.compact_threshold);
                 return RecoveryAction::CompactContext {
-                    target_ratio: self.compact_threshold,
+                    target_ratio: escalated_target,
                 };
             }
 
-            if error.contains("rate limit") || error.contains("429") {
+            if err_lower.contains("rate limit") || err_lower.contains("429") {
                 if let Some(ref fallback) = self.fallback_model
                     && ctx.attempt >= self.max_retries
                 {
@@ -129,7 +146,7 @@ impl RecoveryEngine {
                 "dns",
             ]
             .iter()
-            .any(|kw| error.contains(kw));
+            .any(|kw| err_lower.contains(kw));
 
             let is_server_error = [
                 "500",
@@ -144,7 +161,7 @@ impl RecoveryEngine {
                 "stream",
             ]
             .iter()
-            .any(|kw| error.contains(kw));
+            .any(|kw| err_lower.contains(kw));
 
             if is_network_error || is_server_error {
                 if let Some(ref fallback) = self.fallback_model
@@ -165,7 +182,7 @@ impl RecoveryEngine {
                 };
             }
 
-            if error.contains("length") || error.contains("truncat") {
+            if err_lower.contains("length") || err_lower.contains("truncat") {
                 let model_cap =
                     crate::model_capabilities::lookup_capabilities(&ctx.model_name)
                         .max_output_tokens;
@@ -294,18 +311,33 @@ mod tests {
 
     #[test]
     fn test_context_too_long_keyword_variants_compact() {
-        // Both "too long" and "context length" should map to CompactContext.
+        // Both "too long", "context length", and provider-specific overflow phrases
+        // (case-insensitive) should map to CompactContext, escalating target_ratio
+        // on repeated attempts.
         let engine = RecoveryEngine::new();
         for kw in [
             "context too long",
+            "Prompt is too long: 210000 tokens > 200000 maximum",
             "maximum context length",
-            "context length exceeded",
+            "CONTEXT_LENGTH_EXCEEDED",
+            "exceeds context window",
+            "exceeds the maximum number of tokens",
+            "Maximum token limit reached",
         ] {
             let mut ctx = RecoveryContext::new("model", 4096);
             ctx.record_error(kw);
             match engine.determine_strategy(&ctx) {
-                RecoveryAction::CompactContext { .. } => {}
+                RecoveryAction::CompactContext { target_ratio } => {
+                    assert!((target_ratio - 0.55).abs() < 1e-6, "kw={kw} ratio={target_ratio}");
+                }
                 other => panic!("for '{kw}' expected CompactContext, got {other:?}"),
+            }
+            ctx.record_error(kw);
+            match engine.determine_strategy(&ctx) {
+                RecoveryAction::CompactContext { target_ratio } => {
+                    assert!(target_ratio < 0.55, "2nd attempt should compact more aggressively");
+                }
+                other => panic!("for 2nd '{kw}' expected CompactContext, got {other:?}"),
             }
         }
     }

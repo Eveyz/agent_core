@@ -901,6 +901,69 @@ export const chatSlice = createSlice({
       state.activePlanId[sid] = activePlanId ?? null;
       state.activePlanTitle[sid] = activePlanTitle ?? null;
     },
+    sessionCompacted: (
+      state,
+      action: PayloadAction<{
+        sessionId: string;
+        strategy: string;
+        tokensBefore: number;
+        tokensAfter: number;
+        summary?: string;
+        code?: string;
+        severity?: string;
+      }>,
+    ) => {
+      const {
+        sessionId: sid,
+        strategy,
+        tokensBefore,
+        tokensAfter,
+        summary,
+        code = 'context_compacted',
+        severity = 'info',
+      } = action.payload;
+      ensureSession(state, sid);
+      state.contextUsageRevision[sid] += 1;
+      markDirty(state, sid);
+
+      const entries = state.entries[sid];
+      let targetTurn = null;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].type === 'turn') {
+          targetTurn = entries[i];
+          break;
+        }
+      }
+      const noticeBlock: TurnBlock = {
+        type: 'notice',
+        text: summary ?? `${strategy}: ${tokensBefore} → ${tokensAfter} tokens`,
+        code,
+        severity,
+        recoverable: false,
+        strategy,
+        tokens_before: tokensBefore,
+        tokens_after: tokensAfter,
+      };
+      if (targetTurn && targetTurn.type === 'turn') {
+        targetTurn.blocks ??= [];
+        const existingIdx = targetTurn.blocks.findIndex(
+          (b) => b.type === 'notice' && b.code === code,
+        );
+        if (existingIdx >= 0) {
+          targetTurn.blocks[existingIdx] = noticeBlock;
+        } else {
+          targetTurn.blocks.push(noticeBlock);
+        }
+      } else {
+        entries.push({
+          id: `compact-${Date.now()}`,
+          type: 'turn',
+          blocks: [noticeBlock],
+          startTime: Date.now(),
+          endTime: Date.now(),
+        });
+      }
+    },
     agentAborted: (state, action: PayloadAction<{ sessionId: string }>) => {
       const sid = action.payload.sessionId;
       ensureSession(state, sid);
@@ -1109,6 +1172,7 @@ export const {
   goalCleared,
   clearChat,
   plansHydrated,
+  sessionCompacted,
   agentAborted,
   loadMorePrompts,
   sendFailed,

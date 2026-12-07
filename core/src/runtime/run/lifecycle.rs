@@ -41,6 +41,29 @@ impl Run {
         self.emit(RunEvent::RunStarted);
         self.transition(RunState::Running);
 
+        // Manual `/compact [focus]` — compact the in-memory model window and
+        // persist its checkpoint without polluting `full_transcript`.
+        if let UserIntent::Compact { focus } = &intent {
+            self.refresh_context_segments();
+            let outcome = self.manual_compact(focus.as_deref()).await;
+            let final_text = if outcome.compacted {
+                format!(
+                    "Compacted context ({}): {} → {} tokens.",
+                    outcome.strategy, outcome.tokens_before, outcome.tokens_after
+                )
+            } else {
+                format!(
+                    "Context is already compact ({} tokens); nothing to compact.",
+                    outcome.tokens_after
+                )
+            };
+            self.refresh_context_snapshot();
+            self.cleanup_on_exit();
+            self.transition(RunState::Completed);
+            self.emit(RunEvent::RunCompleted { final_text });
+            return;
+        }
+
         let trigger_text = intent.trigger_text();
         let display_input = intent.display_text();
         let user_images = std::mem::take(&mut self.pending_user_images);
@@ -239,7 +262,11 @@ impl Run {
                             self.execution.phase
                         );
                         self.append_conversation(Message::system(&nudge));
-                        self.last_turn_end_time = Some(Instant::now());
+                        let now = Instant::now();
+                        self.last_turn_end_time = Some(now);
+                        if let Some(ref sid) = self.session_id {
+                            self.brain.record_turn_at(sid, now);
+                        }
                         self.current_turn_id = None;
                         continue;
                     }
@@ -303,7 +330,11 @@ impl Run {
             }
 
             // Turn ended — clear the active turn id and record timestamp.
-            self.last_turn_end_time = Some(Instant::now());
+            let now = Instant::now();
+            self.last_turn_end_time = Some(now);
+            if let Some(ref sid) = self.session_id {
+                self.brain.record_turn_at(sid, now);
+            }
             self.current_turn_id = None;
         }
 

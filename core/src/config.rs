@@ -61,6 +61,10 @@ pub struct ProviderModelEntry {
     /// Override API wire format. When unset, inferred from base_url / model_id.
     #[serde(default)]
     pub api_mode: Option<ApiMode>,
+    /// Optional prompt cache TTL (e.g. `"1h"` for Anthropic extended ephemeral cache).
+    /// When unset, providers use their default TTL (5m for Anthropic).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +120,9 @@ pub struct ModelConfig {
     /// Wire-format mode. `None` → inferred from base_url / model_id at use time.
     #[serde(default)]
     pub api_mode: Option<ApiMode>,
+    /// Optional prompt cache TTL (e.g. `"1h"` for Anthropic extended ephemeral cache).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<String>,
 }
 
 fn default_request_timeout() -> u64 {
@@ -153,6 +160,7 @@ impl Default for ModelConfig {
             thinking_enabled: false,
             supports_images: None,
             api_mode: None,
+            prompt_cache_ttl: None,
         }
     }
 }
@@ -453,6 +461,7 @@ impl Config {
                 thinking_enabled: false,
                 supports_images: None,
                 api_mode: None,
+                prompt_cache_ttl: None,
             },
         );
 
@@ -491,6 +500,7 @@ impl Config {
             thinking_enabled: false,
             supports_images: None,
             api_mode: None,
+            prompt_cache_ttl: None,
         };
         model_config.auto_detect_max_context_tokens();
         models.insert("default/default".to_string(), model_config);
@@ -568,6 +578,7 @@ impl Config {
                     thinking_enabled: entry.thinking_enabled,
                     supports_images: entry.supports_images,
                     api_mode: entry.api_mode,
+                    prompt_cache_ttl: entry.prompt_cache_ttl.clone(),
                 };
                 model_config.auto_detect_max_context_tokens();
                 self.models.insert(full_key, model_config);
@@ -620,6 +631,7 @@ impl Config {
                     thinking_enabled: model.thinking_enabled,
                     supports_images: model.supports_images,
                     api_mode: model.api_mode,
+                    prompt_cache_ttl: model.prompt_cache_ttl.clone(),
                 },
             );
         }
@@ -670,6 +682,7 @@ impl Config {
                 thinking_enabled: model.thinking_enabled,
                 supports_images: model.supports_images,
                 api_mode: model.api_mode,
+                prompt_cache_ttl: model.prompt_cache_ttl.clone(),
             },
         );
 
@@ -729,6 +742,7 @@ pub fn default_scaffold_config() -> Config {
             thinking_enabled: false,
             supports_images: None,
             api_mode: None,
+            prompt_cache_ttl: None,
         },
     );
     let mut providers = HashMap::new();

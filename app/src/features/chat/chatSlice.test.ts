@@ -23,6 +23,7 @@ async function loadModules() {
     cacheSkills: chat.cacheSkills,
     agentAborted: chat.agentAborted,
     plansHydrated: chat.plansHydrated,
+    sessionCompacted: chat.sessionCompacted,
   };
 }
 
@@ -870,6 +871,42 @@ describe('runtime notice and error events', () => {
     });
     expect(state.contextUsageRevision.s1).toBe(1);
     expect(state.lastRunId.s1).toBe('run-1');
+  });
+
+  it('records manual /compact notices and refreshes usage even when idle', async () => {
+    const { reducer, userMessageSent, runIdSet, agentEventsBatch, sessionCompacted } =
+      await loadModules();
+    let state = reducer(undefined, { type: '@@INIT' });
+    state = reducer(state, userMessageSent({ text: 'hello', model: 'm1', sessionId: 's1' }));
+    state = reducer(state, runIdSet({ runId: 'run-1', sessionId: 's1' }));
+    state = reducer(
+      state,
+      agentEventsBatch([
+        { event: 'turn_started', run_id: 'run-1', turn_id: 'turn-1', index: 0 },
+        { event: 'run_completed', run_id: 'run-1', final_text: 'done' },
+      ]),
+    );
+    expect(state.entries.s1.find((e) => e.type === 'turn')?.endTime).toBeDefined();
+
+    state = reducer(
+      state,
+      sessionCompacted({
+        sessionId: 's1',
+        strategy: 'llm_summary',
+        tokensBefore: 64000,
+        tokensAfter: 24000,
+      }),
+    );
+
+    const turn = state.entries.s1.find((entry) => entry.type === 'turn');
+    expect(turn?.blocks?.find((block) => block.type === 'notice')).toMatchObject({
+      type: 'notice',
+      code: 'context_compacted',
+      strategy: 'llm_summary',
+      tokens_before: 64000,
+      tokens_after: 24000,
+    });
+    expect(state.contextUsageRevision.s1).toBe(1);
   });
 
   it('clears recoverable retry notice when the user aborts', async () => {

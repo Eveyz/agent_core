@@ -66,37 +66,40 @@ impl Run {
             self.context.set_tool_catalog(&tool_catalog);
         }
 
-        // Segment 3 (Stable): PROJECT INSTRUCTIONS + Segment 6 (Dynamic): ACTIVE MEMORY
+        // Segment 3 (Stable): PROJECT INSTRUCTIONS + slow-changing memory blocks
+        // Segment 6 (Dynamic): ACTIVE MEMORY (path-scoped rules + per-turn recall)
         {
+            let mut frozen_sections: Vec<(String, String)> = Vec::new();
+            let mut dynamic_instructions: Vec<(String, String)> = Vec::new();
             let mut mem_str = String::new();
 
             let mode = self.brain.memory_mode();
-            mem_str.push_str(crate::prompt::memory_mode_prompt(&mode));
-            mem_str.push_str("\n\n");
+            let mode_prompt = crate::prompt::memory_mode_prompt(&mode).trim();
+            if !mode_prompt.is_empty() {
+                frozen_sections.push(("Memory Mode".to_string(), mode_prompt.to_string()));
+            }
 
             if mode != MemoryMode::Stateless {
-                // Core memory blocks (SQLite) — always inject when non-empty
+                // Core memory blocks (SQLite) — slow-changing; lives in frozen prefix so
+                // unmodified Core Memory stays KV-cached across turns.
                 if let Some(ref mem_arc) = self.brain.memory {
                     if let Some(guard) = mem_arc.try_lock_for(Duration::from_secs(1)) {
                         let core = guard.core().to_nonempty_context_string();
                         if !core.is_empty() {
-                            mem_str.push_str("Core Memory:\n");
-                            mem_str.push_str(&core);
-                            mem_str.push('\n');
+                            frozen_sections.push(("Core Memory".to_string(), core));
                         }
                     }
                 }
 
                 // Layered instructions:
                 // - Frozen system prefix (`project_instructions`):
+                //     Memory Mode, Core Memory, ~/.agverse/agverse.md (+ .local.md),
                 //     {cwd}/agverse.md (or AGENTS.md), {cwd}/agverse.local.md,
                 //     and static "global" / "default" `.agverse/rules/*.md`.
                 // - Dynamic per-turn (`active_memory`):
-                //     ~/.agverse/agverse.md + ~/.agverse/agverse.local.md (cross-project catalog),
-                //     path-matched `.agverse/rules/*.md`, and recall gate.
-                let mut dynamic_instructions = Vec::new();
+                //     path-matched `.agverse/rules/*.md` and recall gate hits.
 
-                // 1. Global (cross-project — NOT the active project)
+                // 1. Global (cross-project — NOT the active project; slow-changing → frozen)
                 let global_path = crate::paths::get_global_agverse_md_path();
                 if let Ok(content) = std::fs::read_to_string(&global_path) {
                     let injected = crate::memory::agverse_md::prepare_for_injection(
@@ -104,7 +107,7 @@ impl Run {
                         &crate::memory::agverse_md::InjectOptions::default(),
                     );
                     if !injected.is_empty() {
-                        dynamic_instructions
+                        frozen_sections
                             .push(("Global Memory (cross-project)".to_string(), injected));
                     }
                 }
@@ -120,7 +123,7 @@ impl Run {
                         },
                     );
                     if !injected.is_empty() {
-                        dynamic_instructions.push((
+                        frozen_sections.push((
                             "Global User Preferences (cross-project)".to_string(),
                             injected,
                         ));
@@ -142,11 +145,8 @@ impl Run {
                 if let Some(ref dir) = cwd {
                     let (frozen_project, scoped_rules) =
                         partition_cwd_instructions(dir, &conversation_text);
-                    self.context
-                        .set_project_instructions(&format_instruction_sections(&frozen_project));
+                    frozen_sections.extend(frozen_project);
                     dynamic_instructions.extend(scoped_rules);
-                } else {
-                    self.context.set_project_instructions("");
                 }
 
                 if !dynamic_instructions.is_empty() {
@@ -167,9 +167,9 @@ impl Run {
                 self.apply_recall_intent(&mut mem_str, last_user, intent);
             }
 
-            if !mem_str.is_empty() {
-                self.context.set_active_memory(&mem_str);
-            }
+            self.context
+                .set_project_instructions(&format_instruction_sections(&frozen_sections));
+            self.context.set_active_memory(mem_str.trim());
         }
 
         // Segment 6: LOADED SKILLS — catalog + active skill content

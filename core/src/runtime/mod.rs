@@ -66,7 +66,7 @@ pub use input::{
 pub use intent::{UserIntent, parse_user_intent};
 pub use manager::{CreateRunRequest, CreateRunResult, RunHandle, RunManager};
 pub use platform_shell::{is_shell_tool, shell_command, shell_label, shell_program};
-pub use run::Run;
+pub use run::{ManualCompactOutcome, Run, compact_context_now};
 pub use state::RunState;
 pub use steering::SteeringController;
 pub use supervisor::{ProcessSupervisor, SupervisedChild};

@@ -98,6 +98,48 @@ impl FileLedger {
     pub fn is_empty(&self) -> bool {
         self.read.is_empty() && self.wrote.is_empty() && self.deleted.is_empty()
     }
+
+    /// Seed the ledger from an existing model window (prior `[RollingSummary]`
+    /// plus successful `read_file`/`write_file`/`edit` tool calls from earlier
+    /// Runs in the same session) so file-touch history survives across Runs.
+    pub fn seed_from_messages(&mut self, messages: &[crate::types::Message]) {
+        if let Some(summary) = crate::compressor::find_rolling_summary(messages) {
+            for p in &summary.files.read {
+                self.record_read(p);
+            }
+            for p in &summary.files.wrote {
+                self.record_wrote(p);
+            }
+            for p in &summary.files.deleted {
+                self.record_deleted(p);
+            }
+        }
+
+        let failed_ids: HashSet<&str> = messages
+            .iter()
+            .filter(|m| m.role == crate::types::Role::Tool)
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(crate::runtime::execution::tool_result_is_error)
+            })
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+
+        for msg in messages {
+            if msg.role != crate::types::Role::Assistant {
+                continue;
+            }
+            if let Some(ref calls) = msg.tool_calls {
+                for tc in calls {
+                    if failed_ids.contains(tc.id.as_str()) {
+                        continue;
+                    }
+                    self.observe_tool(&tc.function.name, &tc.function.arguments);
+                }
+            }
+        }
+    }
 }
 
 fn normalize(path: impl AsRef<Path>) -> String {
@@ -171,5 +213,68 @@ mod tests {
         }
         assert!(led.read.len() <= FILE_LEDGER_CAP);
         assert!(!led.read.iter().any(|p| p == "f0.rs"));
+    }
+
+    #[test]
+    fn seed_from_messages_inherits_rolling_summary_and_successful_tool_calls() {
+        use crate::compressor::{SummaryFiles, TurnSummary};
+        use crate::types::{FunctionCall, Message, ToolCall};
+
+        let prior = TurnSummary {
+            files: SummaryFiles {
+                read: vec!["docs/arch.md".into()],
+                wrote: vec!["src/old.rs".into()],
+                deleted: vec!["src/dead.rs".into()],
+            },
+            ..Default::default()
+        };
+        let msgs = vec![
+            Message::user(&prior.to_message_content()),
+            Message::assistant_with_tools(
+                "",
+                vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        call_type: "function".into(),
+                        function: FunctionCall {
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"src/lib.rs"}"#.into(),
+                        },
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        call_type: "function".into(),
+                        function: FunctionCall {
+                            name: "edit".into(),
+                            arguments: r#"{"file_path":"src/lib.rs"}"#.into(),
+                        },
+                    },
+                    ToolCall {
+                        id: "c3".into(),
+                        call_type: "function".into(),
+                        function: FunctionCall {
+                            name: "write_file".into(),
+                            arguments: r#"{"path":"src/failed.rs"}"#.into(),
+                        },
+                    },
+                ],
+            ),
+            Message::tool("c1".into(), "ok".into(), Some("read_file".into())),
+            Message::tool("c2".into(), "edited".into(), Some("edit".into())),
+            Message::tool(
+                "c3".into(),
+                "Error: permission denied".into(),
+                Some("write_file".into()),
+            ),
+        ];
+
+        let mut led = FileLedger::new();
+        led.seed_from_messages(&msgs);
+        assert!(led.read.contains(&"docs/arch.md".to_string()));
+        assert!(!led.read.contains(&"src/lib.rs".to_string()));
+        assert!(led.wrote.contains(&"src/old.rs".to_string()));
+        assert!(led.wrote.contains(&"src/lib.rs".to_string()));
+        assert!(led.deleted.contains(&"src/dead.rs".to_string()));
+        assert!(!led.wrote.contains(&"src/failed.rs".to_string()));
     }
 }

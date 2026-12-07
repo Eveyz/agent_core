@@ -323,6 +323,21 @@ impl RunManager {
             .map(RunHandle::context_snapshot)
     }
 
+    /// Whether `session_id` currently has an active (non-terminal) Run.
+    pub async fn has_active_run_for_session(&self, session_id: &str) -> bool {
+        let runs = self.runs.lock().await;
+        runs.values()
+            .any(|h| h.session_id.as_deref() == Some(session_id) && !h.is_done())
+    }
+
+    /// Evict completed (terminal) Run handles for `session_id` so subsequent
+    /// `context_usage_for_session` reads fall through to the freshly updated
+    /// persisted model-window checkpoint (e.g. after idle `/compact`).
+    pub async fn drop_completed_runs_for_session(&self, session_id: &str) {
+        let mut runs = self.runs.lock().await;
+        runs.retain(|_, h| !(h.session_id.as_deref() == Some(session_id) && h.is_done()));
+    }
+
     /// Context usage for a session's most recent run.
     /// Prefers an active (non-terminal) run; falls back to a completed run
     /// that has not been reaped yet.
@@ -367,6 +382,7 @@ impl RunManager {
 
         let registry = brain.build_tool_registry(brain.mode());
         let defs = registry.tool_definitions();
+        ctx.set_tool_definitions_tokens(&defs);
         let empty_danger: HashMap<String, crate::permission::DangerLevel> = HashMap::new();
         let catalog = Context::build_tool_catalog_string(&defs, &empty_danger);
         ctx.set_tool_catalog(&catalog);

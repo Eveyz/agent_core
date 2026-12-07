@@ -24,6 +24,7 @@ import {
   btwAsked,
   goalCleared,
   plansHydrated,
+  sessionCompacted,
 } from './features/chat/chatSlice';
 import { openSettings, fetchConfig, setAppearance, setThemePreset, setFontPreset, setFontSize } from './features/settings/settingsSlice';
 import { fetchAgents } from './features/agents/agentSlice';
@@ -409,6 +410,60 @@ function App() {
           );
         } catch (e) {
           console.error('Failed to park session plan:', e);
+        }
+        return;
+      }
+
+      if (trimmed === '/compact' || trimmed.startsWith('/compact ')) {
+        const sessionId = activeSessionId;
+        if (!sessionId) return;
+        const focus = trimmed.length > '/compact'.length ? trimmed.slice('/compact'.length).trim() : '';
+        try {
+          const res = await invoke<{
+            strategy: string;
+            tokens_before: number;
+            tokens_after: number;
+            compacted: boolean;
+          }>('compact_session_context', {
+            sessionId,
+            focus: focus || null,
+          });
+          if (res.compacted) {
+            dispatch(
+              sessionCompacted({
+                sessionId,
+                strategy: res.strategy,
+                tokensBefore: res.tokens_before,
+                tokensAfter: res.tokens_after,
+              }),
+            );
+          } else {
+            dispatch(
+              sessionCompacted({
+                sessionId,
+                strategy: res.strategy,
+                tokensBefore: res.tokens_before,
+                tokensAfter: res.tokens_after,
+                code: 'context_already_compact',
+                summary:
+                  res.tokens_after > 0
+                    ? `Context is already compact (${res.tokens_after.toLocaleString()} tokens).`
+                    : 'No conversation history to compact.',
+              }),
+            );
+          }
+        } catch (e) {
+          dispatch(
+            sessionCompacted({
+              sessionId,
+              strategy: 'error',
+              tokensBefore: 0,
+              tokensAfter: 0,
+              code: 'context_compact_error',
+              severity: 'warning',
+              summary: typeof e === 'string' ? e : String(e),
+            }),
+          );
         }
         return;
       }

@@ -196,7 +196,23 @@ fn build_chat_completions_body_with_base_url(
     let has_non_wire_fields = messages
         .iter()
         .any(|m| m.metadata.is_some() || m.model.is_some());
-    let api_messages = if has_images || has_active_reasoning_tools || has_non_wire_fields {
+    // Strip `<think>` tags from historical completed turns (strictly before the
+    // latest User message) so multi-turn wire bytes stay stable:
+    // - Tool-calling assistant messages sent as `{ reasoning_content, content: visible }`
+    //   during Turn N keep the exact same `content: visible` on Turn N+1 instead of
+    //   flipping to `<think>…</think>\nvisible` (which invalidates prefix KV cache).
+    // - Final assistant replies do not re-feed old CoT tokens on later turns.
+    let has_historical_thinking = last_user_idx.is_some_and(|u| {
+        messages.iter().take(u).any(|m| {
+            m.role == Role::Assistant
+                && m.content.as_deref().is_some_and(|c| c.contains("<think>"))
+        })
+    });
+    let api_messages = if has_images
+        || has_active_reasoning_tools
+        || has_non_wire_fields
+        || has_historical_thinking
+    {
         Value::Array(
             messages
                 .iter()
@@ -204,7 +220,13 @@ fn build_chat_completions_body_with_base_url(
                 .map(|(idx, msg)| {
                     let include_reasoning = emit_reasoning_content
                         && last_user_idx.is_some_and(|u| idx > u);
-                    chat_completions_message_value(msg, has_images, include_reasoning)
+                    let strip_historical_think = last_user_idx.is_some_and(|u| idx < u);
+                    chat_completions_message_value(
+                        msg,
+                        has_images,
+                        include_reasoning,
+                        strip_historical_think,
+                    )
                 })
                 .collect(),
         )
@@ -275,6 +297,7 @@ fn chat_completions_message_value(
     msg: &Message,
     include_images: bool,
     include_reasoning_content: bool,
+    strip_historical_think: bool,
 ) -> Value {
     let mut value = json!({
         "role": msg.role.to_string(),
@@ -308,7 +331,12 @@ fn chat_completions_message_value(
     if include_images && msg.role == Role::User && message_has_images(msg) {
         value["content"] = user_content_chat_completions(msg);
     } else if let Some(content) = msg.content.as_deref() {
-        value["content"] = json!(content);
+        if strip_historical_think && msg.role == Role::Assistant && content.contains("<think>") {
+            let visible = crate::hygiene::strip_thinking_in_content(content);
+            value["content"] = json!(visible);
+        } else {
+            value["content"] = json!(content);
+        }
     } else {
         value["content"] = json!("");
     }
@@ -428,8 +456,9 @@ fn build_responses_body(
     supports_images: bool,
 ) -> Value {
     let include_images = supports_images;
+    let last_user_idx = messages.iter().rposition(|m| m.role == Role::User);
     let mut input: Vec<Value> = Vec::new();
-    for msg in messages {
+    for (idx, msg) in messages.iter().enumerate() {
         match msg.role {
             Role::System => {
                 if let Some(content) = msg.content.as_deref() {
@@ -470,8 +499,11 @@ fn build_responses_body(
                 }
                 // Responses-compatible providers may return plaintext thinking
                 // without an opaque blob. Preserve that active-loop state as
-                // assistant history rather than silently dropping it.
+                // assistant history, but omit it on prior completed user turns
+                // to keep historical prefix bytes compact and cache-stable.
+                let is_active_turn = last_user_idx.is_none_or(|u| idx >= u);
                 if !has_opaque_reasoning
+                    && is_active_turn
                     && let Some(text) = msg
                         .reasoning
                         .as_ref()
@@ -1224,5 +1256,73 @@ mod tests {
         assert_eq!(asst_msg["content"], "cached answer");
         assert!(asst_msg.get("metadata").is_none());
         assert!(asst_msg.get("model").is_none());
+    }
+
+    #[test]
+    fn chat_completions_keeps_historical_tool_turn_content_consistent_across_user_turns() {
+        let mut turn1_tool_asst = Message::assistant_with_tools(
+            "<think>inspect Cargo.toml first</think>\nChecking Cargo.toml.",
+            vec![ToolCall {
+                id: "call_1".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"Cargo.toml"}"#.into(),
+                },
+            }],
+        );
+        turn1_tool_asst.reasoning = Some(ReasoningState::from_text("inspect Cargo.toml first"));
+        let turn1_final = Message::assistant("<think>summarize findings</think>\nDone checking.");
+
+        // Turn 1 active loop (before user sends turn 2):
+        let turn1_msgs = vec![
+            Message::system("sys"),
+            Message::user("check repo"),
+            turn1_tool_asst.clone(),
+            Message::tool("call_1".into(), "[package]".into(), Some("read_file".into())),
+        ];
+        let body_t1 = build_chat_completions_body_with_base_url(
+            Some("https://api.deepseek.com/v1"),
+            "deepseek-reasoner",
+            &turn1_msgs,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(body_t1["messages"][2]["content"], "Checking Cargo.toml.");
+        assert_eq!(
+            body_t1["messages"][2]["reasoning_content"],
+            "inspect Cargo.toml first"
+        );
+
+        // Turn 2 (new user message advances last_user_idx):
+        let turn2_msgs = vec![
+            Message::system("sys"),
+            Message::user("check repo"),
+            turn1_tool_asst,
+            Message::tool("call_1".into(), "[package]".into(), Some("read_file".into())),
+            turn1_final,
+            Message::user("follow up question"),
+        ];
+        let body_t2 = build_chat_completions_body_with_base_url(
+            Some("https://api.deepseek.com/v1"),
+            "deepseek-reasoner",
+            &turn2_msgs,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        // Historical tool-call message keeps the EXACT same stripped content (no <think> flip).
+        assert_eq!(
+            body_t2["messages"][2]["content"],
+            body_t1["messages"][2]["content"]
+        );
+        assert!(body_t2["messages"][2].get("reasoning_content").is_none());
+        // Historical final assistant message also strips <think> tags on Turn 2.
+        assert_eq!(body_t2["messages"][4]["content"], "Done checking.");
     }
 }

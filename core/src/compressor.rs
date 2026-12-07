@@ -211,6 +211,21 @@ impl TurnSummary {
     /// Generate a prompt asking an LLM for a **delta** summary of old turns.
     /// File paths are filled deterministically from the ledger — do not invent them.
     pub fn prompt_for_llm(turns_text: &str) -> String {
+        Self::prompt_for_llm_with_focus(turns_text, None)
+    }
+
+    /// Like [`Self::prompt_for_llm`], optionally prioritizing user-provided focus
+    /// instructions (e.g. from `/compact <focus>`).
+    pub fn prompt_for_llm_with_focus(turns_text: &str, focus: Option<&str>) -> String {
+        let focus_block = focus
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|f| {
+                format!(
+                    "\n- User preservation focus (prioritize keeping these details in decisions/facts/notes): {f}"
+                )
+            })
+            .unwrap_or_default();
         format!(
             r#"Summarize the following conversation turns into a structured JSON delta.
 Be concise. Extract only what matters for continuing the work.
@@ -218,7 +233,7 @@ Be concise. Extract only what matters for continuing the work.
 Rules:
 - Do NOT invent Done/In Progress / todo checklists (progress lives elsewhere).
 - Do NOT invent file paths (leave files empty or omit; the runtime merges a file ledger).
-- Prefer short bullets. Cap each list at a handful of items.
+- Prefer short bullets. Cap each list at a handful of items.{focus_block}
 
 {{
   "goal": "optional one-liner if the user goal is clear, else null",
@@ -663,7 +678,7 @@ impl Default for Compressor {
         Self {
             tool_result_budget: crate::hygiene::policy::INCIDENTAL_MAX_CHARS,
             auto_compact_threshold: 0.8,
-            target_ratio: 0.2,
+            target_ratio: 0.45,
             gradient_keep_recent: 6,
             gradient_snip_range: 6,
             max_tool_catalog_tokens: 2000,
@@ -856,6 +871,17 @@ impl Compressor {
         target_fraction: f64,
         msg_tokens: impl Fn(&Message) -> usize,
     ) -> Option<SummarizeRequest> {
+        self.prepare_summary_by_budget_with_focus(messages, target_fraction, None, msg_tokens)
+    }
+
+    /// Like [`Self::prepare_summary_by_budget`], with optional user preservation focus.
+    pub fn prepare_summary_by_budget_with_focus(
+        &self,
+        messages: &[Message],
+        target_fraction: f64,
+        focus: Option<&str>,
+        msg_tokens: impl Fn(&Message) -> usize,
+    ) -> Option<SummarizeRequest> {
         if messages.is_empty() {
             return None;
         }
@@ -887,7 +913,7 @@ impl Compressor {
             }
             let split_idx = real_user_indices[chosen_turn_count];
             let turns_text = format_messages_for_summary(&messages[..split_idx]);
-            let prompt = TurnSummary::prompt_for_llm(&turns_text);
+            let prompt = TurnSummary::prompt_for_llm_with_focus(&turns_text, focus);
             return Some(SummarizeRequest {
                 turns_text,
                 turns_to_remove: chosen_turn_count,
@@ -939,12 +965,13 @@ impl Compressor {
             let split_idx = body_start + groups[chosen_groups - 1].end;
             let mut turns_text = format!(
                 "\n--- Original Task (User) ---\n{}\n",
-                messages[user_idx].content.as_deref().unwrap_or("")
+                truncate_preview(messages[user_idx].content.as_deref().unwrap_or(""), 2_400)
             );
             turns_text.push_str(&format_messages_for_summary(
                 &messages[body_start..split_idx],
             ));
-            let prompt = TurnSummary::prompt_for_llm(&turns_text);
+            let turns_text = cap_summary_input(&turns_text);
+            let prompt = TurnSummary::prompt_for_llm_with_focus(&turns_text, focus);
             return Some(SummarizeRequest {
                 turns_text,
                 turns_to_remove: chosen_groups,
@@ -1154,6 +1181,28 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     format!("{}...", &text[..end])
 }
 
+const SUMMARY_USER_MAX_CHARS: usize = 2_400;
+const SUMMARY_ASSISTANT_MAX_CHARS: usize = 2_400;
+const SUMMARY_INPUT_MAX_CHARS: usize = 40_000;
+
+fn cap_summary_input(text: &str) -> String {
+    if text.len() <= SUMMARY_INPUT_MAX_CHARS {
+        return text.to_string();
+    }
+    let marker = "\n\n[... earlier transcript middle omitted for summarizer budget ...]\n\n";
+    let budget = SUMMARY_INPUT_MAX_CHARS.saturating_sub(marker.len());
+    let head_budget = budget / 2;
+    let tail_budget = budget.saturating_sub(head_budget);
+    let head_end = crate::util::floor_char_boundary(text, head_budget);
+    let tail_target = text.len().saturating_sub(tail_budget);
+    let tail_start = text
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .find(|idx| *idx >= tail_target)
+        .unwrap_or(text.len());
+    format!("{}{}{}", &text[..head_end], marker, &text[tail_start..])
+}
+
 fn format_messages_for_summary(messages: &[Message]) -> String {
     let mut turns_text = String::new();
     let mut turn_num = 0;
@@ -1164,17 +1213,16 @@ fn format_messages_for_summary(messages: &[Message]) -> String {
         match msg.role {
             crate::types::Role::User => {
                 turn_num += 1;
-                turns_text.push_str(&format!(
-                    "\n--- Turn {} (User) ---\n{}\n",
-                    turn_num,
-                    msg.content.as_deref().unwrap_or("")
-                ));
+                let preview =
+                    truncate_preview(msg.content.as_deref().unwrap_or(""), SUMMARY_USER_MAX_CHARS);
+                turns_text.push_str(&format!("\n--- Turn {} (User) ---\n{}\n", turn_num, preview));
             }
             crate::types::Role::Assistant => {
                 if let Some(ref content) = msg.content {
                     let visible = crate::hygiene::strip_thinking_in_content(content);
                     if !visible.is_empty() {
-                        turns_text.push_str(&format!("[Assistant]: {}\n", visible));
+                        let preview = truncate_preview(&visible, SUMMARY_ASSISTANT_MAX_CHARS);
+                        turns_text.push_str(&format!("[Assistant]: {}\n", preview));
                     }
                 }
                 if let Some(ref calls) = msg.tool_calls {
@@ -1195,7 +1243,7 @@ fn format_messages_for_summary(messages: &[Message]) -> String {
             _ => {}
         }
     }
-    turns_text
+    cap_summary_input(&turns_text)
 }
 
 /// Request for LLM-based summarization.

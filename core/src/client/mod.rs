@@ -16,7 +16,7 @@ use std::time::Duration;
 /// (e.g. Anthropic `cache_control`). Computed by `ContextEngine::cache_hint()`
 /// and copied into this lightweight, dependency-free struct to avoid coupling
 /// the client module to the context module.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ClientCacheHint {
     pub stable_prefix_tokens: usize,
     pub can_reuse_cache: bool,
@@ -28,6 +28,8 @@ pub struct ClientCacheHint {
     pub last_turn_elapsed_ms: u64,
     /// True when the idle gap likely exceeds the provider's KV cache TTL.
     pub expected_cold_miss: bool,
+    /// Stable per-session routing key (used for OpenAI `prompt_cache_key`).
+    pub cache_key: Option<String>,
 }
 
 pub struct OpenAIClient {
@@ -184,7 +186,11 @@ impl OpenAIClient {
                 && hint.strategy != "none"
             {
                 let has_trailing_system = has_trailing_non_leading_system(messages);
-                inject_anthropic_cache_breakpoints(&mut body, has_trailing_system);
+                inject_anthropic_cache_breakpoints(
+                    &mut body,
+                    has_trailing_system,
+                    self.model.prompt_cache_ttl.as_deref(),
+                );
             } else if api_mode == ApiMode::ChatCompletions {
                 let base_lower = self.model.base_url.to_ascii_lowercase();
                 let model_lower = self.model.model_id.to_ascii_lowercase();
@@ -197,7 +203,25 @@ impl OpenAIClient {
                     && hint.can_reuse_cache
                     && hint.strategy != "none"
                 {
-                    inject_chat_completions_cache_breakpoints(&mut body, is_openrouter_cacheable);
+                    inject_chat_completions_cache_breakpoints(
+                        &mut body,
+                        is_openrouter_cacheable,
+                        self.model.prompt_cache_ttl.as_deref(),
+                    );
+                }
+                if base_lower.contains("api.openai.com")
+                    && let Some(ref key) = hint.cache_key
+                    && !key.is_empty()
+                {
+                    body["prompt_cache_key"] = serde_json::json!(normalize_prompt_cache_key(key));
+                }
+            } else if api_mode == ApiMode::Responses {
+                let base_lower = self.model.base_url.to_ascii_lowercase();
+                if base_lower.contains("api.openai.com")
+                    && let Some(ref key) = hint.cache_key
+                    && !key.is_empty()
+                {
+                    body["prompt_cache_key"] = serde_json::json!(normalize_prompt_cache_key(key));
                 }
             }
         }
@@ -324,7 +348,7 @@ impl OpenAIClient {
                 messages,
                 tools,
                 stream,
-                cache_hint,
+                cache_hint.clone(),
                 required_tool,
             );
             let url = providers::endpoint_for(api_mode, &current_client.model.base_url);
@@ -511,37 +535,60 @@ fn is_context_injection_block(block: &Value) -> bool {
             })
 }
 
-fn inject_chat_completions_cache_breakpoints(body: &mut Value, mark_history_turn: bool) {
+fn normalize_prompt_cache_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() <= 64 {
+        trimmed.to_string()
+    } else {
+        trimmed[..crate::util::floor_char_boundary(trimmed, 64)].to_string()
+    }
+}
+
+fn cache_control_value(ttl: Option<&str>) -> Value {
+    if ttl.is_some_and(|t| t.eq_ignore_ascii_case("1h")) {
+        serde_json::json!({ "type": "ephemeral", "ttl": "1h" })
+    } else {
+        serde_json::json!({ "type": "ephemeral" })
+    }
+}
+
+fn inject_chat_completions_cache_breakpoints(
+    body: &mut Value,
+    mark_history_turn: bool,
+    ttl: Option<&str>,
+) {
     let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
         return;
     };
+    let cc = cache_control_value(ttl);
 
     // (1) Leading frozen system prompt block.
     if let Some(first) = msgs.first_mut()
         && first.get("role").and_then(|r| r.as_str()) == Some("system")
     {
-        attach_ephemeral_cache_control_to_message(first);
+        attach_ephemeral_cache_control_to_message(first, &cc);
     }
 
     if !mark_history_turn {
         return;
     }
 
-    // (2) For OpenRouter Claude/Gemini routes, also place a breakpoint on the
-    //     most recent user message before any trailing `<context_injection>`
-    //     system message so multi-turn conversation history hits KV cache.
+    // (2) For OpenRouter Claude/Gemini routes, place a breakpoint on the latest
+    //     non-empty conversation message (`user`, `tool`, or `assistant`) before
+    //     any trailing volatile `<context_injection>` system message so both
+    //     multi-turn history AND multi-step ReAct tool loops hit KV cache.
     for msg in msgs.iter_mut().skip(1).rev() {
         let role = msg.get("role").and_then(|r| r.as_str());
-        if role != Some("user") {
+        if role == Some("system") {
             continue;
         }
-        if attach_ephemeral_cache_control_to_message(msg) {
+        if attach_ephemeral_cache_control_to_message(msg, &cc) {
             return;
         }
     }
 }
 
-fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
+fn attach_ephemeral_cache_control_to_message(msg: &mut Value, cc: &Value) -> bool {
     match msg.get_mut("content") {
         Some(Value::String(text)) if !text.is_empty() => {
             let owned = text.clone();
@@ -549,7 +596,7 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
                 {
                     "type": "text",
                     "text": owned,
-                    "cache_control": { "type": "ephemeral" }
+                    "cache_control": cc.clone()
                 }
             ]);
             true
@@ -557,7 +604,7 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
         Some(Value::Array(parts)) => {
             for part in parts.iter_mut().rev() {
                 if part.get("type").and_then(|t| t.as_str()) == Some("text") {
-                    part["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                    part["cache_control"] = cc.clone();
                     return true;
                 }
             }
@@ -567,12 +614,17 @@ fn attach_ephemeral_cache_control_to_message(msg: &mut Value) -> bool {
     }
 }
 
-fn inject_anthropic_cache_breakpoints(body: &mut Value, has_trailing_system: bool) {
+fn inject_anthropic_cache_breakpoints(
+    body: &mut Value,
+    has_trailing_system: bool,
+    ttl: Option<&str>,
+) {
+    let cc = cache_control_value(ttl);
     // (1) Last tool definition (if non-empty).
     if let Some(tools) = body.get_mut("tools").and_then(|t| t.as_array_mut())
         && let Some(last_tool) = tools.last_mut()
     {
-        last_tool["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+        last_tool["cache_control"] = cc.clone();
     }
 
     // (2) Static system prompt block.
@@ -584,13 +636,13 @@ fn inject_anthropic_cache_breakpoints(body: &mut Value, has_trailing_system: boo
                 {
                     "type": "text",
                     "text": text,
-                    "cache_control": { "type": "ephemeral" }
+                    "cache_control": cc.clone()
                 }
             ]);
         } else if let Some(blocks) = sys.as_array_mut()
             && let Some(last_block) = blocks.last_mut()
         {
-            last_block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+            last_block["cache_control"] = cc.clone();
         }
     }
 
@@ -619,7 +671,7 @@ fn inject_anthropic_cache_breakpoints(body: &mut Value, has_trailing_system: boo
                     if matches!(block_type, Some("thinking" | "redacted_thinking")) {
                         continue;
                     }
-                    block["cache_control"] = serde_json::json!({ "type": "ephemeral" });
+                    block["cache_control"] = cc.clone();
                     return;
                 }
             }
@@ -635,7 +687,7 @@ fn inject_anthropic_cache_breakpoints(body: &mut Value, has_trailing_system: boo
                         {
                             "type": "text",
                             "text": text_owned,
-                            "cache_control": { "type": "ephemeral" }
+                            "cache_control": cc.clone()
                         }
                     ]);
                     return;
@@ -794,6 +846,7 @@ mod tests {
             cacheable_prefix_tokens: 900,
             last_turn_elapsed_ms: 0,
             expected_cold_miss: false,
+            cache_key: Some("session-123".to_string()),
         }
     }
 
@@ -952,6 +1005,114 @@ mod tests {
         let api_msgs = body["messages"].as_array().unwrap();
         assert!(api_msgs[0]["content"].is_string());
         assert!(api_msgs[1]["content"].is_string());
+    }
+
+    #[test]
+    fn openrouter_claude_and_gemini_cache_latest_tool_result_in_react_loop() {
+        for model_id in ["anthropic/claude-sonnet-4", "google/gemini-2.5-pro"] {
+            let mut model = ModelConfig::default();
+            model.base_url = "https://openrouter.ai/api/v1".to_string();
+            model.model_id = model_id.to_string();
+            model.api_mode = Some(ApiMode::ChatCompletions);
+            let client = OpenAIClient::new(model);
+
+            let msgs = vec![
+                Message::system("Frozen system"),
+                Message::user("fix bug"),
+                Message::assistant_with_tools(
+                    "",
+                    vec![crate::types::ToolCall {
+                        id: "c1".into(),
+                        call_type: "function".into(),
+                        function: crate::types::FunctionCall {
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"a.rs"}"#.into(),
+                        },
+                    }],
+                ),
+                Message::tool("c1".into(), "fn main() {}".into(), Some("read_file".into())),
+                Message::system("<context_injection>\nenv\n</context_injection>"),
+            ];
+            let body = client.build_request_body(&msgs, &[], true, Some(test_cache_hint()), None);
+            let api_msgs = body["messages"].as_array().unwrap();
+            // System prompt cached.
+            assert_eq!(
+                api_msgs[0]["content"][0]["cache_control"],
+                serde_json::json!({ "type": "ephemeral" })
+            );
+            // User message NOT unnecessarily mutated; latest tool result gets the breakpoint.
+            assert!(api_msgs[1]["content"].is_string());
+            assert_eq!(
+                api_msgs[3]["content"][0]["cache_control"],
+                serde_json::json!({ "type": "ephemeral" })
+            );
+            // Trailing dynamic context injection remains uncached.
+            assert!(api_msgs[4]["content"].is_string());
+        }
+    }
+
+    #[test]
+    fn openai_prompt_cache_key_sent_only_for_official_openai_endpoints() {
+        // Official OpenAI Responses API
+        let mut oai_resp = ModelConfig::default();
+        oai_resp.base_url = "https://api.openai.com/v1".to_string();
+        oai_resp.model_id = "o3-mini".to_string();
+        let body = OpenAIClient::new(oai_resp).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            Some(test_cache_hint()),
+            None,
+        );
+        assert_eq!(body["prompt_cache_key"], "session-123");
+
+        // Official OpenAI ChatCompletions
+        let mut oai_chat = ModelConfig::default();
+        oai_chat.base_url = "https://api.openai.com/v1".to_string();
+        oai_chat.model_id = "gpt-4o".to_string();
+        let body = OpenAIClient::new(oai_chat).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            Some(test_cache_hint()),
+            None,
+        );
+        assert_eq!(body["prompt_cache_key"], "session-123");
+
+        // Third-party gateway must NOT receive OpenAI-specific prompt_cache_key
+        let mut deepseek = ModelConfig::default();
+        deepseek.base_url = "https://api.deepseek.com/v1".to_string();
+        deepseek.model_id = "deepseek-chat".to_string();
+        let body = OpenAIClient::new(deepseek).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            Some(test_cache_hint()),
+            None,
+        );
+        assert!(body.get("prompt_cache_key").is_none());
+    }
+
+    #[test]
+    fn anthropic_1h_cache_ttl_emitted_only_when_explicitly_configured() {
+        let mut model = ModelConfig::default();
+        model.base_url = "https://api.anthropic.com".to_string();
+        model.model_id = "claude-sonnet-4".to_string();
+        model.prompt_cache_ttl = Some("1h".to_string());
+        let client = OpenAIClient::new(model);
+
+        let msgs = vec![Message::system("Frozen"), Message::user("hello")];
+        let body = client.build_request_body(
+            &msgs,
+            &[sample_tool()],
+            true,
+            Some(test_cache_hint()),
+            None,
+        );
+        let expected = serde_json::json!({ "type": "ephemeral", "ttl": "1h" });
+        assert_eq!(body["tools"][0]["cache_control"], expected);
+        assert_eq!(body["system"][0]["cache_control"], expected);
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], expected);
     }
 
     #[test]

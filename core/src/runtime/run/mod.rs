@@ -36,6 +36,8 @@ mod lifecycle;
 mod recovery;
 mod turn;
 
+pub use compact::{ManualCompactOutcome, compact_context_now};
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -185,7 +187,9 @@ pub struct Run {
     file_ledger: crate::runtime::FileLedger,
 
     /// Last stable prefix fingerprint — used to detect drift across turns.
-    last_prefix_fingerprint: String,
+    /// Initialized lazily on Turn 0 after `refresh_context_segments()` loads
+    /// project instructions, avoiding false-positive drift on Run start.
+    last_prefix_fingerprint: Option<String>,
 
     /// Cumulative cache hit/miss metrics across all turns of this Run.
     cache_metrics: CacheMetrics,
@@ -393,13 +397,11 @@ impl Run {
         let tool_catalog = Context::build_tool_catalog_string(&tool_defs, &danger_map);
         context.set_tool_catalog(&tool_catalog);
 
-        // Segment 5: ACTIVE MEMORY
-        // agverse.md is loaded per-turn in refresh_context_segments.
-        // In Stateless mode, inject the stateless prompt.
+        // Segment 3 (Stateless mode): seed static memory mode prompt into frozen prefix.
         {
             let mode = brain.memory_mode();
             if mode == crate::config::MemoryMode::Stateless {
-                context.set_active_memory(crate::prompt::memory_mode_prompt(&mode));
+                context.set_project_instructions(crate::prompt::memory_mode_prompt(&mode));
             }
         }
 
@@ -408,12 +410,20 @@ impl Run {
 
         // Seed the canonical archive and compactable model window independently.
         let full_transcript = history;
+        let mut file_ledger = crate::runtime::FileLedger::new();
+        file_ledger.seed_from_messages(&model_history);
         for msg in model_history {
             context.add(msg);
         }
 
-        // Compute initial stable prefix fingerprint
-        let last_prefix_fingerprint = context.stable_prefix_fingerprint();
+        // Seed cross-Run idle timestamp from Brain so IdleExpired detects pauses
+        // between separate user turns in the same session.
+        let last_turn_end_time = session_id
+            .as_deref()
+            .and_then(|sid| brain.last_turn_at(sid));
+        if let Some(ts) = last_turn_end_time {
+            context.set_last_turn_timestamp(ts);
+        }
 
         // Per-session context snapshot for mid-turn persistence.
         let session_snapshot_path = session_id
@@ -459,9 +469,9 @@ impl Run {
             max_iterations,
             max_run_tokens,
             run_tokens_used: 0,
-            last_prefix_fingerprint,
+            last_prefix_fingerprint: None,
             cache_metrics: CacheMetrics::default(),
-            last_turn_end_time: None,
+            last_turn_end_time,
             tool_catalog_cache: None,
             registered_script_tools: Vec::new(),
             session_snapshot_path,
@@ -477,7 +487,7 @@ impl Run {
             goal_completed: initial_goal_completed,
             goal_continue_nudges: 0,
             execution: ExecutionState::new(),
-            file_ledger: crate::runtime::FileLedger::new(),
+            file_ledger,
         })
     }
 

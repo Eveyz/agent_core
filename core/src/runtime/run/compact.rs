@@ -1,24 +1,24 @@
-//! Context compaction — chunked drop and LLM-based summarization (PLAN-0016).
+//! Context compaction — lossless trim, semantic LLM rolling summary, and
+//! deterministic drop/micro fallbacks (PLAN-0016+).
 
+use crate::client::OpenAIClient;
+use crate::context::{ContextEngine, usable_input_budget};
+use crate::runtime::FileLedger;
 use crate::types::Message;
 
 use super::Run;
 
-/// Never reserve more than this fraction of the context window for output.
-/// Models advertising huge max_output (e.g. 384K on a 1M window) would
-/// otherwise collapse the usable input budget to nearly nothing.
-const MAX_OUTPUT_RESERVE_FRACTION: f64 = 0.30;
+/// Minimum headroom required after Stage 1 (`trim_to_fit`) alone to skip
+/// semantic compaction (avoids returning at 79.9% and re-triggering next turn).
+const TRIM_ONLY_HEADROOM_RATIO: f64 = 0.70;
 
-/// Context tokens available for the prompt after reserving output headroom.
-fn usable_input_budget(max_context_tokens: usize, max_output_tokens: Option<usize>) -> usize {
-    let reserved = match max_output_tokens.filter(|&n| n > 0) {
-        Some(out) => {
-            let cap = ((max_context_tokens as f64) * MAX_OUTPUT_RESERVE_FRACTION).ceil() as usize;
-            out.min(cap).min(max_context_tokens.saturating_sub(1))
-        }
-        None => 0,
-    };
-    max_context_tokens.saturating_sub(reserved).max(1)
+/// Outcome of an explicit / manual compaction pass (e.g. `/compact`).
+#[derive(Debug, Clone)]
+pub struct ManualCompactOutcome {
+    pub strategy: String,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    pub compacted: bool,
 }
 
 /// Pure decision helper for `maybe_compact` so the threshold math can be
@@ -62,6 +62,20 @@ fn compaction_stage_strategy(chunked: bool, trimmed: bool) -> Option<&'static st
     }
 }
 
+/// Compute the fraction of conversation tokens to summarize in order to bring
+/// `current_tokens` down toward `target_tokens` in one clean cache-friendly pass.
+fn summary_remove_fraction(
+    current_tokens: usize,
+    target_tokens: usize,
+    conversation_tokens: usize,
+) -> f64 {
+    let needed = current_tokens.saturating_sub(target_tokens);
+    if conversation_tokens == 0 {
+        return 0.45;
+    }
+    (needed as f64 / conversation_tokens as f64).clamp(0.30, 0.70)
+}
+
 /// Parse a `TurnSummary` JSON payload from an LLM summarizer response, tolerating
 /// wrapping markdown code fences (```` ```json ... ``` ````) or brief surrounding prose.
 fn parse_turn_summary(raw: &str) -> Result<crate::compressor::TurnSummary, serde_json::Error> {
@@ -95,17 +109,133 @@ fn strip_json_code_fence(raw: &str) -> &str {
     trimmed
 }
 
+/// Run an explicit compaction pass on a standalone `ContextEngine` (used by
+/// `/compact` both inside an active Run and from Tauri when a session is idle).
+/// Never touches any external `full_transcript`.
+pub async fn compact_context_now(
+    context: &mut ContextEngine,
+    client: &OpenAIClient,
+    file_ledger: &FileLedger,
+    focus: Option<&str>,
+) -> ManualCompactOutcome {
+    let tokens_before = context.current_token_count();
+    let max_tokens = client.model.max_context_tokens;
+    let max_output = client.model.max_tokens.map(|n| n as usize);
+    let usable = usable_input_budget(max_tokens, max_output);
+
+    // Quick deterministic cleanup first (snip / dedup / chunk) regardless of threshold.
+    let mut trimmed = false;
+    {
+        let before_trim = context.current_token_count();
+        let _ = context.trim_to_fit_with_budget(1);
+        if context.current_token_count() < before_trim {
+            trimmed = true;
+        }
+    }
+
+    // Primary: semantic LLM rolling summary covering ~65% of older conversation tokens.
+    if let Some(request) = context.prepare_summary_by_budget_with_focus(0.65, focus) {
+        let messages = vec![
+            Message::system("You are a precise context summarizer. Output valid JSON only."),
+            Message::user(&request.prompt),
+        ];
+        if let Ok((result_text, _)) = client.chat_completion(&messages, &[]).await
+            && let Ok(summary) = parse_turn_summary(&result_text)
+        {
+            context.apply_summary_with_ledger(request.split_index, &summary, file_ledger);
+            let tokens_after = context.current_token_count();
+            return ManualCompactOutcome {
+                strategy: "llm_summary".to_string(),
+                tokens_before,
+                tokens_after,
+                compacted: tokens_after < tokens_before,
+            };
+        }
+    }
+
+    // Fallback: deterministic chunked_drop + ledger preservation, then micro_compact.
+    if !file_ledger.is_empty() {
+        context.upsert_ledger_into_rolling_summary(file_ledger);
+    }
+    let soft_target = (usable as f64 * context.compressor.target_ratio).round() as usize;
+    let manual_target = soft_target.min(tokens_before / 2);
+    let keep_recent = context.compressor.gradient_keep_recent.min(4);
+    let dropped = context.chunked_drop_to_target(manual_target, keep_recent) > 0;
+    if dropped {
+        context.strip_thinking_after_compact();
+        if !file_ledger.is_empty() {
+            context.upsert_ledger_into_rolling_summary(file_ledger);
+        }
+        let tokens_after = context.current_token_count();
+        return ManualCompactOutcome {
+            strategy: compaction_stage_strategy(true, trimmed)
+                .unwrap_or("chunked_drop")
+                .to_string(),
+            tokens_before,
+            tokens_after,
+            compacted: tokens_after < tokens_before,
+        };
+    }
+
+    if context.len() > 4 {
+        let keep = (context.len() / 3).max(2);
+        if context.micro_compact(keep).is_some() {
+            if !file_ledger.is_empty() {
+                context.upsert_ledger_into_rolling_summary(file_ledger);
+            }
+            let tokens_after = context.current_token_count();
+            return ManualCompactOutcome {
+                strategy: "micro_compact".to_string(),
+                tokens_before,
+                tokens_after,
+                compacted: tokens_after < tokens_before,
+            };
+        }
+    }
+
+    let tokens_after = context.current_token_count();
+    ManualCompactOutcome {
+        strategy: if trimmed { "trim_to_fit" } else { "noop" }.to_string(),
+        tokens_before,
+        tokens_after,
+        compacted: tokens_after < tokens_before,
+    }
+}
+
 impl Run {
+    /// Manual `/compact [focus]` triggered via `UserIntent::Compact`.
+    pub(super) async fn manual_compact(&mut self, focus: Option<&str>) -> ManualCompactOutcome {
+        let full_len_before = self.full_transcript.len();
+        let outcome = compact_context_now(&mut self.context, &self.client, &self.file_ledger, focus).await;
+        if outcome.compacted {
+            self.emit_context_compacted(&outcome.strategy, outcome.tokens_before, outcome.tokens_after)
+                .await;
+        }
+        debug_assert_eq!(
+            self.full_transcript.len(),
+            full_len_before,
+            "manual compaction must not mutate full_transcript"
+        );
+        outcome
+    }
+
     /// Compact strategy (Stage: Compact).
     ///
-    /// Two-tier approach optimized for DeepSeek prefix caching:
+    /// Semantic-preserving, cache-friendly multi-tier pipeline:
     ///
-    /// 0. **Ledger merge**: fold deterministic file touches into RollingSummary
-    ///    before dropping turns (PLAN-0016).
-    /// 1. **Chunked drop (preferred)**: When token usage exceeds the configured
-    ///    threshold, retain the largest whole-turn suffix within the soft target.
-    /// 2. **LLM summarize (fallback)**: Incremental delta merge into
-    ///    RollingSummary; `micro_compact()` as last resort.
+    /// 1. **Lossless/low-loss trim (`trim_to_fit_with_budget`)**: snip oversized
+    ///    tool results, dedup duplicates, merge old single-tool pairs against the
+    ///    exact `usable_input_budget`. If this opens meaningful headroom (< 70%),
+    ///    stop without discarding any turn semantics.
+    /// 2. **LLM incremental structured summary (primary)**: summarize the oldest
+    ///    turns covering `current → target` (~45% of usable budget) into a JSON
+    ///    `TurnSummary` delta merged with prior `[RollingSummary]` + deterministic
+    ///    `FileLedger`. One clean compaction creates a ~35% runway of cache hits
+    ///    while preserving goals, decisions, facts, errors, and touched files.
+    /// 3. **Chunked drop (fallback)**: zero-cost bulk drop with `FileLedger`
+    ///    preserved if the LLM call/JSON parse fails or summary alone did not
+    ///    bring usage below threshold.
+    /// 4. **Micro-compact (last resort)**: atomic-group-safe truncation fallback.
     ///
     /// Compaction mutates only the in-memory model window (`context.messages`).
     /// The full transcript used for UI / SQLite persistence is never touched.
@@ -114,6 +244,7 @@ impl Run {
         let current = self.context.current_token_count();
         let max_tokens = self.client.model.max_context_tokens;
         let max_output = self.client.model.max_tokens.map(|n| n as usize);
+        let usable = usable_input_budget(max_tokens, max_output);
         let context_len = self.context.len();
         let target_tokens = match compact_decision(
             max_tokens,
@@ -130,66 +261,23 @@ impl Run {
             max_output,
             self.context.compressor.auto_compact_threshold,
         );
+        let trim_headroom = (usable as f64 * TRIM_ONLY_HEADROOM_RATIO) as usize;
 
-        // PLAN-0016: persist file ledger into RollingSummary before dropping turns.
-        if !self.file_ledger.is_empty() {
-            self.context
-                .upsert_ledger_into_rolling_summary(&self.file_ledger);
-        }
-
-        // Tier 1: Chunked drop — zero-cost, cache-friendly bulk removal.
-        let chunked = self
-            .context
-            .chunked_drop_to_target(target_tokens, self.context.compressor.gradient_keep_recent)
-            > 0;
-        if chunked {
-            // Dropped turns are gone; strip thinking from what remains so old
-            // CoT does not linger across the compaction boundary.
-            self.context.strip_thinking_after_compact();
-            // chunked_drop may have removed the leading RollingSummary — restore
-            // file ledger into a fresh summary so touched paths survive the drop.
-            if !self.file_ledger.is_empty() {
-                self.context
-                    .upsert_ledger_into_rolling_summary(&self.file_ledger);
-            }
-            // Check if this brought us below the threshold.
-            if self.context.current_token_count() < threshold {
-                let tokens_after = self.context.current_token_count();
-                tracing::info!(
-                    compact = "chunked_drop",
-                    tokens_before = current,
-                    tokens_after,
-                    "Chunked drop compact applied"
-                );
-                self.emit_context_compacted("chunked_drop", current, tokens_after)
-                    .await;
-                debug_assert_eq!(
-                    self.full_transcript.len(),
-                    full_len_before,
-                    "compaction must not mutate full_transcript"
-                );
-                return;
-            }
-        }
-
-        // Also run trim_to_fit for snip/dedup/chunk compression.
+        // Tier 1: Deterministic snip / dedup / chunk against the exact usable budget.
         let tokens_before_trim = self.context.current_token_count();
-        let _result = self.context.trim_to_fit();
+        let _result = self.context.trim_to_fit_with_budget(usable);
         let tokens_after_trim = self.context.current_token_count();
         let trimmed = tokens_after_trim < tokens_before_trim;
 
-        if let Some(strategy) = compaction_stage_strategy(chunked, trimmed) {
+        if trimmed && tokens_after_trim < trim_headroom {
             tracing::info!(
-                compact = strategy,
+                compact = "trim_to_fit",
                 tokens_before = current,
                 tokens_after = tokens_after_trim,
-                "Deterministic context compact applied"
+                "Deterministic trim_to_fit opened sufficient headroom"
             );
-            self.emit_context_compacted(strategy, current, tokens_after_trim)
+            self.emit_context_compacted("trim_to_fit", current, tokens_after_trim)
                 .await;
-        }
-
-        if tokens_after_trim < threshold {
             debug_assert_eq!(
                 self.full_transcript.len(),
                 full_len_before,
@@ -198,109 +286,167 @@ impl Run {
             return;
         }
 
-        // Tier 2: LLM summarize — expensive, but handles pathological cases.
-        let request = match self.context.prepare_summary_by_budget(0.45) {
-            Some(r) => r,
-            None => {
-                debug_assert_eq!(self.full_transcript.len(), full_len_before);
-                return;
-            }
-        };
-
-        let messages = vec![
-            Message::system("You are a precise context summarizer. Output valid JSON only."),
-            Message::user(&request.prompt),
-        ];
-        let (result_text, _) = match self.client.chat_completion(&messages, &[]).await {
-            Ok(r) => r,
-            Err(_) => {
-                self.fallback_micro_compact(context_len, current, full_len_before)
-                    .await;
-                return;
-            }
-        };
-
-        let summary: crate::compressor::TurnSummary = match parse_turn_summary(&result_text) {
-            Ok(s) => {
-                tracing::info!(
-                    compact = "llm_summary",
-                    turns_summarized = request.turns_to_remove,
-                    "LLM compact applied"
-                );
-                s
-            }
-            Err(_) => {
-                self.fallback_micro_compact(context_len, current, full_len_before)
-                    .await;
-                return;
-            }
-        };
-
-        self.context
-            .apply_summary_with_ledger(request.split_index, &summary, &self.file_ledger);
-        self.emit_context_compacted("llm_summary", current, self.context.current_token_count())
-            .await;
-        debug_assert_eq!(
-            self.full_transcript.len(),
-            full_len_before,
-            "compaction must not mutate full_transcript"
+        // Tier 2 (Primary): Semantic LLM incremental structured summary merged
+        // with deterministic FileLedger so decisions, facts, errors, and touched
+        // files survive compaction.
+        let remove_fraction = summary_remove_fraction(
+            tokens_after_trim,
+            target_tokens,
+            self.context.conversation_token_count(),
         );
+        if let Some(request) = self.context.prepare_summary_by_budget(remove_fraction) {
+            let messages = vec![
+                Message::system("You are a precise context summarizer. Output valid JSON only."),
+                Message::user(&request.prompt),
+            ];
+            match self.client.chat_completion(&messages, &[]).await {
+                Ok((result_text, _)) => match parse_turn_summary(&result_text) {
+                    Ok(summary) => {
+                        self.context.apply_summary_with_ledger(
+                            request.split_index,
+                            &summary,
+                            &self.file_ledger,
+                        );
+                        let tokens_after_llm = self.context.current_token_count();
+                        tracing::info!(
+                            compact = "llm_summary",
+                            turns_summarized = request.turns_to_remove,
+                            tokens_before = current,
+                            tokens_after = tokens_after_llm,
+                            "LLM semantic compact applied"
+                        );
+                        if tokens_after_llm < threshold {
+                            self.emit_context_compacted("llm_summary", current, tokens_after_llm)
+                                .await;
+                            debug_assert_eq!(
+                                self.full_transcript.len(),
+                                full_len_before,
+                                "compaction must not mutate full_transcript"
+                            );
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "LLM summary JSON parse failed; falling back to chunked_drop");
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "LLM summary call failed; falling back to chunked_drop");
+                }
+            }
+        }
+
+        // Tier 3 (Fallback): Zero-cost chunked_drop preserving FileLedger in RollingSummary.
+        if !self.file_ledger.is_empty() {
+            self.context
+                .upsert_ledger_into_rolling_summary(&self.file_ledger);
+        }
+        let chunked = self
+            .context
+            .chunked_drop_to_target(target_tokens, self.context.compressor.gradient_keep_recent)
+            > 0;
+        if chunked {
+            self.context.strip_thinking_after_compact();
+            if !self.file_ledger.is_empty() {
+                self.context
+                    .upsert_ledger_into_rolling_summary(&self.file_ledger);
+            }
+        }
+
+        let tokens_after_drop = self.context.current_token_count();
+        if tokens_after_drop < threshold {
+            let strategy = compaction_stage_strategy(chunked, trimmed).unwrap_or("llm_summary");
+            tracing::info!(
+                compact = strategy,
+                tokens_before = current,
+                tokens_after = tokens_after_drop,
+                "Fallback context compact brought usage below threshold"
+            );
+            self.emit_context_compacted(strategy, current, tokens_after_drop)
+                .await;
+            debug_assert_eq!(
+                self.full_transcript.len(),
+                full_len_before,
+                "compaction must not mutate full_transcript"
+            );
+            return;
+        }
+
+        // Tier 4 (Last resort): Atomic-group-safe micro_compact.
+        self.fallback_micro_compact(context_len, current, full_len_before)
+            .await;
     }
 
-    /// Force an LLM compaction of the oldest turns regardless of current token
-    /// count. Used by the recovery path when the model returns a context-too-long
-    /// error. Falls back to `micro_compact` if the LLM call or JSON parse fails.
-    /// Does not touch `full_transcript`.
+    /// Force compaction of the oldest turns regardless of current token count.
+    /// Used by the recovery path when the provider returns a context-too-long
+    /// error. Runs trim → LLM summary → chunked_drop → micro_compact so recovery
+    /// is guaranteed to shrink the window even when the LLM call fails or the
+    /// estimate underestimated provider tokens. Does not touch `full_transcript`.
     pub(super) async fn force_compact(&mut self, target_ratio: f64) {
         let full_len_before = self.full_transcript.len();
         let tokens_before = self.context.current_token_count();
+        let max_tokens = self.client.model.max_context_tokens;
+        let max_output = self.client.model.max_tokens.map(|n| n as usize);
+        let usable = usable_input_budget(max_tokens, max_output);
+
+        // 1. Free immediate shrink: snip / dedup / chunk without threshold gate.
+        let _ = self.context.trim_to_fit_with_budget(1);
 
         if !self.file_ledger.is_empty() {
             self.context
                 .upsert_ledger_into_rolling_summary(&self.file_ledger);
         }
 
-        let remove_fraction = (1.0 - target_ratio).clamp(0.1, 0.6);
-        let request = match self.context.prepare_summary_by_budget(remove_fraction) {
-            Some(r) => r,
-            None => {
-                self.fallback_micro_compact(self.context.len(), tokens_before, full_len_before)
+        // 2. Semantic LLM summary removing at least 35% (and up to 75%) of conversation.
+        let remove_fraction = (1.0 - target_ratio).clamp(0.35, 0.75);
+        if let Some(request) = self.context.prepare_summary_by_budget(remove_fraction) {
+            let messages = vec![
+                Message::system("You are a precise context summarizer. Output valid JSON only."),
+                Message::user(&request.prompt),
+            ];
+            if let Ok((result_text, _)) = self.client.chat_completion(&messages, &[]).await
+                && let Ok(summary) = parse_turn_summary(&result_text)
+            {
+                self.context.apply_summary_with_ledger(
+                    request.split_index,
+                    &summary,
+                    &self.file_ledger,
+                );
+                let tokens_after = self.context.current_token_count();
+                if tokens_after < tokens_before {
+                    self.emit_context_compacted("llm_summary", tokens_before, tokens_after)
+                        .await;
+                    debug_assert_eq!(self.full_transcript.len(), full_len_before);
+                    return;
+                }
+            }
+        }
+
+        // 3. Fallback: chunked_drop_to_target so we always make real progress.
+        let target_tokens = ((usable as f64 * target_ratio.clamp(0.25, 0.65)) as usize)
+            .min(tokens_before.saturating_mul(2) / 3);
+        let dropped = self
+            .context
+            .chunked_drop_to_target(target_tokens, self.context.compressor.gradient_keep_recent.min(4))
+            > 0;
+        if dropped {
+            self.context.strip_thinking_after_compact();
+            if !self.file_ledger.is_empty() {
+                self.context
+                    .upsert_ledger_into_rolling_summary(&self.file_ledger);
+            }
+            let tokens_after = self.context.current_token_count();
+            if tokens_after < tokens_before {
+                self.emit_context_compacted("chunked_drop", tokens_before, tokens_after)
                     .await;
+                debug_assert_eq!(self.full_transcript.len(), full_len_before);
                 return;
             }
-        };
+        }
 
-        let messages = vec![
-            Message::system("You are a precise context summarizer. Output valid JSON only."),
-            Message::user(&request.prompt),
-        ];
-        let (result_text, _) = match self.client.chat_completion(&messages, &[]).await {
-            Ok(r) => r,
-            Err(_) => {
-                self.fallback_micro_compact(self.context.len(), tokens_before, full_len_before)
-                    .await;
-                return;
-            }
-        };
-
-        let summary: crate::compressor::TurnSummary = match parse_turn_summary(&result_text) {
-            Ok(s) => s,
-            Err(_) => {
-                self.fallback_micro_compact(self.context.len(), tokens_before, full_len_before)
-                    .await;
-                return;
-            }
-        };
-
-        self.context
-            .apply_summary_with_ledger(request.split_index, &summary, &self.file_ledger);
-        self.emit_context_compacted(
-            "llm_summary",
-            tokens_before,
-            self.context.current_token_count(),
-        )
-        .await;
-        debug_assert_eq!(self.full_transcript.len(), full_len_before);
+        // 4. Last resort: micro_compact.
+        self.fallback_micro_compact(self.context.len(), tokens_before, full_len_before)
+            .await;
     }
 
     async fn fallback_micro_compact(
@@ -554,5 +700,39 @@ mod tests {
         let s3 = parse_turn_summary(wrapped).expect("wrapped JSON");
         assert_eq!(s3.decisions, vec!["split module"]);
         assert_eq!(s3.facts, vec!["ok"]);
+    }
+
+    #[test]
+    fn summary_remove_fraction_clamps_reasonably() {
+        // 80K -> 45K out of 75K conv = 35/75 = 0.466
+        let f = summary_remove_fraction(80_000, 45_000, 75_000);
+        assert!(f > 0.45 && f < 0.48, "f={f}");
+        // Huge overrun clamps to 0.70
+        assert!((summary_remove_fraction(200_000, 40_000, 100_000) - 0.70).abs() < 1e-6);
+        // Small delta clamps up to 0.30
+        assert!((summary_remove_fraction(81_000, 79_000, 80_000) - 0.30).abs() < 1e-6);
+    }
+
+    #[test]
+    fn trim_to_fit_with_budget_engages_at_usable_input_budget_not_raw_window() {
+        // 10K raw window + 3K max_output -> usable = 7K -> 80% threshold = 5.6K.
+        // Push ~6.5K tokens (above usable*0.8=5.6K, below raw*0.8=8K) with duplicate tool outputs.
+        let mut engine = ContextEngine::new("id", 10_000);
+        let payload = "alpha beta gamma delta ".repeat(500);
+        engine.add(Message::user("turn 1"));
+        engine.add(Message::tool("c1".into(), payload.clone(), Some("grep".into())));
+        engine.add(Message::tool("c2".into(), payload.clone(), Some("grep".into())));
+        engine.add(Message::tool("c3".into(), payload.clone(), Some("grep".into())));
+        engine.add(Message::user("turn 2"));
+        engine.add(Message::assistant("working"));
+
+        let before = engine.current_token_count();
+        let usable = usable_input_budget(10_000, Some(3_000));
+        assert!(before >= (usable as f64 * 0.8) as usize, "before={before}, usable={usable}");
+        assert!(before < 8_000, "before={before} should be below raw 80% to prove bug fix");
+
+        let res = engine.trim_to_fit_with_budget(usable);
+        assert!(res.stages_ran.contains(&"dedupCompact"), "stages={:?}", res.stages_ran);
+        assert!(res.tokens_after < before);
     }
 }

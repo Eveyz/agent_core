@@ -84,6 +84,9 @@ pub struct Brain {
     pub(crate) max_tokens_override: Option<u32>,
     /// Tool execution mode (Parallel or Sequential) for new Runs.
     pub(crate) tool_execution_mode: ToolExecutionMode,
+    /// Per-session timestamp of the most recent completed model turn, shared across
+    /// Runs so cross-Run idle gaps accurately trigger `CacheStatus::IdleExpired`.
+    session_last_turn_at: Arc<Mutex<HashMap<String, std::time::Instant>>>,
 }
 
 impl Brain {
@@ -135,7 +138,28 @@ impl Brain {
             temperature_override: None,
             max_tokens_override: None,
             tool_execution_mode: ToolExecutionMode::Parallel,
+            session_last_turn_at: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Return the timestamp of the last completed model turn for `session_id`, if any.
+    pub(crate) fn last_turn_at(&self, session_id: &str) -> Option<std::time::Instant> {
+        self.session_last_turn_at.lock().get(session_id).copied()
+    }
+
+    /// Record the completion timestamp of a model turn for `session_id`.
+    pub(crate) fn record_turn_at(&self, session_id: &str, at: std::time::Instant) {
+        let mut map = self.session_last_turn_at.lock();
+        if map.len() >= 512 && !map.contains_key(session_id) {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest_key);
+            }
+        }
+        map.insert(session_id.to_string(), at);
     }
 
     /// Build a Brain by loading config from a file path.

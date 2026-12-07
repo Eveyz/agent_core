@@ -11,7 +11,8 @@ use crate::client::{ClientCacheHint, OpenAIClient};
 use crate::config::ModelConfig;
 use crate::context::Context;
 use crate::runtime::agent_loop::{
-    LoopPolicy, ModelCall, StreamCallbacks, StreamPartial, apply_compact, promote_thinking_to_text,
+    LoopPolicy, ModelCall, StreamCallbacks, StreamPartial, apply_compact_with_output_budget,
+    promote_thinking_to_text,
 };
 use crate::runtime::event::RunEvent;
 use crate::runtime::supervisor::ProcessSupervisor;
@@ -498,7 +499,11 @@ impl Subagent {
             );
 
             let policy = LoopPolicy::nested();
-            apply_compact(policy, &mut self.context);
+            apply_compact_with_output_budget(
+                policy,
+                &mut self.context,
+                self.client.model.max_tokens.map(|n| n as usize),
+            );
 
             let mut base_messages = self.context.messages();
             crate::hygiene::sanitize(&mut base_messages);
@@ -511,6 +516,7 @@ impl Subagent {
                     strategy: h.strategy,
                     last_turn_elapsed_ms: h.last_turn_elapsed_ms,
                     expected_cold_miss: h.expected_cold_miss,
+                    cache_key: Some(format!("subagent:{}", self.id)),
                 }
             };
             let tools = self.registry.tool_definitions();

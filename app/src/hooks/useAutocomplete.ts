@@ -7,7 +7,7 @@ import type { WorkflowLibraryEntry } from '../features/workflow/types';
 
 export type IconType = 'folder' | 'file' | 'command' | 'file-code' | 'file-json' | 'file-image' | 'file-text'
   | 'lang-js' | 'lang-ts' | 'lang-jsx' | 'lang-tsx' | 'lang-py' | 'lang-go' | 'lang-css' | 'lang-rs' | 'lang-html'
-  | 'skill' | 'agent' | 'workflow' | 'cmd-btw' | 'cmd-learn' | 'cmd-goal' | 'cmd-workflow' | 'cmd-subagents' | 'cmd-clear' | 'cmd-help';
+  | 'skill' | 'agent' | 'workflow' | 'cmd-btw' | 'cmd-learn' | 'cmd-goal' | 'cmd-compact' | 'cmd-workflow' | 'cmd-subagents' | 'cmd-clear' | 'cmd-help';
 
 export interface AutocompleteItem {
   label: string;
@@ -57,6 +57,7 @@ function getFileIcon(filename: string): IconType {
 
 export const COMMANDS: AutocompleteItem[] = [
   { label: 'btw',    value: '/btw ',    icon: 'cmd-btw', description: 'Ask a side question without polluting context' },
+  { label: 'compact', value: '/compact', icon: 'cmd-compact', description: 'Summarize and compact conversation context (optional focus)' },
   { label: 'learn',  value: '/learn ',  icon: 'cmd-learn', description: 'Save a learning to persistent memory' },
   { label: 'goal',   value: '/goal ',   icon: 'cmd-goal', description: 'Pin a session goal — clarify, plan, execute; Stop keeps it' },
   { label: 'goal clear', value: '/goal clear', icon: 'cmd-goal', description: 'Clear the pinned session goal' },

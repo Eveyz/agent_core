@@ -33,6 +33,25 @@ use crate::types::Message;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Never reserve more than this fraction of the context window for output.
+/// Models advertising huge `max_output` (e.g. 384K on a 1M window) would
+/// otherwise collapse the usable input budget to nearly nothing.
+pub const MAX_OUTPUT_RESERVE_FRACTION: f64 = 0.30;
+
+/// Context tokens available for the prompt after reserving output headroom.
+/// Single source of truth shared by `compact.rs`, `trim_to_fit_with_budget`,
+/// and nested subagent compaction.
+pub fn usable_input_budget(max_context_tokens: usize, max_output_tokens: Option<usize>) -> usize {
+    let reserved = match max_output_tokens.filter(|&n| n > 0) {
+        Some(out) => {
+            let cap = ((max_context_tokens as f64) * MAX_OUTPUT_RESERVE_FRACTION).ceil() as usize;
+            out.min(cap).min(max_context_tokens.saturating_sub(1))
+        }
+        None => 0,
+    };
+    max_context_tokens.saturating_sub(reserved).max(1)
+}
+
 /// One aggregated bucket for the Context Usage UI.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextSegmentUsage {
@@ -356,13 +375,14 @@ impl ContextEngine {
         self.stable_segment_names.push("principles".to_string());
         self.segments.insert("principles".to_string(), principles);
 
-        // Segment 3: PROJECT INSTRUCTIONS — repo-local AGENTS.md / agverse.md / global rules
+        // Segment 3: PROJECT INSTRUCTIONS — static memory mode, Core Memory,
+        // global/repo-local agverse.md / AGENTS.md, and global/default rules.
         // Placed in the frozen Stable prefix so KV cache stays warm across turns.
         let project_instructions = ContextSegment::new(
             "project_instructions",
             "Project Instructions",
             2,
-            3_500,
+            4_500,
             RefreshPolicy::OnEvent,
             Stability::Stable,
         );
@@ -753,6 +773,11 @@ impl ContextEngine {
         self.last_turn_timestamp = Some(std::time::Instant::now());
     }
 
+    /// Seed the KV cache TTL timer from a prior Run in the same session.
+    pub fn set_last_turn_timestamp(&mut self, ts: std::time::Instant) {
+        self.last_turn_timestamp = Some(ts);
+    }
+
     /// Get the raw text of the stable prefix, suitable for KV cache priming.
     /// Only includes `Stability::Stable` segments — this MUST match exactly
     /// what `assemble_system_prompt()` actually sends as the frozen system
@@ -968,17 +993,22 @@ impl ContextEngine {
         }
     }
 
-    /// Run Stage 1-3 compression (snip, dedup, chunk).
+    /// Run Stage 1-3 compression (snip, dedup, chunk) against `self.max_tokens`.
     /// Does NOT drain messages — the caller is responsible for LLM
-    /// summarization (Stage 4) via `prepare_summary()` / `apply_summary()`
-    /// when `should_auto_compact()` returns true after this call.
+    /// summarization (Stage 4) via `prepare_summary()` / `apply_summary()`.
     pub fn trim_to_fit(&mut self) -> CompressionResult {
+        self.trim_to_fit_with_budget(self.max_tokens)
+    }
+
+    /// Run Stage 1-3 compression (snip, dedup, chunk) using an explicit usable
+    /// input budget (e.g. `usable_input_budget(max_context, max_output)`) so
+    /// Stage 1-3 engages at the exact same threshold as `maybe_compact`.
+    pub fn trim_to_fit_with_budget(&mut self, usable_budget: usize) -> CompressionResult {
         let tokens_before = self.current_token_count();
 
         let system_tokens = rough_token_count(&self.assemble_system_prompt());
         let injection_tokens = rough_token_count(&self.assemble_context_injection());
         let fixed_tokens = system_tokens + injection_tokens + self.tool_definitions_tokens;
-        let max_tokens = self.max_tokens;
         let ratio = self.token_calibration_ratio;
 
         let result = self.compressor.run_pipeline(
@@ -994,7 +1024,7 @@ impl ContextEngine {
                     ((total as f64) * ratio).round() as usize
                 }
             },
-            max_tokens,
+            usable_budget,
         );
         self.recompute_conversation_tokens();
 
@@ -1005,6 +1035,11 @@ impl ContextEngine {
             messages_before: result.messages_before,
             messages_after: self.messages.len(),
         }
+    }
+
+    /// Estimated tokens occupied strictly by `self.messages` (cached O(1)).
+    pub fn conversation_token_count(&self) -> usize {
+        self.cached_conversation_tokens
     }
 
     /// Prepare a summary request for old turns (Stage 4: summaryCompact).
@@ -1019,6 +1054,21 @@ impl ContextEngine {
     pub fn prepare_summary_by_budget(&self, target_fraction: f64) -> Option<SummarizeRequest> {
         self.compressor
             .prepare_summary_by_budget(&self.messages, target_fraction, message_token_count)
+    }
+
+    /// Like [`Self::prepare_summary_by_budget`], passing optional focus instructions
+    /// from `/compact <focus>`.
+    pub fn prepare_summary_by_budget_with_focus(
+        &self,
+        target_fraction: f64,
+        focus: Option<&str>,
+    ) -> Option<SummarizeRequest> {
+        self.compressor.prepare_summary_by_budget_with_focus(
+            &self.messages,
+            target_fraction,
+            focus,
+            message_token_count,
+        )
     }
 
     /// Apply a summary returned by the LLM (Stage 4).

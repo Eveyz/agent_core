@@ -13,6 +13,7 @@ pub enum UserIntent {
     Goal { text: String },
     GoalClear,
     Learn { content: Option<String> },
+    Compact { focus: Option<String> },
     PlanPark,
     PlanClear,
     PlanResume { raw: String },
@@ -54,6 +55,15 @@ impl UserIntent {
                 content: (!content.is_empty()).then(|| content.to_string()),
             };
         }
+        if trimmed == "/compact" {
+            return Self::Compact { focus: None };
+        }
+        if let Some(focus) = trimmed.strip_prefix("/compact ") {
+            let focus = focus.trim();
+            return Self::Compact {
+                focus: (!focus.is_empty()).then(|| focus.to_string()),
+            };
+        }
         if is_plan_park_cmd(trimmed) {
             return Self::PlanPark;
         }
@@ -89,6 +99,10 @@ impl UserIntent {
             Self::Goal { text } => text.clone(),
             Self::GoalClear => "/goal clear".to_string(),
             Self::Learn { .. } => "/learn".to_string(),
+            Self::Compact { focus } => match focus {
+                Some(f) if !f.is_empty() => format!("/compact {f}"),
+                _ => "/compact".to_string(),
+            },
             Self::PlanPark => "/plan park".to_string(),
             Self::PlanClear => "/plan clear".to_string(),
             Self::PlanResume { raw } => raw.clone(),
@@ -106,6 +120,10 @@ impl UserIntent {
             Self::Learn { content } => match content {
                 Some(c) if !c.is_empty() => format!("/learn {c}"),
                 _ => "/learn".to_string(),
+            },
+            Self::Compact { focus } => match focus {
+                Some(f) if !f.is_empty() => format!("/compact {f}"),
+                _ => "/compact".to_string(),
             },
             Self::PlanPark => "/plan park".to_string(),
             Self::PlanClear => "/plan clear".to_string(),
@@ -216,6 +234,22 @@ mod tests {
             }
         );
         assert_eq!(UserIntent::parse("/learn").display_text(), "/learn");
+    }
+
+    #[test]
+    fn parse_compact_with_and_without_focus() {
+        assert_eq!(
+            UserIntent::parse("/compact"),
+            UserIntent::Compact { focus: None }
+        );
+        assert_eq!(
+            UserIntent::parse("/compact keep auth notes"),
+            UserIntent::Compact {
+                focus: Some("keep auth notes".into())
+            }
+        );
+        assert_eq!(UserIntent::parse("/compact").display_text(), "/compact");
+        assert!(!UserIntent::parse("/compact").should_park_other_prompt_plan());
     }
 
     #[test]

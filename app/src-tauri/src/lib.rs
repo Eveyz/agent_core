@@ -1605,6 +1605,109 @@ async fn get_context_usage(
     Ok(manager.estimate_usage_from_messages(&messages))
 }
 
+#[derive(serde::Serialize)]
+struct CompactSessionResponse {
+    strategy: String,
+    tokens_before: usize,
+    tokens_after: usize,
+    compacted: bool,
+}
+
+/// Manually compact a session's model window (leaving the full canonical
+/// transcript untouched for UI history). Invoked by `/compact [focus]`.
+#[tauri::command]
+async fn compact_session_context(
+    state: State<'_, AppState>,
+    session_id: String,
+    focus: Option<String>,
+) -> Result<CompactSessionResponse, String> {
+    let (brain, client, model_id, max_context) = {
+        let manager = state.run_manager.lock().await;
+        if manager.has_active_run_for_session(&session_id).await {
+            return Err(
+                "Cannot compact while a turn is running; wait for it to finish.".to_string(),
+            );
+        }
+        let brain = manager.brain().clone();
+        let model_cfg = brain
+            .current_model_config()
+            .map_err(|e| format!("failed to resolve active model: {e}"))?;
+        let client = brain
+            .build_client()
+            .map_err(|e| format!("failed to build model client: {e}"))?;
+        (brain, client, model_cfg.model_id, model_cfg.max_context_tokens)
+    };
+
+    let sm = state.session_manager.clone();
+    let sid_load = session_id.clone();
+    let model_id_load = model_id.clone();
+    let (full_transcript, model_window) = tokio::task::spawn_blocking(move || {
+        let full = sm
+            .resume(&sid_load)
+            .ok()
+            .flatten()
+            .map(|s| s.messages)
+            .unwrap_or_default();
+        let window = sm.model_context_messages_for_usage(&sid_load, &model_id_load);
+        (full, window)
+    })
+    .await
+    .map_err(|e| format!("failed to load session for compaction: {e}"))?;
+
+    if model_window.is_empty() {
+        return Ok(CompactSessionResponse {
+            strategy: "noop".to_string(),
+            tokens_before: 0,
+            tokens_after: 0,
+            compacted: false,
+        });
+    }
+
+    let mut ctx = agent_core::ContextEngine::new(&brain.identity_text(), max_context);
+    let perm = format!("{:?}", brain.build_permission_policy().mode());
+    ctx.set_principles(&brain.principles_text(&perm));
+    let registry = brain.build_tool_registry(brain.mode());
+    let defs = registry.tool_definitions();
+    ctx.set_tool_definitions_tokens(&defs);
+
+    let mut ledger = agent_core::FileLedger::new();
+    ledger.seed_from_messages(&model_window);
+    for msg in model_window {
+        ctx.add(msg);
+    }
+
+    let outcome =
+        agent_core::compact_context_now(&mut ctx, &client, &ledger, focus.as_deref()).await;
+
+    if outcome.compacted {
+        let sm = state.session_manager.clone();
+        let sid_save = session_id.clone();
+        let model_id_save = model_id.clone();
+        let compacted_window = ctx.raw_messages().to_vec();
+        tokio::task::spawn_blocking(move || {
+            sm.save_model_window_checkpoint(
+                &sid_save,
+                &model_id_save,
+                &full_transcript,
+                &compacted_window,
+            )
+        })
+        .await
+        .map_err(|e| format!("checkpoint save task failed: {e}"))?
+        .map_err(|e| format!("failed to persist compacted model window: {e}"))?;
+
+        let manager = state.run_manager.lock().await;
+        manager.drop_completed_runs_for_session(&session_id).await;
+    }
+
+    Ok(CompactSessionResponse {
+        strategy: outcome.strategy,
+        tokens_before: outcome.tokens_before,
+        tokens_after: outcome.tokens_after,
+        compacted: outcome.compacted,
+    })
+}
+
 #[tauri::command]
 async fn set_mode(state: State<'_, AppState>, mode: String) -> Result<(), String> {
     let agent_mode = match mode.as_str() {
@@ -3278,7 +3381,7 @@ pub fn run() {
             btw_query,
             pause_run, resume_run, steer_run, cancel_steer, get_run_state,
             list_directory, search_files,
-            get_config, save_config, switch_model, get_context_usage, set_mode, get_mode,
+            get_config, save_config, switch_model, get_context_usage, compact_session_context, set_mode, get_mode,
             create_session, delete_session, rename_session,
             retry_session_from_prompt, resume_session,
             list_projects, create_project, create_new_project, get_documents_dir, get_default_project_path,

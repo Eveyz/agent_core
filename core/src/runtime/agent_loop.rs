@@ -141,11 +141,38 @@ pub struct ModelCall<'a> {
 }
 
 /// Compact stage of the shared turn body. Dual-transcript compaction stays
-/// in Interactive; Nested only trims to the context window.
+/// in Interactive; Nested runs lossless trim followed by atomic-group-safe
+/// drop / micro-compact so long single-turn subagents never silently overflow.
 pub fn apply_compact(policy: LoopPolicy, context: &mut Context) {
+    apply_compact_with_output_budget(policy, context, None);
+}
+
+/// Like [`apply_compact`], reserving `max_output_tokens` headroom via the
+/// shared [`crate::context::usable_input_budget`] formula.
+pub fn apply_compact_with_output_budget(
+    policy: LoopPolicy,
+    context: &mut Context,
+    max_output_tokens: Option<usize>,
+) {
     match policy.compact {
         CompactMode::TrimToFit => {
-            let _ = context.trim_to_fit();
+            let usable = crate::context::usable_input_budget(
+                context.max_tokens(),
+                max_output_tokens,
+            );
+            let threshold =
+                (usable as f64 * context.compressor.auto_compact_threshold) as usize;
+            let _ = context.trim_to_fit_with_budget(usable);
+            if context.current_token_count() >= threshold {
+                let target = (usable as f64 * context.compressor.target_ratio) as usize;
+                let dropped = context.chunked_drop_to_target(target, 4);
+                if dropped > 0 {
+                    context.strip_thinking_after_compact();
+                }
+            }
+            if context.current_token_count() >= threshold {
+                let _ = context.micro_compact(4);
+            }
         }
         CompactMode::DualTranscript => {}
     }
@@ -207,7 +234,7 @@ pub async fn run_model_phase(call: ModelCall<'_>) -> Result<CollectedStream> {
             result = call.client.chat_completion_stream_with_hint_and_required_tool(
                 attempt_messages,
                 call.tools,
-                call.cache_hint,
+                call.cache_hint.clone(),
                 call.required_tool,
             ) => result,
         };
@@ -1093,5 +1120,53 @@ mod tests {
         .unwrap();
         assert_eq!(collected.text, "reply");
         assert_eq!(collected.cache_usage.total(), 0);
+    }
+
+    #[test]
+    fn nested_apply_compact_drops_old_groups_in_long_single_turn_subagent() {
+        use crate::types::{FunctionCall, ToolCall};
+
+        let mut ctx = Context::new("subagent system", 6_000);
+        ctx.add(Message::user("audit whole repo"));
+        for i in 0..10 {
+            let id = format!("call_{i}");
+            ctx.add(Message::assistant_with_tools(
+                &format!("<think>thinking step {i}</think>\nstep {i}"),
+                vec![ToolCall {
+                    id: id.clone(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: format!(r#"{{"path":"src/file_{i}.rs"}}"#),
+                    },
+                }],
+            ));
+            ctx.add(Message::tool(
+                id,
+                format!(
+                    "fn mod_{i}() {{ /* {} */ }}",
+                    format!("step_{i}_body ").repeat(450)
+                ),
+                Some("read_file".into()),
+            ));
+        }
+
+        let usable = crate::context::usable_input_budget(6_000, Some(1_000));
+        let threshold = (usable as f64 * ctx.compressor.auto_compact_threshold) as usize;
+        assert!(
+            ctx.current_token_count() > threshold,
+            "fixture must exceed nested threshold before compact"
+        );
+
+        apply_compact_with_output_budget(LoopPolicy::nested(), &mut ctx, Some(1_000));
+        assert!(
+            ctx.current_token_count() < threshold,
+            "nested subagent compact must shrink single-turn ReAct below threshold (got {} >= {})",
+            ctx.current_token_count(),
+            threshold
+        );
+        assert!(crate::compressor::is_valid_message_topology(
+            ctx.raw_messages()
+        ));
     }
 }

@@ -128,9 +128,10 @@ pub use reflector::{Digester, Reflector, Suggestion, SuggestionAction, Suggestio
 pub use runtime::{
     ApprovalResolver, Brain, CacheStatus, ChildId, ClarificationAnswers, ClarificationOption,
     ClarificationQuestion, ClarificationRequest, CreateRunRequest, CreateRunResult, Envelope,
-    EventGuard, EventLog, ExecutionPhase, ExecutionState, ExtraToolContext, InputResolver,
-    ProcessSupervisor, Run, RunCommand, RunEvent, RunHandle, RunId, RunManager, RunState,
-    STEER_MID_RUN_PREFIX, SteerEntry, SupervisedChild, UserIntent, parse_user_intent,
+    EventGuard, EventLog, ExecutionPhase, ExecutionState, ExtraToolContext, FileLedger,
+    InputResolver, ManualCompactOutcome, ProcessSupervisor, Run, RunCommand, RunEvent, RunHandle,
+    RunId, RunManager, RunState, STEER_MID_RUN_PREFIX, SteerEntry, SupervisedChild, UserIntent,
+    compact_context_now, parse_user_intent,
 };
 pub use rusqlite;
 pub use session::{

@@ -66,16 +66,22 @@ impl Run {
         // themselves are unchanged, so the model-window snapshot stays valid.
         self.refresh_context_usage_snapshot();
 
-        // Stage: Verify stable prefix hasn't drifted
+        // Stage: Verify stable prefix hasn't drifted since the previous turn.
+        // Turn 0 establishes the baseline after refresh_context_segments() has
+        // populated project_instructions / Core Memory.
         let current_fp = self.context.stable_prefix_fingerprint();
-        if current_fp != self.last_prefix_fingerprint {
+        if self
+            .last_prefix_fingerprint
+            .as_deref()
+            .is_some_and(|prev| prev != current_fp)
+        {
             self.emit(RunEvent::CacheInfo {
                 hit_tokens: 0,
                 miss_tokens: 0,
                 status: CacheStatus::PrefixDrifted,
             });
-            self.last_prefix_fingerprint = current_fp;
         }
+        self.last_prefix_fingerprint = Some(current_fp);
 
         // Stage: Compact (on-demand only — avoid per-turn cache invalidation)
         self.maybe_compact().await;
@@ -143,10 +149,14 @@ impl Run {
             }
         };
 
-        // Record the turn timestamp for KV-cache TTL tracking.
-        // This lets the next turn's cache_hint() detect idle gaps
-        // that would expire provider-side KV caches.
+        // Record the turn timestamp for KV-cache TTL tracking (both per-Run and
+        // per-session on Brain so cross-Run idle gaps are detected accurately).
+        let now = Instant::now();
         self.context.record_turn_timestamp();
+        self.last_turn_end_time = Some(now);
+        if let Some(ref sid) = self.session_id {
+            self.brain.record_turn_at(sid, now);
+        }
 
         // Emit cache telemetry and update cumulative metrics
         if cache_usage.total() > 0 {
@@ -662,6 +672,7 @@ impl Run {
                     strategy: h.strategy,
                     last_turn_elapsed_ms: h.last_turn_elapsed_ms,
                     expected_cold_miss: h.expected_cold_miss,
+                    cache_key: self.session_id.clone(),
                 }
             };
 
