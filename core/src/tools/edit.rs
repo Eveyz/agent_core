@@ -1,7 +1,9 @@
 use crate::tools::Tool;
 use anyhow::Result;
 use serde_json::Value;
-use similar::TextDiff;
+use similar::{ChangeTag, TextDiff};
+use std::fmt::Write as _;
+use std::io::Read;
 
 pub struct EditTool;
 
@@ -31,13 +33,16 @@ impl Tool for EditTool {
     async fn execute(&self, args: Value) -> Result<String> {
         let file_path = args["file_path"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing 'file_path'"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing 'file_path'"))?
+            .to_string();
         let old_string = args["old_string"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing 'old_string'"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing 'old_string'"))?
+            .to_string();
         let new_string = args["new_string"]
             .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing 'new_string'"))?;
+            .ok_or_else(|| anyhow::anyhow!("missing 'new_string'"))?
+            .to_string();
         let replace_all = args
             .get("replace_all")
             .and_then(|v| v.as_bool())
@@ -51,83 +56,252 @@ impl Tool for EditTool {
         let prompt_id = args.get("_prompt_id").and_then(|v| v.as_str());
         let working_dir = args.get("_working_dir").and_then(|v| v.as_str());
         let resolved_path =
-            crate::paths::resolve_tool_path(file_path, session_id, prompt_id, working_dir);
+            crate::paths::resolve_tool_path(&file_path, session_id, prompt_id, working_dir);
         let resolved_path_str = resolved_path.to_string_lossy().to_string();
 
-        let old_content = tokio::fs::read_to_string(&resolved_path)
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to read '{}': {}", resolved_path_str, e))?;
+        // Consolidate read + metadata + apply_edit + atomic write/chmod/rename +
+        // diff generation into a single blocking task (1 pool hop instead of 5,
+        // and no CPU-heavy TextDiff on Tokio async worker threads).
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut file = std::fs::File::open(&resolved_path)
+                .map_err(|e| anyhow::anyhow!("failed to read '{}': {}", resolved_path_str, e))?;
+            let meta = file.metadata().ok();
+            let orig_perms = meta.as_ref().map(|m| m.permissions());
+            let mut old_content =
+                String::with_capacity(meta.map(|m| m.len() as usize).unwrap_or(0));
+            file.read_to_string(&mut old_content)
+                .map_err(|e| anyhow::anyhow!("failed to read '{}': {}", resolved_path_str, e))?;
+            drop(file);
 
-        let orig_perms = tokio::fs::metadata(&resolved_path)
-            .await
-            .ok()
-            .map(|m| m.permissions());
+            let (new_content, first_start, first_end) = apply_edit(
+                &old_content,
+                &old_string,
+                &new_string,
+                replace_all,
+                &resolved_path_str,
+            )?;
 
-        let (new_content, first_start, first_end) =
-            apply_edit(&old_content, old_string, new_string, replace_all, &resolved_path_str)?;
+            // Atomic write: unique temp file (avoids extension collision across
+            // files sharing a stem like mod.rs/mod.py), preserve permissions, then rename.
+            let tmp_path = std::path::PathBuf::from(format!(
+                "{}.{}.tmp.edit",
+                resolved_path_str,
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::write(&tmp_path, &new_content)?;
+            if let Some(perms) = orig_perms
+                && let Err(e) = std::fs::set_permissions(&tmp_path, perms)
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
+            if let Err(e) = std::fs::rename(&tmp_path, &resolved_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e.into());
+            }
 
-        // Atomic write: unique temp file (avoids extension collision across
-        // files sharing a stem like mod.rs/mod.py), preserve permissions, then rename.
-        let tmp_path = std::path::PathBuf::from(format!(
-            "{}.{}.tmp.edit",
-            resolved_path_str,
-            uuid::Uuid::new_v4().simple()
-        ));
-        tokio::fs::write(&tmp_path, &new_content).await?;
-        if let Some(perms) = orig_perms
-            && let Err(e) = tokio::fs::set_permissions(&tmp_path, perms).await
-        {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e.into());
-        }
-        if let Err(e) = tokio::fs::rename(&tmp_path, &resolved_path).await {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            return Err(e.into());
-        }
+            // Compute the line range of the edited region (1-based) in the
+            // *original* file, so the UI can show "Edited lines L12–L18".
+            let line_start = count_newlines(&old_content.as_bytes()[..first_start]) + 1;
+            let line_end = line_start + count_newlines(&old_content.as_bytes()[first_start..first_end]);
 
-        // Compute the line range of the edited region (1-based) in the
-        // *original* file, so the UI can show "Edited lines L12–L18".
-        let line_start = old_content[..first_start].matches('\n').count() + 1;
-        let line_end = line_start + old_content[first_start..first_end].matches('\n').count();
+            // Generate unified diff (scoped to a local ±4-line window for single-hunk
+            // edits on large files so editing 2 lines in a 20k-line file stays O(1)).
+            let (diff_str, additions, deletions) = build_unified_diff(
+                &file_path,
+                &old_content,
+                &new_content,
+                first_start,
+                first_end,
+                replace_all,
+            );
 
-        // Generate unified diff for the change
-        let diff = TextDiff::from_lines(&old_content, &new_content);
-        let mut diff_bytes = Vec::new();
-        diff.unified_diff()
-            .header(file_path, file_path)
-            .context_radius(3)
-            .to_writer(&mut diff_bytes)?;
-        let diff_str = String::from_utf8(diff_bytes)?;
-
-        // Count additions / deletions (exclude header lines)
-        let additions = diff_str
-            .lines()
-            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-            .count();
-        let deletions = diff_str
-            .lines()
-            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
-            .count();
-
-        Ok(format!(
-            "Edited lines {}–{} ({} {}, {} {})\n{}",
-            line_start,
-            line_end,
-            additions,
-            if additions == 1 {
-                "addition"
-            } else {
-                "additions"
-            },
-            deletions,
-            if deletions == 1 {
-                "deletion"
-            } else {
-                "deletions"
-            },
-            diff_str
-        ))
+            Ok(format!(
+                "Edited lines {}–{} ({} {}, {} {})\n{}",
+                line_start,
+                line_end,
+                additions,
+                if additions == 1 {
+                    "addition"
+                } else {
+                    "additions"
+                },
+                deletions,
+                if deletions == 1 {
+                    "deletion"
+                } else {
+                    "deletions"
+                },
+                diff_str
+            ))
+        })
+        .await?
     }
+}
+
+#[inline]
+fn count_newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'\n').count()
+}
+
+/// Build unified diff + exact (additions, deletions) counts in a single pass.
+/// For single-hunk edits (`!replace_all`) on files > 8 KB, scopes `TextDiff` to
+/// a local ±4-line window around `[first_start..first_end]` and adjusts hunk
+/// headers by the window's starting line offset.
+fn build_unified_diff(
+    file_path: &str,
+    old_content: &str,
+    new_content: &str,
+    first_start: usize,
+    first_end: usize,
+    replace_all: bool,
+) -> (String, usize, usize) {
+    let (old_slice, new_slice, line_offset) = if !replace_all && old_content.len() > 8192 {
+        let tail_len = old_content.len().saturating_sub(first_end);
+        let new_end = new_content.len().saturating_sub(tail_len);
+        let ctx_start = rewind_lines(old_content.as_bytes(), first_start, 4);
+        let old_ctx_end = advance_lines(old_content.as_bytes(), first_end, 4);
+        let new_ctx_end = advance_lines(new_content.as_bytes(), new_end, 4);
+        let offset = count_newlines(&old_content.as_bytes()[..ctx_start]);
+        (
+            &old_content[ctx_start..old_ctx_end],
+            &new_content[ctx_start..new_ctx_end],
+            offset,
+        )
+    } else {
+        (old_content, new_content, 0)
+    };
+
+    let diff = TextDiff::from_lines(old_slice, new_slice);
+    let groups = diff.grouped_ops(3);
+    if groups.is_empty() {
+        return (String::new(), 0, 0);
+    }
+
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "--- {file_path}");
+    let _ = writeln!(out, "+++ {file_path}");
+
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+
+    for group in groups {
+        let (Some(first_op), Some(last_op)) = (group.first(), group.last()) else {
+            continue;
+        };
+        let old_start = first_op.old_range().start + line_offset;
+        let old_end = last_op.old_range().end + line_offset;
+        let new_start = first_op.new_range().start + line_offset;
+        let new_end = last_op.new_range().end + line_offset;
+        let old_len = old_end - old_start;
+        let new_len = new_end - new_start;
+
+        let old_hdr_start = if old_len == 0 { old_start } else { old_start + 1 };
+        let new_hdr_start = if new_len == 0 { new_start } else { new_start + 1 };
+        let _ = writeln!(
+            out,
+            "@@ -{},{} +{},{} @@",
+            old_hdr_start, old_len, new_hdr_start, new_len
+        );
+
+        for op in group {
+            for change in diff.iter_changes(&op) {
+                let sign = match change.tag() {
+                    ChangeTag::Delete => {
+                        deletions += 1;
+                        '-'
+                    }
+                    ChangeTag::Insert => {
+                        additions += 1;
+                        '+'
+                    }
+                    ChangeTag::Equal => ' ',
+                };
+                out.push(sign);
+                let val = change.value();
+                out.push_str(val);
+                if !val.ends_with('\n') {
+                    out.push('\n');
+                    out.push_str("\\ No newline at end of file\n");
+                }
+            }
+        }
+    }
+
+    (out, additions, deletions)
+}
+
+/// Find the byte offset of the line start `lines_before` full lines before `pos`.
+fn rewind_lines(bytes: &[u8], pos: usize, lines_before: usize) -> usize {
+    let mut cur = pos.min(bytes.len());
+    // Move to the start of the line containing `pos`.
+    while cur > 0 && bytes[cur - 1] != b'\n' {
+        cur -= 1;
+    }
+    let mut remaining = lines_before;
+    while cur > 0 && remaining > 0 {
+        cur -= 1; // step over '\n'
+        while cur > 0 && bytes[cur - 1] != b'\n' {
+            cur -= 1;
+        }
+        remaining -= 1;
+    }
+    cur
+}
+
+/// Find the byte offset of the line end `lines_after` full lines after `pos`.
+fn advance_lines(bytes: &[u8], pos: usize, lines_after: usize) -> usize {
+    let mut cur = pos.min(bytes.len());
+    // Finish the current line (include its trailing '\n' if present).
+    if let Some(rel) = bytes[cur..].iter().position(|&b| b == b'\n') {
+        cur += rel + 1;
+    } else {
+        return bytes.len();
+    }
+    let mut remaining = lines_after;
+    while cur < bytes.len() && remaining > 0 {
+        if let Some(rel) = bytes[cur..].iter().position(|&b| b == b'\n') {
+            cur += rel + 1;
+            remaining -= 1;
+        } else {
+            return bytes.len();
+        }
+    }
+    cur
+}
+
+/// Single-pass locate + uniqueness check + direct slice splice (replaces 3 full scans).
+fn try_replace_exact(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    replace_all: bool,
+    resolved_path_str: &str,
+) -> Result<Option<(String, usize, usize)>> {
+    let Some(start) = haystack.find(needle) else {
+        return Ok(None);
+    };
+    let end = start + needle.len();
+
+    if !replace_all {
+        if haystack[end..].find(needle).is_some() {
+            let total = 1 + haystack[end..].matches(needle).count();
+            anyhow::bail!(
+                "old_string found {} times in '{}'; provide more context to make it unique or set replace_all=true",
+                total,
+                resolved_path_str
+            );
+        }
+        let mut updated =
+            String::with_capacity(haystack.len() - needle.len() + replacement.len());
+        updated.push_str(&haystack[..start]);
+        updated.push_str(replacement);
+        updated.push_str(&haystack[end..]);
+        return Ok(Some((updated, start, end)));
+    }
+
+    let updated = haystack.replace(needle, replacement);
+    Ok(Some((updated, start, end)))
 }
 
 fn apply_edit(
@@ -137,24 +311,15 @@ fn apply_edit(
     replace_all: bool,
     resolved_path_str: &str,
 ) -> Result<(String, usize, usize)> {
-    // 1. Exact byte match.
-    let exact_count = old_content.matches(old_string).count();
-    if exact_count > 1 && !replace_all {
-        anyhow::bail!(
-            "old_string found {} times in '{}'; provide more context to make it unique or set replace_all=true",
-            exact_count,
-            resolved_path_str
-        );
-    }
-    if exact_count >= 1 {
-        let start = old_content.find(old_string).unwrap_or(0);
-        let end = start + old_string.len();
-        let updated = if replace_all {
-            old_content.replace(old_string, new_string)
-        } else {
-            old_content.replacen(old_string, new_string, 1)
-        };
-        return Ok((updated, start, end));
+    // 1. Exact byte match (single-pass find + splice).
+    if let Some(res) = try_replace_exact(
+        old_content,
+        old_string,
+        new_string,
+        replace_all,
+        resolved_path_str,
+    )? {
+        return Ok(res);
     }
 
     // 2. CRLF / LF line-ending normalization while preserving file's line endings.
@@ -162,44 +327,26 @@ fn apply_edit(
     if file_has_crlf && !old_string.contains("\r\n") && old_string.contains('\n') {
         let old_crlf = old_string.replace('\n', "\r\n");
         let new_crlf = new_string.replace("\r\n", "\n").replace('\n', "\r\n");
-        let count = old_content.matches(&old_crlf).count();
-        if count > 1 && !replace_all {
-            anyhow::bail!(
-                "old_string found {} times in '{}'; provide more context to make it unique or set replace_all=true",
-                count,
-                resolved_path_str
-            );
-        }
-        if count >= 1 {
-            let start = old_content.find(&old_crlf).unwrap_or(0);
-            let end = start + old_crlf.len();
-            let updated = if replace_all {
-                old_content.replace(&old_crlf, &new_crlf)
-            } else {
-                old_content.replacen(&old_crlf, &new_crlf, 1)
-            };
-            return Ok((updated, start, end));
+        if let Some(res) = try_replace_exact(
+            old_content,
+            &old_crlf,
+            &new_crlf,
+            replace_all,
+            resolved_path_str,
+        )? {
+            return Ok(res);
         }
     } else if !file_has_crlf && old_string.contains("\r\n") {
         let old_lf = old_string.replace("\r\n", "\n");
         let new_lf = new_string.replace("\r\n", "\n");
-        let count = old_content.matches(&old_lf).count();
-        if count > 1 && !replace_all {
-            anyhow::bail!(
-                "old_string found {} times in '{}'; provide more context to make it unique or set replace_all=true",
-                count,
-                resolved_path_str
-            );
-        }
-        if count >= 1 {
-            let start = old_content.find(&old_lf).unwrap_or(0);
-            let end = start + old_lf.len();
-            let updated = if replace_all {
-                old_content.replace(&old_lf, &new_lf)
-            } else {
-                old_content.replacen(&old_lf, &new_lf, 1)
-            };
-            return Ok((updated, start, end));
+        if let Some(res) = try_replace_exact(
+            old_content,
+            &old_lf,
+            &new_lf,
+            replace_all,
+            resolved_path_str,
+        )? {
+            return Ok(res);
         }
     }
 
@@ -578,5 +725,37 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("tmp.edit"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn test_edit_large_file_scoped_diff_preserves_exact_hunk_line_numbers() {
+        use std::fmt::Write;
+        let path = tmp_path("large_scoped.rs");
+        let mut content = String::with_capacity(60_000);
+        for i in 1..=2000 {
+            writeln!(&mut content, "const LINE_{i:04}: usize = {i};").unwrap();
+        }
+        assert!(content.len() > 8192);
+        tokio::fs::write(&path, &content).await.unwrap();
+
+        let out = EditTool
+            .execute(json!({
+                "file_path": path.to_string_lossy(),
+                "old_string": "const LINE_1500: usize = 1500;",
+                "new_string": "const LINE_1500: usize = 9999;"
+            }))
+            .await
+            .unwrap();
+
+        assert!(
+            out.contains("Edited lines 1500–1500 (1 addition, 1 deletion)"),
+            "out={out}"
+        );
+        assert!(
+            out.contains("@@ -1497,7 +1497,7 @@"),
+            "scoped diff must preserve exact 1-based hunk line numbers: {out}"
+        );
+        assert!(out.contains("-const LINE_1500: usize = 1500;"));
+        assert!(out.contains("+const LINE_1500: usize = 9999;"));
     }
 }

@@ -34,6 +34,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use self::http::StreamableHttpTransport;
 use self::protocol::{
@@ -148,7 +149,7 @@ struct McpConnection {
 /// ```
 pub struct McpClientManager {
     servers: Vec<McpServerConfig>,
-    connections: HashMap<String, McpConnection>,
+    connections: HashMap<String, Arc<McpConnection>>,
 }
 
 impl McpClientManager {
@@ -180,18 +181,25 @@ impl McpClientManager {
         self.servers.len()
     }
 
-    /// Connect to all configured servers, discover their tools.
+    /// Connect to all configured servers in parallel and discover their tools.
     /// Returns (server_name → Vec<error_messages>) for partial failures.
     pub async fn connect_all(&mut self) -> HashMap<String, Vec<String>> {
         let mut errors = HashMap::new();
+        let configs = self.servers.clone();
 
-        for config in &self.servers {
+        let results = futures::future::join_all(configs.into_iter().map(|config| async move {
             let name = config.name.clone();
-            match Self::connect_one(config).await {
+            let res = Self::connect_one(&config).await;
+            (name, res)
+        }))
+        .await;
+
+        for (name, outcome) in results {
+            match outcome {
                 Ok(conn) => {
                     let tool_count = conn.tools.len();
                     tracing::info!(server = %name, tool_count, "MCP server connected");
-                    self.connections.insert(name.clone(), conn);
+                    self.connections.insert(name, Arc::new(conn));
                 }
                 Err(e) => {
                     let msg = format!("{}", e);
@@ -280,10 +288,70 @@ impl McpClientManager {
             .collect()
     }
 
-    /// Call a tool on a specific server.
+    /// Call a tool concurrently without holding the global `McpClientManager` lock
+    /// across network/IPC I/O or reconnect backoffs.
+    ///
+    /// Multiple MCP tool calls targeting HTTP/SSE servers or distinct stdio servers
+    /// execute in full parallel; calls targeting the same stdio server serialize on
+    /// that transport's per-server `request_lock` without stalling any other server.
+    pub async fn call_tool_concurrent(
+        manager: &Arc<tokio::sync::Mutex<Self>>,
+        server: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> Result<String> {
+        let mut conn = {
+            let mgr = manager.lock().await;
+            mgr.connections
+                .get(server)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("MCP server '{}' not connected", server))?
+        };
+
+        if !transport_is_alive(&conn.transport).await {
+            tracing::warn!(server = %server, "MCP server died, attempting reconnect");
+            // Check if another concurrent task already reconnected this server.
+            let already_replaced = {
+                let mgr = manager.lock().await;
+                mgr.connections
+                    .get(server)
+                    .filter(|current| !Arc::ptr_eq(current, &conn))
+                    .cloned()
+            };
+            if let Some(fresh) = already_replaced {
+                conn = fresh;
+            } else {
+                // Reconnect outside the global lock so healthy servers stay responsive.
+                let fresh = Arc::new(
+                    Self::connect_with_backoff(&conn.config)
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!("MCP server '{}' reconnect failed: {}", server, e)
+                        })?,
+                );
+                let mut mgr = manager.lock().await;
+                if let Some(existing) = mgr.connections.get(server)
+                    && !Arc::ptr_eq(existing, &conn)
+                {
+                    // Another task beat us to reconnecting — shut down our duplicate and reuse theirs.
+                    let winner = existing.clone();
+                    drop(mgr);
+                    let _ = transport_shutdown(&fresh.transport).await;
+                    conn = winner;
+                } else {
+                    mgr.connections.insert(server.to_string(), fresh.clone());
+                    conn = fresh;
+                }
+            }
+        }
+
+        Self::execute_on_connection(&conn, tool_name, args).await
+    }
+
+    /// Call a tool on a specific server (direct `&mut self` variant).
     ///
     /// If the server's transport has died, tries to reconnect with exponential
-    /// backoff (up to 3 attempts: 100ms, 500ms, 2s) before failing.
+    /// backoff (up to 3 attempts: 100ms, 200ms, 400ms) before failing.
     pub async fn call_tool(
         &mut self,
         server: &str,
@@ -305,7 +373,15 @@ impl McpClientManager {
                 .map_err(|e| anyhow::anyhow!("MCP server '{}' reconnect failed: {}", server, e))?;
         }
 
-        let conn = self.connections.get(server).unwrap();
+        let conn = self.connections.get(server).unwrap().clone();
+        Self::execute_on_connection(&conn, tool_name, args).await
+    }
+
+    async fn execute_on_connection(
+        conn: &McpConnection,
+        tool_name: &str,
+        args: Value,
+    ) -> Result<String> {
         // Orchestrator injects `_parent_run_id` / `_session_id` / etc. for native
         // tools. Strict remote MCP schemas (e.g. Google Maps) reject unknown fields.
         let arguments = normalize_mcp_tool_args(tool_name, args);
@@ -345,27 +421,19 @@ impl McpClientManager {
         Ok(text)
     }
 
-    /// Try to reconnect a dead server with exponential backoff.
-    /// Uses the stored config from the last successful connection.
-    async fn reconnect_server(&mut self, server: &str) -> Result<()> {
-        let config = self
-            .connections
-            .get(server)
-            .map(|c| c.config.clone())
-            .ok_or_else(|| anyhow::anyhow!("Server '{}' not found in connections", server))?;
-
+    /// Connect with exponential backoff (up to 3 attempts) without borrowing `self`.
+    async fn connect_with_backoff(config: &McpServerConfig) -> Result<McpConnection> {
         let max_retries = 3;
         let mut last_err = None;
 
         for attempt in 1..=max_retries {
-            match Self::connect_one(&config).await {
+            match Self::connect_one(config).await {
                 Ok(conn) => {
-                    tracing::info!(server = %server, attempt, tools = conn.tools.len(), "MCP server reconnected");
-                    self.connections.insert(server.to_string(), conn);
-                    return Ok(());
+                    tracing::info!(server = %config.name, attempt, tools = conn.tools.len(), "MCP server reconnected");
+                    return Ok(conn);
                 }
                 Err(e) => {
-                    tracing::warn!(server = %server, attempt, max_retries, "MCP reconnect failed: {}", e);
+                    tracing::warn!(server = %config.name, attempt, max_retries, "MCP reconnect failed: {}", e);
                     last_err = Some(e);
                     if attempt < max_retries {
                         let delay =
@@ -379,19 +447,35 @@ impl McpClientManager {
         Err(anyhow::anyhow!("{}", last_err.unwrap()))
     }
 
+    /// Try to reconnect a dead server with exponential backoff.
+    /// Uses the stored config from the last successful connection.
+    async fn reconnect_server(&mut self, server: &str) -> Result<()> {
+        let config = self
+            .connections
+            .get(server)
+            .map(|c| c.config.clone())
+            .ok_or_else(|| anyhow::anyhow!("Server '{}' not found in connections", server))?;
+
+        let conn = Self::connect_with_backoff(&config).await?;
+        self.connections.insert(server.to_string(), Arc::new(conn));
+        Ok(())
+    }
+
     /// List connected server names.
     pub fn connected_servers(&self) -> Vec<&str> {
         self.connections.keys().map(|s| s.as_str()).collect()
     }
 
-    /// Shut down all connections, continuing even if one server reports an error.
+    /// Shut down all connections in parallel, continuing even if one server reports an error.
     pub async fn shutdown_all(&mut self) -> Result<()> {
-        for (name, conn) in self.connections.drain() {
+        let drained: Vec<(String, Arc<McpConnection>)> = self.connections.drain().collect();
+        futures::future::join_all(drained.into_iter().map(|(name, conn)| async move {
             tracing::info!(server = %name, "shutting down MCP server");
-            if let Err(e) = transport_shutdown(conn.transport).await {
+            if let Err(e) = transport_shutdown(&conn.transport).await {
                 tracing::warn!(server = %name, error = %e, "MCP server shutdown error");
             }
-        }
+        }))
+        .await;
         Ok(())
     }
 
@@ -443,7 +527,7 @@ async fn transport_is_alive(transport: &Transport) -> bool {
     }
 }
 
-async fn transport_shutdown(transport: Transport) -> Result<()> {
+async fn transport_shutdown(transport: &Transport) -> Result<()> {
     match transport {
         Transport::Stdio(t) => t.shutdown().await,
         Transport::Sse(t) => t.shutdown().await,
@@ -640,5 +724,119 @@ mod tests {
         assert_eq!(cleaned["textQuery"], "coffee in SF");
         assert!(cleaned.get("text_query").is_none());
         assert!(cleaned.get("_session_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_http_mcp_calls_execute_in_parallel_not_serialized() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Tiny local HTTP mock MCP server: replies immediately to initialize & tools/list,
+        // sleeps 150ms on each tools/call so 4 parallel calls finish in ~150ms instead of ~600ms.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                    let json: Value = serde_json::from_str(body).unwrap_or_default();
+                    let id = json.get("id").cloned().unwrap_or(Value::Null);
+                    let method = json.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+                    let resp_body = match method {
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2024-11-05",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "mock-http", "version": "0.1" }
+                            }
+                        })
+                        .to_string(),
+                        "tools/list" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "slow_echo",
+                                    "description": "sleeps briefly then echoes",
+                                    "inputSchema": { "type": "object", "properties": {} }
+                                }]
+                            }
+                        })
+                        .to_string(),
+                        "tools/call" => {
+                            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": "ok" }],
+                                    "isError": false
+                                }
+                            })
+                            .to_string()
+                        }
+                        _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                            .to_string(),
+                    };
+
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(http.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut mgr = McpClientManager::new();
+        mgr.add_server(McpServerConfig {
+            name: "mock-http".into(),
+            transport: "http".into(),
+            url: format!("http://{addr}/mcp"),
+            command: String::new(),
+            args: vec![],
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            enabled: true,
+        });
+        let errs = mgr.connect_all().await;
+        assert!(errs.is_empty(), "connect_all errors: {errs:?}");
+
+        let shared = Arc::new(tokio::sync::Mutex::new(mgr));
+        let t0 = std::time::Instant::now();
+        let (r1, r2, r3, r4) = tokio::join!(
+            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
+            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
+            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
+            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(r1.unwrap(), "ok");
+        assert_eq!(r2.unwrap(), "ok");
+        assert_eq!(r3.unwrap(), "ok");
+        assert_eq!(r4.unwrap(), "ok");
+        assert!(
+            elapsed < std::time::Duration::from_millis(450),
+            "4x 150ms HTTP MCP calls should run concurrently (<450ms), took {:?}",
+            elapsed
+        );
+
+        shared.lock().await.shutdown_all().await.unwrap();
+        server_task.abort();
     }
 }

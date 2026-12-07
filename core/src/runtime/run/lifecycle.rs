@@ -59,7 +59,7 @@ impl Run {
         // Manual `/compact [focus]` — compact the in-memory model window and
         // persist its checkpoint without polluting `full_transcript`.
         if let UserIntent::Compact { focus } = &intent {
-            self.refresh_context_segments();
+            self.refresh_context_segments().await;
             let outcome = self.manual_compact(focus.as_deref()).await;
             if self.cancel.is_cancelled() {
                 self.cancel_and_cleanup().await;
@@ -234,7 +234,7 @@ impl Run {
                 .as_ref()
                 .map_or(true, |(k, _)| k != &cache_key);
             if needs_rebuild {
-                let tool_defs = self.registry.tool_definitions();
+                let tool_defs = self.registry.tool_definitions_arc();
                 let danger_map = super::build_danger_map(&tool_defs, &self.permission_policy);
                 let updated_catalog = Context::build_tool_catalog_string(&tool_defs, &danger_map);
                 self.context.set_tool_catalog(&updated_catalog);

@@ -97,10 +97,11 @@ impl<'a> ToolOrchestrator<'a> {
             return results;
         }
 
-        // Resolve execution mode (per-tool override wins)
-        let mode = self
-            .registry
-            .resolve_execution_mode(calls, self.tool_execution_mode);
+        // Use the global execution mode; individual tools declaring
+        // `execution_mode() == Some(Sequential)` (e.g. `repl`) become per-node
+        // barriers in `DepGraph` instead of forcing unrelated read-only calls
+        // in the same batch to serialize.
+        let mode = self.tool_execution_mode;
 
         // Always preflight sequentially (permission + hooks).
         // This is the critical "before any tool body runs" window — UI should
@@ -340,12 +341,12 @@ impl<'a> ToolOrchestrator<'a> {
                 }
             }
 
-            // Pre-tool hook
+            // Pre-tool hook (zero-clone fast path when no hooks are registered).
             let hook_t0 = Instant::now();
             let hook_result = self
                 .hook_registry
                 .lock()
-                .fire_pre_tool_use(&call.function.name, &args);
+                .fire_pre_tool_use_owned(&call.function.name, args);
             let hook_ms = hook_t0.elapsed().as_millis() as u64;
             tracing::debug!(
                 tool = %call.function.name,
@@ -427,6 +428,11 @@ impl<'a> ToolOrchestrator<'a> {
                     args,
                     self.working_dir.as_deref(),
                 );
+                let sequential_barrier = self
+                    .registry
+                    .get(&call.function.name)
+                    .and_then(|t| t.execution_mode())
+                    == Some(ToolExecutionMode::Sequential);
                 SchedNode {
                     idx: *idx,
                     tool_name: call.function.name.clone(),
@@ -434,6 +440,7 @@ impl<'a> ToolOrchestrator<'a> {
                     args: args.clone(),
                     mutations,
                     reads,
+                    sequential_barrier,
                 }
             })
             .collect();
@@ -496,18 +503,23 @@ impl<'a> ToolOrchestrator<'a> {
             }
         }
 
-        // Post-tool hooks
-        for (i, call, args) in &allowed {
-            let output = results[*i].clone().unwrap_or_default();
-            let is_error = crate::runtime::execution::tool_result_is_error(&output);
-
-            if !is_error {
-                let final_output = self.hook_registry.lock().fire_post_tool_use(
-                    &call.function.name,
-                    args,
-                    &output,
-                );
-                results[*i] = Some(final_output);
+        // Post-tool hooks — skip completely when no hooks are registered so we
+        // avoid cloning large tool outputs (up to 128 KB each) on every tool call.
+        if !self.hook_registry.lock().is_empty() {
+            for (i, call, args) in &allowed {
+                if let Some(output) = results[*i].take() {
+                    let is_error = crate::runtime::execution::tool_result_is_error(&output);
+                    let final_output = if !is_error {
+                        self.hook_registry.lock().fire_post_tool_use_owned(
+                            &call.function.name,
+                            args,
+                            output,
+                        )
+                    } else {
+                        output
+                    };
+                    results[*i] = Some(final_output);
+                }
             }
         }
 
@@ -685,44 +697,57 @@ impl<'a> ToolOrchestrator<'a> {
             }
         }
 
-        // Create event channel for tools that emit structured events (e.g. subagent) and streaming updates.
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-
-        let event_tx_clone = event_tx.clone();
-        let tool_call_id_clone = tool_call_id.to_string();
-        let tool_name_clone = tool_name.to_string();
-        let cancel_clone = cancel_token.clone();
-
-        let on_update: ToolUpdateFn = Arc::new(move |partial: &str| {
-            if !cancel_clone.is_cancelled() {
-                let _ = event_tx_clone.send(AgentEvent::ToolExecutionUpdate {
-                    tool_call_id: tool_call_id_clone.clone(),
-                    tool_name: tool_name_clone.clone(),
-                    partial_result: partial.to_string(),
-                });
+        // Fast path for non-streaming tools (read_file, grep, glob, edit,
+        // write_file, webfetch, tavily_search, MCP, memory, todo): skip
+        // allocating an unbounded mpsc channel, boxed closure, and join! loop.
+        let result = if !tool.supports_streaming() {
+            tokio::select! {
+                res = tool.execute(modified_args) => res,
+                _ = cancel_token.cancelled() => {
+                    Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
+                }
             }
-        });
+        } else {
+            // Create event channel for streaming tools (shell, repl, script, subagent).
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
 
-        // Forward tool-internal events to the main event stream in real
-        // time so the TUI can render them as they happen.
-        let tool_fut = tool.execute_with_stream(modified_args, Some(on_update), Some(event_tx));
-        let drain_fut = async {
-            while let Some(event) = event_rx.recv().await {
+            let event_tx_clone = event_tx.clone();
+            let tool_call_id_clone = tool_call_id.to_string();
+            let tool_name_clone = tool_name.to_string();
+            let cancel_clone = cancel_token.clone();
+
+            let on_update: ToolUpdateFn = Arc::new(move |partial: &str| {
+                if !cancel_clone.is_cancelled() {
+                    let _ = event_tx_clone.send(AgentEvent::ToolExecutionUpdate {
+                        tool_call_id: tool_call_id_clone.clone(),
+                        tool_name: tool_name_clone.clone(),
+                        partial_result: partial.to_string(),
+                    });
+                }
+            });
+
+            // Forward tool-internal events to the main event stream in real
+            // time so the TUI can render them as they happen.
+            let tool_fut = tool.execute_with_stream(modified_args, Some(on_update), Some(event_tx));
+            let drain_fut = async {
+                while let Some(event) = event_rx.recv().await {
+                    on_event(event, tool_call_id);
+                }
+            };
+
+            let res = tokio::select! {
+                res = async { tokio::join!(tool_fut, drain_fut) } => res.0,
+                _ = cancel_token.cancelled() => {
+                    Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
+                }
+            };
+
+            // Drain any remaining events.
+            while let Ok(event) = event_rx.try_recv() {
                 on_event(event, tool_call_id);
             }
+            res
         };
-
-        let result = tokio::select! {
-            res = async { tokio::join!(tool_fut, drain_fut) } => res.0,
-            _ = cancel_token.cancelled() => {
-                Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
-            }
-        };
-
-        // Drain any remaining events.
-        while let Ok(event) = event_rx.try_recv() {
-            on_event(event, tool_call_id);
-        }
 
         let body_ms = body_t0.elapsed().as_millis() as u64;
         match result {

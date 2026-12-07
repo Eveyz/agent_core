@@ -124,8 +124,8 @@ impl Tool for McpTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let mut mgr = self.manager.lock().await;
-        mgr.call_tool(&self.server, &self.tool_name, args).await
+        McpClientManager::call_tool_concurrent(&self.manager, &self.server, &self.tool_name, args)
+            .await
     }
 }
 

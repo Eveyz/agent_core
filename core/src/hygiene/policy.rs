@@ -86,8 +86,9 @@ pub fn classify(name: Option<&str>) -> TruncationKind {
 }
 
 /// Whether incidental content exceeds the Pi-style dual budget (lines OR bytes).
+/// Short-circuits at line `INCIDENTAL_MAX_LINES + 1` instead of scanning the entire output.
 pub fn incidental_over_budget(content: &str) -> bool {
-    content.len() > INCIDENTAL_MAX_CHARS || content.lines().count() > INCIDENTAL_MAX_LINES
+    content.len() > INCIDENTAL_MAX_CHARS || content.lines().nth(INCIDENTAL_MAX_LINES).is_some()
 }
 
 /// Whether this tool result should be spilled + truncated at conversation ingest.
@@ -211,8 +212,9 @@ fn truncate_tail_heavy(content: &str, spill_path: Option<&str>) -> String {
     let signals: Vec<&str> = middle
         .iter()
         .filter(|l| {
-            let lower = l.to_lowercase();
-            SIGNAL_KEYWORDS.iter().any(|kw| lower.contains(kw))
+            SIGNAL_KEYWORDS
+                .iter()
+                .any(|kw| contains_ascii_case_insensitive(l, kw))
         })
         .take(MAX_SIGNAL_LINES)
         .copied()
@@ -233,6 +235,34 @@ fn truncate_tail_heavy(content: &str, spill_path: Option<&str>) -> String {
         &signals,
         spill_path,
     )
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first = n[0];
+    let last_start = h.len() - n.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn format_incidental_truncated(

@@ -271,6 +271,10 @@ pub async fn run_model_phase(call: ModelCall<'_>) -> Result<CollectedStream> {
                         }
                     }
                     Err(e) => {
+                        retry_checkpoint.merge_attempt(&attempt_partial);
+                        if let Some(on_partial) = call.callbacks.on_partial {
+                            on_partial(&retry_checkpoint);
+                        }
                         if cancelled(call.lifetime_cancel.as_ref()) {
                             anyhow::bail!("aborted");
                         }
@@ -437,6 +441,12 @@ pub async fn collect_model_stream(
         }
     };
 
+    // Throttle mid-stream `on_partial` checkpoints to at most once every 250ms
+    // (avoiding O(N²) full-string cloning on every token), while `run_model_phase`
+    // always flushes the exact latest partial on cancel / steer / stream error.
+    const PARTIAL_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
+    let mut last_partial_emit: Option<Instant> = None;
+
     let mut saw_finish_reason = false;
     tokio::pin!(stream);
     loop {
@@ -514,8 +524,11 @@ pub async fn collect_model_stream(
                 tokens.push_text(&delta);
                 text_buffer.push_str(&delta);
                 partial.text.push_str(&delta);
-                if let Some(on_partial) = callbacks.on_partial {
+                if let Some(on_partial) = callbacks.on_partial
+                    && last_partial_emit.is_none_or(|t| now.duration_since(t) >= PARTIAL_CHECKPOINT_INTERVAL)
+                {
                     on_partial(partial);
+                    last_partial_emit = Some(now);
                 }
                 if tokens.should_flush() {
                     emit_flush(&mut tokens, false);
@@ -546,8 +559,11 @@ pub async fn collect_model_stream(
                 tokens.push_thinking(&delta);
                 thinking_buffer.push_str(&delta);
                 partial.thinking.push_str(&delta);
-                if let Some(on_partial) = callbacks.on_partial {
+                if let Some(on_partial) = callbacks.on_partial
+                    && last_partial_emit.is_none_or(|t| now.duration_since(t) >= PARTIAL_CHECKPOINT_INTERVAL)
+                {
                     on_partial(partial);
+                    last_partial_emit = Some(now);
                 }
                 if tokens.should_flush() {
                     emit_flush(&mut tokens, false);

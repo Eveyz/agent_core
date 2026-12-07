@@ -1,13 +1,17 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use super::Tool;
 
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1_048_576;
 const BINARY_PROBE_BYTES: usize = 8192;
 const MAX_DISPLAY_LINE_CHARS: usize = 500;
+const MAX_PARALLEL_WORKERS: usize = 8;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -21,12 +25,33 @@ const SKIP_DIRS: &[&str] = &[
     ".next",
 ];
 
+const GITIGNORE_MATCH_OPTS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
 /// Shared workspace traversal filter for `grep` and `glob`: skips noisy build
 /// / dependency / hidden directories (while keeping `.github`) and honors
 /// root `.gitignore` patterns using `glob::Pattern`.
+///
+/// Pre-canonicalizes the walk root **once** in [`WorkspaceFilter::for_root`] so
+/// per-entry [`is_ignored`](WorkspaceFilter::is_ignored) checks require **zero**
+/// filesystem syscalls (`canonicalize`/`lstat`) during traversal.
 pub(crate) struct WorkspaceFilter {
+    /// Original (un-canonicalized) walk root so `entry.path().strip_prefix(&walk_root)`
+    /// works in O(1) without syscalls even when the root traverses a symlink
+    /// (e.g. macOS `/var` -> `/private/var`).
+    walk_root: PathBuf,
+    /// Canonical path to the `.gitignore` root directory.
     gitignore_root: PathBuf,
+    /// Pre-normalized relative path from `gitignore_root` to `walk_root`
+    /// (empty when `walk_root == gitignore_root`).
+    walk_root_prefix: String,
     rules: Vec<IgnoreRule>,
+    /// True if any rule contains a path separator (`/`). When false, matching
+    /// only inspects `file_name` with zero relative-path String allocations.
+    has_slash_rules: bool,
 }
 
 struct IgnoreRule {
@@ -44,6 +69,7 @@ impl WorkspaceFilter {
         } else {
             search_root
         };
+        let walk_root = start_dir.to_path_buf();
         let abs_start = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
 
         let mut gitignore_root = abs_start.clone();
@@ -66,44 +92,73 @@ impl WorkspaceFilter {
             cur = dir.parent();
         }
 
+        let walk_root_prefix = abs_start
+            .strip_prefix(&gitignore_root)
+            .ok()
+            .map(|p| normalize_rel_path(p))
+            .unwrap_or_default();
+        let has_slash_rules = rules.iter().any(|r| r.has_slash);
+
         Self {
+            walk_root,
             gitignore_root,
+            walk_root_prefix,
             rules,
+            has_slash_rules,
         }
     }
 
+    #[inline]
     pub(crate) fn should_skip_name(name: &str) -> bool {
-        if SKIP_DIRS.contains(&name) {
-            return true;
+        if name.starts_with('.') {
+            return name != ".github";
         }
-        name.starts_with('.') && name != ".github"
+        matches!(
+            name,
+            "node_modules" | "target" | "venv" | "dist" | "build" | "__pycache__"
+        ) || SKIP_DIRS.contains(&name)
     }
 
-    pub(crate) fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+    /// Zero-syscall ignore check using pre-extracted `file_name` and pre-canonicalized
+    /// root prefix.
+    pub(crate) fn is_ignored_entry(&self, path: &Path, file_name: &str, is_dir: bool) -> bool {
         if self.rules.is_empty() {
             return false;
         }
-        let abs_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let rel = match abs_path.strip_prefix(&self.gitignore_root) {
-            Ok(r) => r,
-            Err(_) => match path.strip_prefix(&self.gitignore_root) {
-                Ok(r) => r,
-                Err(_) => return false,
-            },
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() {
-            return false;
-        }
-        let file_name = rel
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
 
-        let opts = glob::MatchOptions {
-            case_sensitive: true,
-            require_literal_separator: true,
-            require_literal_leading_dot: false,
+        // Fast path: when no `.gitignore` rule contains `/`, only match `file_name`
+        // with zero path-stripping or String allocations.
+        if !self.has_slash_rules {
+            let mut ignored = false;
+            for rule in &self.rules {
+                if rule.dir_only && !is_dir {
+                    continue;
+                }
+                if rule.pattern.matches_with(file_name, GITIGNORE_MATCH_OPTS) {
+                    ignored = !rule.negated;
+                }
+            }
+            return ignored;
+        }
+
+        let rel_buf: String = if let Ok(rel_under_walk) = path.strip_prefix(&self.walk_root) {
+            let sub = normalize_rel_path(rel_under_walk);
+            if sub.is_empty() {
+                return false;
+            }
+            if self.walk_root_prefix.is_empty() {
+                sub
+            } else {
+                format!("{}/{sub}", self.walk_root_prefix)
+            }
+        } else if let Ok(rel) = path.strip_prefix(&self.gitignore_root) {
+            let sub = normalize_rel_path(rel);
+            if sub.is_empty() {
+                return false;
+            }
+            sub
+        } else {
+            return false;
         };
 
         let mut ignored = false;
@@ -112,19 +167,29 @@ impl WorkspaceFilter {
                 continue;
             }
             let matched = if !rule.has_slash {
-                rule.pattern.matches_with(file_name, opts)
+                rule.pattern.matches_with(file_name, GITIGNORE_MATCH_OPTS)
             } else {
-                rule.pattern.matches_with(&rel_str, opts)
+                rule.pattern.matches_with(&rel_buf, GITIGNORE_MATCH_OPTS)
                     || rule
                         .stripped_star_star
                         .as_ref()
-                        .is_some_and(|p| p.matches_with(&rel_str, opts))
+                        .is_some_and(|p| p.matches_with(&rel_buf, GITIGNORE_MATCH_OPTS))
             };
             if matched {
                 ignored = !rule.negated;
             }
         }
         ignored
+    }
+}
+
+#[inline]
+fn normalize_rel_path(rel: &Path) -> String {
+    let s = rel.to_string_lossy();
+    if cfg!(windows) && s.contains('\\') {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
     }
 }
 
@@ -206,155 +271,540 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, args: Value) -> Result<String> {
-        let pattern = args["pattern"].as_str().context("missing 'pattern'")?;
-        let path = args["path"].as_str().unwrap_or(".");
-        let working_dir = args.get("_working_dir").and_then(|v| v.as_str());
-        let include = args["include"].as_str();
+        let pattern = args["pattern"]
+            .as_str()
+            .context("missing 'pattern'")?
+            .to_string();
+        let path = args["path"].as_str().unwrap_or(".").to_string();
+        let working_dir = args
+            .get("_working_dir")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let include = args["include"].as_str().map(str::to_string);
         let case_insensitive = args
             .get("case_insensitive")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let max_results = args["max_results"].as_u64().unwrap_or(50) as usize;
 
-        let regex = regex::RegexBuilder::new(pattern)
+        // Validate patterns before spawning blocking work so syntax errors return cleanly.
+        let line_regex = regex::RegexBuilder::new(&pattern)
             .case_insensitive(case_insensitive)
             .build()
             .with_context(|| format!("invalid regex pattern: {pattern}"))?;
 
+        // Whole-buffer SIMD prefilter regex (multi_line + crlf) skips non-matching
+        // files and jumps directly to matching byte offsets instead of running the
+        // regex engine on every line. Bypassed only for `\A`/`\z`/`\Z` anchors whose
+        // per-line meaning differs from whole-buffer anchors.
+        let prefilter_regex = if !pattern.contains("\\A")
+            && !pattern.contains("\\z")
+            && !pattern.contains("\\Z")
+        {
+            regex::RegexBuilder::new(&pattern)
+                .case_insensitive(case_insensitive)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+
         let include_pattern = match include {
-            Some(ext_filter) => Some(
+            Some(ref ext_filter) => Some(
                 glob::Pattern::new(ext_filter)
                     .with_context(|| format!("invalid include pattern: {ext_filter}"))?,
             ),
             None => None,
         };
 
-        let mut results: Vec<String> = Vec::new();
-        let mut truncated = false;
-        let search_root = crate::paths::resolve_tool_path(path, None, None, working_dir);
-        let filter = WorkspaceFilter::for_root(&search_root);
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let search_root =
+                crate::paths::resolve_tool_path(&path, None, None, working_dir.as_deref());
+            let meta = std::fs::metadata(&search_root).ok();
 
-        search_path(
-            &search_root,
-            &regex,
-            include_pattern.as_ref(),
-            &filter,
-            &mut results,
-            max_results,
-            &mut truncated,
-        )
-        .await?;
+            let (mut matches, truncated) = match meta {
+                Some(m) if m.is_file() => {
+                    let mut buf = Vec::with_capacity(64 * 1024);
+                    let mut out = Vec::new();
+                    let mut trunc = false;
+                    let include_ok = match include_pattern.as_ref() {
+                        Some(pat) => search_root
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_none_or(|name| pat.matches(name)),
+                        None => true,
+                    };
+                    if include_ok {
+                        scan_file_into(
+                            &search_root,
+                            &line_regex,
+                            prefilter_regex.as_ref(),
+                            &mut buf,
+                            max_results,
+                            &mut out,
+                            &mut trunc,
+                        );
+                    }
+                    (out, trunc)
+                }
+                Some(m) if m.is_dir() => {
+                    let filter = WorkspaceFilter::for_root(&search_root);
+                    search_dir_parallel(
+                        &search_root,
+                        &line_regex,
+                        prefilter_regex.as_ref(),
+                        include_pattern.as_ref(),
+                        &filter,
+                        max_results,
+                    )?
+                }
+                _ => (Vec::new(), false),
+            };
 
-        if results.is_empty() {
-            return Ok("No matches found.".to_string());
-        }
+            if matches.is_empty() {
+                return Ok("No matches found.".to_string());
+            }
 
-        let mut out = results.join("\n");
-        if truncated {
-            out.push_str(&format!(
-                "\n[... truncated at {max_results} matches; narrow your pattern or path]"
-            ));
-        }
-        Ok(out)
+            // Deterministic ordering across parallel worker threads.
+            matches.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut out = String::with_capacity(matches.len() * 96);
+            for (idx, (_, _, line)) in matches.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                out.push_str(&line);
+            }
+            if truncated {
+                out.push_str(&format!(
+                    "\n[... truncated at {max_results} matches; narrow your pattern or path]"
+                ));
+            }
+            Ok(out)
+        })
+        .await?
     }
 }
 
-async fn search_path(
-    path: &Path,
-    regex: &regex::Regex,
+struct DirQueue {
+    dirs: Vec<PathBuf>,
+    in_flight: usize,
+}
+
+struct SharedResults {
+    items: Vec<(PathBuf, usize, String)>,
+    truncated: bool,
+}
+
+/// Multi-threaded directory traversal + SIMD file scanning using `std::thread::scope`.
+/// Early-terminates all workers as soon as `max_results` is exceeded.
+fn search_dir_parallel(
+    root: &Path,
+    line_regex: &regex::Regex,
+    prefilter_regex: Option<&regex::Regex>,
     include: Option<&glob::Pattern>,
     filter: &WorkspaceFilter,
-    results: &mut Vec<String>,
-    max: usize,
-    truncated: &mut bool,
-) -> Result<()> {
-    if *truncated {
-        return Ok(());
+    max_results: usize,
+) -> Result<(Vec<(PathBuf, usize, String)>, bool)> {
+    // Seed the top-level directory immediately on the calling thread so tiny
+    // single-directory searches avoid spawning worker threads completely.
+    let mut initial_dirs = Vec::new();
+    let mut initial_files = Vec::new();
+    let entries = std::fs::read_dir(root)
+        .with_context(|| format!("failed to read dir: {}", root.display()))?;
+
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if WorkspaceFilter::should_skip_name(&name_str) {
+            continue;
+        }
+        let entry_path = entry.path();
+        let is_dir = file_type.is_dir();
+        if !is_dir {
+            if !file_type.is_file() {
+                continue;
+            }
+            // Cheap include extension check BEFORE gitignore rules.
+            if let Some(pat) = include
+                && !pat.matches(&name_str)
+            {
+                continue;
+            }
+        }
+        if filter.is_ignored_entry(&entry_path, &name_str, is_dir) {
+            continue;
+        }
+        if is_dir {
+            initial_dirs.push(entry_path);
+        } else {
+            initial_files.push(entry_path);
+        }
     }
 
-    if path.is_file() {
-        if let Some(pattern) = include {
-            if let Some(file_name) = path.file_name().and_then(|n| n.to_str())
-                && !pattern.matches(file_name)
-            {
-                return Ok(());
-            }
-        }
-
-        if let Ok(meta) = tokio::fs::metadata(path).await
-            && meta.len() > MAX_GREP_FILE_BYTES
-        {
-            return Ok(());
-        }
-
-        let Ok(bytes) = tokio::fs::read(path).await else {
-            return Ok(());
-        };
-        if bytes[..bytes.len().min(BINARY_PROBE_BYTES)].contains(&0u8) {
-            return Ok(());
-        }
-        let Ok(content) = std::str::from_utf8(&bytes) else {
-            return Ok(());
-        };
-
-        for (line_num, line) in content.lines().enumerate() {
-            if regex.is_match(line) {
-                if results.len() >= max {
-                    *truncated = true;
-                    break;
-                }
-                let trimmed = line.trim();
-                let display_line = if trimmed.chars().count() > MAX_DISPLAY_LINE_CHARS {
-                    let prefix: String = trimmed.chars().take(MAX_DISPLAY_LINE_CHARS).collect();
-                    format!("{prefix}...")
-                } else {
-                    trimmed.to_string()
-                };
-                results.push(format!("{}:{}: {}", path.display(), line_num + 1, display_line));
-            }
-        }
-    } else if path.is_dir() {
-        let mut entries = tokio::fs::read_dir(path)
-            .await
-            .with_context(|| format!("failed to read dir: {}", path.display()))?;
-
-        while let Some(entry) = entries.next_entry().await? {
-            if *truncated {
+    // Fast path for tiny flat directories: no thread spawn overhead.
+    if initial_dirs.is_empty() && initial_files.len() < 16 {
+        let mut buf = Vec::with_capacity(64 * 1024);
+        let mut results = Vec::new();
+        let mut truncated = false;
+        for file_path in initial_files {
+            if truncated {
                 break;
             }
-            let file_type = entry.file_type().await?;
-            if file_type.is_symlink() {
-                continue;
-            }
+            scan_file_into(
+                &file_path,
+                line_regex,
+                prefilter_regex,
+                &mut buf,
+                max_results,
+                &mut results,
+                &mut truncated,
+            );
+        }
+        return Ok((results, truncated));
+    }
 
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if WorkspaceFilter::should_skip_name(&name_str) {
-                continue;
-            }
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, MAX_PARALLEL_WORKERS))
+        .unwrap_or(4);
 
-            let entry_path = entry.path();
-            let is_dir = file_type.is_dir();
-            if filter.is_ignored(&entry_path, is_dir) {
-                continue;
-            }
+    let queue = Mutex::new(DirQueue {
+        dirs: initial_dirs,
+        in_flight: 0,
+    });
+    let file_queue = Mutex::new(initial_files);
+    let cvar = Condvar::new();
+    let stop = AtomicBool::new(false);
+    let shared_results = Mutex::new(SharedResults {
+        items: Vec::with_capacity(max_results.min(256)),
+        truncated: false,
+    });
 
-            if is_dir || file_type.is_file() {
-                Box::pin(search_path(
-                    &entry_path,
-                    regex,
-                    include,
-                    filter,
-                    results,
-                    max,
-                    truncated,
-                ))
-                .await?;
-            }
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut read_buf = Vec::with_capacity(64 * 1024);
+                let mut local_hits = Vec::new();
+
+                // First drain top-level files in parallel.
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let next_file = { file_queue.lock().unwrap().pop() };
+                    let Some(file_path) = next_file else {
+                        break;
+                    };
+                    let mut local_trunc = false;
+                    local_hits.clear();
+                    scan_file_into(
+                        &file_path,
+                        line_regex,
+                        prefilter_regex,
+                        &mut read_buf,
+                        max_results.saturating_add(1),
+                        &mut local_hits,
+                        &mut local_trunc,
+                    );
+                    if !local_hits.is_empty() || local_trunc {
+                        if merge_hits(
+                            &shared_results,
+                            &mut local_hits,
+                            local_trunc,
+                            max_results,
+                            &stop,
+                        ) {
+                            let _g = queue.lock().unwrap();
+                            cvar.notify_all();
+                            return;
+                        }
+                    }
+                }
+
+                // Then work-steal directories and scan their files inline.
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let dir = {
+                        let mut q = queue.lock().unwrap();
+                        loop {
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(d) = q.dirs.pop() {
+                                q.in_flight += 1;
+                                break d;
+                            }
+                            if q.in_flight == 0 {
+                                return;
+                            }
+                            q = cvar.wait(q).unwrap();
+                        }
+                    };
+
+                    let mut subdirs = Vec::new();
+                    let mut files = Vec::new();
+                    if let Ok(read_dir) = std::fs::read_dir(&dir) {
+                        for entry in read_dir.flatten() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let Ok(file_type) = entry.file_type() else {
+                                continue;
+                            };
+                            if file_type.is_symlink() {
+                                continue;
+                            }
+                            let name = entry.file_name();
+                            let name_str = name.to_string_lossy();
+                            if WorkspaceFilter::should_skip_name(&name_str) {
+                                continue;
+                            }
+                            let entry_path = entry.path();
+                            let is_dir = file_type.is_dir();
+                            if !is_dir {
+                                if !file_type.is_file() {
+                                    continue;
+                                }
+                                if let Some(pat) = include
+                                    && !pat.matches(&name_str)
+                                {
+                                    continue;
+                                }
+                            }
+                            if filter.is_ignored_entry(&entry_path, &name_str, is_dir) {
+                                continue;
+                            }
+                            if is_dir {
+                                subdirs.push(entry_path);
+                            } else {
+                                files.push(entry_path);
+                            }
+                        }
+                    }
+
+                    // Publish discovered subdirs immediately so idle workers can grab them
+                    // while this worker scans the files in `dir`.
+                    if !subdirs.is_empty() {
+                        let mut q = queue.lock().unwrap();
+                        q.dirs.extend(subdirs);
+                        cvar.notify_all();
+                    }
+
+                    for file_path in files {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let mut local_trunc = false;
+                        local_hits.clear();
+                        scan_file_into(
+                            &file_path,
+                            line_regex,
+                            prefilter_regex,
+                            &mut read_buf,
+                            max_results.saturating_add(1),
+                            &mut local_hits,
+                            &mut local_trunc,
+                        );
+                        if !local_hits.is_empty() || local_trunc {
+                            if merge_hits(
+                                &shared_results,
+                                &mut local_hits,
+                                local_trunc,
+                                max_results,
+                                &stop,
+                            ) {
+                                let _g = queue.lock().unwrap();
+                                cvar.notify_all();
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut q = queue.lock().unwrap();
+                    q.in_flight -= 1;
+                    if q.dirs.is_empty() && q.in_flight == 0 {
+                        cvar.notify_all();
+                    }
+                }
+            });
+        }
+    });
+
+    let res = shared_results.into_inner().unwrap();
+    Ok((res.items, res.truncated))
+}
+
+fn merge_hits(
+    shared: &Mutex<SharedResults>,
+    local_hits: &mut Vec<(PathBuf, usize, String)>,
+    local_trunc: bool,
+    max_results: usize,
+    stop: &AtomicBool,
+) -> bool {
+    let mut guard = shared.lock().unwrap();
+    for item in local_hits.drain(..) {
+        if guard.items.len() >= max_results {
+            guard.truncated = true;
+            stop.store(true, Ordering::Release);
+            return true;
+        }
+        guard.items.push(item);
+    }
+    if local_trunc {
+        guard.truncated = true;
+        stop.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Open, size-check, binary-probe, and SIMD-scan a single file using a reusable
+/// worker buffer (`read_buf`) to avoid per-file heap churn.
+fn scan_file_into(
+    path: &Path,
+    line_regex: &regex::Regex,
+    prefilter_regex: Option<&regex::Regex>,
+    read_buf: &mut Vec<u8>,
+    max_results: usize,
+    results: &mut Vec<(PathBuf, usize, String)>,
+    truncated: &mut bool,
+) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return;
+    };
+    let Ok(meta) = file.metadata() else {
+        return;
+    };
+    let file_len = meta.len();
+    if file_len == 0 || file_len > MAX_GREP_FILE_BYTES {
+        return;
+    }
+
+    // Probe the first 8 KB before reading the rest so large binary files are
+    // rejected after a single 8 KB read instead of reading up to 2 MB.
+    let probe_cap = (file_len as usize).min(BINARY_PROBE_BYTES);
+    read_buf.clear();
+    read_buf.resize(probe_cap, 0);
+    let mut probe_read = 0usize;
+    while probe_read < probe_cap {
+        match file.read(&mut read_buf[probe_read..probe_cap]) {
+            Ok(0) => break,
+            Ok(n) => probe_read += n,
+            Err(_) => return,
+        }
+    }
+    read_buf.truncate(probe_read);
+    if read_buf.contains(&0u8) {
+        return;
+    }
+
+    if (file_len as usize) > probe_read {
+        read_buf.reserve((file_len as usize).saturating_sub(probe_read));
+        if file.read_to_end(read_buf).is_err() {
+            return;
         }
     }
 
-    Ok(())
+    let Ok(content) = std::str::from_utf8(read_buf) else {
+        return;
+    };
+
+    if let Some(prefilter) = prefilter_regex {
+        let Some(first) = prefilter.find(content) else {
+            return;
+        };
+
+        let bytes = content.as_bytes();
+        let mut line_num = 1usize;
+        let mut counted_up_to = 0usize;
+        let mut search_from = first.start();
+
+        while let Some(m) = prefilter.find_at(content, search_from) {
+            let match_start = m.start();
+            // Advance line counter incrementally over the gap since last match.
+            line_num += count_newlines(&bytes[counted_up_to..match_start]);
+            let line_start = match bytes[..match_start].iter().rposition(|&b| b == b'\n') {
+                Some(nl) => nl + 1,
+                None => 0,
+            };
+            let line_end_raw = match bytes[match_start..].iter().position(|&b| b == b'\n') {
+                Some(rel) => match_start + rel,
+                None => bytes.len(),
+            };
+            let line_end = if line_end_raw > line_start && bytes[line_end_raw - 1] == b'\r' {
+                line_end_raw - 1
+            } else {
+                line_end_raw
+            };
+            let line = &content[line_start..line_end];
+
+            if line_regex.is_match(line) {
+                if results.len() >= max_results {
+                    *truncated = true;
+                    return;
+                }
+                push_match(path, line_num, line, results);
+            }
+
+            if line_end_raw >= bytes.len() {
+                break;
+            }
+            counted_up_to = line_end_raw + 1;
+            line_num += 1;
+            search_from = counted_up_to;
+        }
+    } else {
+        for (idx, line) in content.lines().enumerate() {
+            if line_regex.is_match(line) {
+                if results.len() >= max_results {
+                    *truncated = true;
+                    return;
+                }
+                push_match(path, idx + 1, line, results);
+            }
+        }
+    }
+}
+
+#[inline]
+fn count_newlines(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'\n').count()
+}
+
+fn push_match(
+    path: &Path,
+    line_num: usize,
+    line: &str,
+    results: &mut Vec<(PathBuf, usize, String)>,
+) {
+    let trimmed = line.trim();
+    let display_line = if trimmed.len() > MAX_DISPLAY_LINE_CHARS
+        && trimmed.chars().count() > MAX_DISPLAY_LINE_CHARS
+    {
+        let end_byte = trimmed
+            .char_indices()
+            .nth(MAX_DISPLAY_LINE_CHARS)
+            .map(|(idx, _)| idx)
+            .unwrap_or(trimmed.len());
+        format!("{}...", &trimmed[..end_byte])
+    } else {
+        trimmed.to_string()
+    };
+    results.push((
+        path.to_path_buf(),
+        line_num,
+        format!("{}:{}: {}", path.display(), line_num, display_line),
+    ));
 }
 
 #[cfg(test)]
@@ -562,5 +1012,48 @@ mod tests {
         assert!(out.contains("long.txt:1: NeedleStart_"), "out={out}");
         assert!(!out.contains("NeedleEnd"), "line should be capped at 500 chars: {out}");
         assert!(out.contains("..."), "truncated line should have ellipsis: {out}");
+    }
+
+    #[tokio::test]
+    async fn test_grep_parallel_tree_honors_slash_gitignore_and_returns_deterministic_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "generated/*.rs\n*.bak\n").unwrap();
+
+        let gen_dir = root.join("generated");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::write(gen_dir.join("auto.rs"), "needle_hit_ignored\n").unwrap();
+
+        for i in 0..8 {
+            let sub = root.join(format!("pkg_{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for j in 0..25 {
+                let body = if j == 12 {
+                    format!("line 1\nlet target_{i} = \"needle_hit\";\nline 3\n")
+                } else {
+                    "fn filler() { let x = 42; }\n".repeat(40)
+                };
+                std::fs::write(sub.join(format!("mod_{j:02}.rs")), body).unwrap();
+            }
+            std::fs::write(sub.join("skip.bak"), "needle_hit\n").unwrap();
+        }
+
+        let out = GrepTool
+            .execute(json!({
+                "pattern": "needle_hit",
+                "path": root.to_string_lossy(),
+                "include": "*.rs",
+                "max_results": 50
+            }))
+            .await
+            .unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 8, "expected 8 matching files across 8 packages: {out}");
+        assert!(!out.contains("generated/auto.rs"), "slash gitignore must skip generated/*.rs: {out}");
+        assert!(!out.contains("skip.bak"));
+        // Deterministic sorted order
+        let mut sorted = lines.clone();
+        sorted.sort();
+        assert_eq!(lines, sorted);
     }
 }

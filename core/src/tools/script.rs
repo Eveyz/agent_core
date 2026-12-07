@@ -268,6 +268,10 @@ impl Tool for SkillScriptTool {
         self.parameter_schema.clone()
     }
 
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         self.execute_with_stream(args, None, None).await
     }

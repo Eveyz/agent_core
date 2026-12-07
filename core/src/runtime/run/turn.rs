@@ -10,7 +10,7 @@ use crate::runtime::agent_loop::{
     CollectedStream, LoopPolicy, ModelCall, StreamCallbacks, StreamPartial,
 };
 use crate::runtime::event::{CacheStatus, Envelope, RunEvent};
-use crate::runtime::guard::{EventGuard, LoopAction, LoopGuard};
+use crate::runtime::guard::{EventGuard, LoopAction};
 use crate::runtime::tool_orchestrator::ToolOrchestrator;
 use crate::types::{CacheUsage, Message, MessageDelta};
 
@@ -60,7 +60,7 @@ impl Run {
         }
 
         // Stage: Refresh
-        self.refresh_context_segments();
+        self.refresh_context_segments().await;
         // Segments changed — publish usage so the ring matches the context the
         // model is about to see (before maybe_compact). Conversation messages
         // themselves are unchanged, so the model-window snapshot stays valid.
@@ -479,6 +479,7 @@ impl Run {
         let mut todo_write_forced = false;
 
         let mut required_tool_succeeded = false;
+        let mut loop_action = LoopAction::Continue;
         for (call, result) in tool_calls.iter().zip(&tool_results) {
             let is_error = crate::runtime::execution::tool_result_is_error(result);
             let aborted = result.starts_with("Aborted")
@@ -524,15 +525,54 @@ impl Run {
                 is_error: is_error || aborted,
             });
 
-            // PLAN-0016: spill oversized incidental output, store truncated + path
-            // so resume does not re-inflate multi-MB shell logs into the model window.
+            // PLAN-0016: spill oversized incidental output off the Tokio worker
+            // thread, store truncated + path so resume does not re-inflate
+            // multi-MB shell logs into the model window.
             // Live UI already received the full body via ToolEnded above.
-            let spill_path = crate::paths::tool_spill_path(self.session_id.as_deref(), &call.id);
-            let stored = crate::hygiene::prepare_tool_result_for_storage(
+            let stored = if crate::hygiene::policy::should_spill_at_ingest(
                 Some(call.function.name.as_str()),
                 result,
-                &spill_path,
-            );
+            ) {
+                let spill_path =
+                    crate::paths::tool_spill_path(self.session_id.as_deref(), &call.id);
+                let tool_name_owned = call.function.name.clone();
+                let result_owned = result.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::hygiene::prepare_tool_result_for_storage(
+                        Some(tool_name_owned.as_str()),
+                        &result_owned,
+                        &spill_path,
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| result.clone())
+            } else {
+                crate::hygiene::policy::truncate_content(
+                    Some(call.function.name.as_str()),
+                    result,
+                )
+                .unwrap_or_else(|| result.clone())
+            };
+
+            // Incremental O(1) loop-guard update (replaces O(k²) full-turn replay).
+            if !aborted {
+                let next = self.loop_guard.record(
+                    &call.function.name,
+                    &call.function.arguments,
+                    is_error,
+                    &stored,
+                );
+                loop_action = match (loop_action, next) {
+                    (LoopAction::Break(msg), _) | (_, LoopAction::Break(msg)) => {
+                        LoopAction::Break(msg)
+                    }
+                    (LoopAction::Warn(msg), _) | (_, LoopAction::Warn(msg)) => {
+                        LoopAction::Warn(msg)
+                    }
+                    _ => LoopAction::Continue,
+                };
+            }
+
             self.append_conversation(Message::tool(
                 call.id.clone(),
                 stored,
@@ -543,7 +583,7 @@ impl Run {
             self.required_tool = None;
         }
         if !saw_abort {
-            match LoopGuard::evaluate_transcript_turn(&self.full_transcript, tool_calls.len()) {
+            match loop_action {
                 LoopAction::Continue => {}
                 LoopAction::Warn(nudge) => {
                     tracing::warn!(turn = turn_index, "LoopGuard warning triggered");
@@ -657,7 +697,7 @@ impl Run {
             }
 
             let mut base_messages = self.build_messages();
-            let tools = self.registry.tool_definitions();
+            let tools = self.registry.tool_definitions_arc();
 
             // Apply hygiene: truncate oversized tool results, replace long args,
             // cap embedded thinking tags in historical assistant messages.
@@ -851,100 +891,61 @@ impl Run {
         let generation = self.session_snapshot_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
-        let shared_transcript = Arc::new(transcript_clone);
+        let snapshot_path = self.session_snapshot_path.clone();
+        let checkpoint_target = self
+            .session_manager
+            .clone()
+            .zip(self.session_id.clone())
+            .map(|(sm, sid)| (sm, sid, self.client.model.model_id.clone()));
 
-        if let Some(path) = self.session_snapshot_path.clone() {
-            let messages = shared_transcript.clone();
-            let gen_for_file = gen_arc.clone();
-            let lock_for_file = snapshot_lock.clone();
-            self.join_set.spawn(async move {
-                let write_result = tokio::task::spawn_blocking(move || {
-                    write_snapshot_if_current(
-                        &path,
-                        &messages,
-                        generation,
-                        &gen_for_file,
-                        &lock_for_file,
-                    )
-                })
-                .await;
-
-                match write_result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "failed to write session snapshot");
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "session snapshot task panicked or cancelled");
-                    }
-                }
-            });
-        }
-
-        self.queue_model_window_checkpoint(generation, shared_transcript, model_window_clone);
-    }
-
-    /// Persist the live model window under the same generation/lock as the
-    /// crash snapshot so idle usage and the next Run see an up-to-date window.
-    fn queue_model_window_checkpoint(
-        &mut self,
-        generation: u64,
-        full_transcript: Arc<Vec<Message>>,
-        model_window: Vec<Message>,
-    ) {
-        let (Some(session_manager), Some(session_id)) =
-            (self.session_manager.clone(), self.session_id.clone())
-        else {
-            return;
-        };
-        let model_id = self.client.model.model_id.clone();
-        let gen_arc = self.session_snapshot_gen.clone();
-        let snapshot_lock = self.session_snapshot_lock.clone();
-
+        // Consolidate file snapshot + SQLite model-window checkpoint into a
+        // SINGLE blocking task & single lock acquisition so they never contend
+        // on `session_snapshot_lock` or spawn duplicate pool tasks every turn.
         self.join_set.spawn(async move {
             let write_result = tokio::task::spawn_blocking(move || {
                 let _guard = snapshot_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if gen_arc.load(Ordering::Relaxed) != generation {
-                    return Ok(());
+                    return;
                 }
-                session_manager.save_model_window_checkpoint(
-                    &session_id,
-                    &model_id,
-                    &full_transcript,
-                    &model_window,
-                )
+                if let Some(ref path) = snapshot_path {
+                    if let Err(e) =
+                        write_snapshot_file_locked(path, &transcript_clone, generation, &gen_arc)
+                    {
+                        tracing::warn!(error = %e, "failed to write session snapshot");
+                    }
+                }
+                if gen_arc.load(Ordering::Relaxed) != generation {
+                    return;
+                }
+                if let Some((session_manager, session_id, model_id)) = checkpoint_target {
+                    if let Err(e) = session_manager.save_model_window_checkpoint(
+                        &session_id,
+                        &model_id,
+                        &transcript_clone,
+                        &model_window_clone,
+                    ) {
+                        tracing::warn!(error = %e, "failed to persist model-window checkpoint");
+                    }
+                }
             })
             .await;
 
-            match write_result {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "failed to persist model-window checkpoint");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "model-window checkpoint task panicked or cancelled");
-                }
+            if let Err(e) = write_result {
+                tracing::warn!(error = %e, "session snapshot task panicked or cancelled");
             }
         });
     }
 }
 
-fn write_snapshot_if_current(
+fn write_snapshot_file_locked(
     path: &std::path::Path,
     messages: &[Message],
     generation: u64,
     current_generation: &std::sync::atomic::AtomicU64,
-    snapshot_lock: &std::sync::Mutex<()>,
 ) -> std::io::Result<()> {
     use std::io::Write;
-    let _guard = snapshot_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if current_generation.load(Ordering::Relaxed) != generation {
-        return Ok(());
-    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -971,6 +972,23 @@ fn write_snapshot_if_current(
             Err(e)
         }
     }
+}
+
+#[cfg(test)]
+fn write_snapshot_if_current(
+    path: &std::path::Path,
+    messages: &[Message],
+    generation: u64,
+    current_generation: &std::sync::atomic::AtomicU64,
+    snapshot_lock: &std::sync::Mutex<()>,
+) -> std::io::Result<()> {
+    let _guard = snapshot_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if current_generation.load(Ordering::Relaxed) != generation {
+        return Ok(());
+    }
+    write_snapshot_file_locked(path, messages, generation, current_generation)
 }
 
 #[cfg(test)]

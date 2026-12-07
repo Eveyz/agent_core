@@ -29,6 +29,10 @@ pub struct StdioTransport {
     poisoned: AtomicBool,
     reader: Mutex<Option<BufReader<tokio::process::ChildStdout>>>,
     writer: Mutex<Option<tokio::process::ChildStdin>>,
+    /// Serializes concurrent requests on the *same* stdio pipe so one caller never
+    /// discards another caller's JSON-RPC response. Different MCP servers and
+    /// HTTP/SSE transports run concurrently without waiting on this lock.
+    request_lock: Mutex<()>,
     next_id: Mutex<u64>,
 }
 
@@ -100,6 +104,7 @@ impl StdioTransport {
             poisoned: AtomicBool::new(false),
             reader: Mutex::new(Some(reader)),
             writer: Mutex::new(Some(stdin)),
+            request_lock: Mutex::new(()),
             next_id: Mutex::new(1),
         })
     }
@@ -166,9 +171,26 @@ impl StdioTransport {
             anyhow::bail!("MCP transport was reset after timeout or cancellation");
         }
 
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Acquire the per-stdio-server request lock BEFORE arming RequestDropGuard
+        // so cancelling a queued waiter does not kill a healthy in-flight request.
+        let _req_guard = tokio::time::timeout_at(deadline, self.request_lock.lock())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "MCP request '{}' timed out waiting for stdio turn after {}s",
+                    method,
+                    timeout.as_secs()
+                )
+            })?;
+
+        if self.poisoned.load(Ordering::Acquire) {
+            anyhow::bail!("MCP transport was reset after timeout or cancellation");
+        }
+
         let mut cancel_guard = RequestDropGuard::new(self);
 
-        let result = tokio::time::timeout(timeout, async {
+        let result = tokio::time::timeout_at(deadline, async {
             let id = self.next_id().await;
             let req = JsonRpcRequest::new(id, method, params);
             let msg = serde_json::to_string(&req)? + "\n";

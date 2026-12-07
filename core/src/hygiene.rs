@@ -196,7 +196,30 @@ pub fn truncate_thinking_in_content(content: &str) -> Option<String> {
     if !content.contains(THINKING_OPEN) {
         return None;
     }
-    let mut result = String::new();
+    // Fast scan: if every `<think>...</think>` block is already within budget
+    // (the 95%+ common case), return `None` with zero allocations.
+    {
+        let mut probe = content;
+        let mut needs_edit = false;
+        while let Some(start) = probe.find(THINKING_OPEN) {
+            probe = &probe[start + THINKING_OPEN.len()..];
+            if let Some(end) = probe.find(THINKING_CLOSE) {
+                if end > THINKING_BODY_MAX_CHARS {
+                    needs_edit = true;
+                    break;
+                }
+                probe = &probe[end + THINKING_CLOSE.len()..];
+            } else {
+                needs_edit = true;
+                break;
+            }
+        }
+        if !needs_edit {
+            return None;
+        }
+    }
+
+    let mut result = String::with_capacity(content.len());
     let mut rest = content;
     let mut modified = false;
     while let Some(start) = rest.find(THINKING_OPEN) {
@@ -204,12 +227,17 @@ pub fn truncate_thinking_in_content(content: &str) -> Option<String> {
         rest = &rest[start + THINKING_OPEN.len()..];
         if let Some(end) = rest.find(THINKING_CLOSE) {
             let body = &rest[..end];
-            let truncated = truncate_thinking_body(body);
-            if truncated != body {
-                modified = true;
+            if body.len() > THINKING_BODY_MAX_CHARS {
+                let truncated = truncate_thinking_body(body);
+                if truncated != body {
+                    modified = true;
+                }
+                result.push_str(THINKING_OPEN);
+                result.push_str(&truncated);
+            } else {
+                result.push_str(THINKING_OPEN);
+                result.push_str(body);
             }
-            result.push_str(THINKING_OPEN);
-            result.push_str(&truncated);
             result.push_str(THINKING_CLOSE);
             rest = &rest[end + THINKING_CLOSE.len()..];
         } else {
@@ -279,15 +307,13 @@ fn truncate_assistant_thinking(msg: &mut Message) -> bool {
         .as_ref()
         .is_some_and(crate::types::ReasoningState::has_opaque_blob);
     if !has_opaque {
-        let content = match &msg.content {
-            Some(c) if c.contains(THINKING_OPEN) => c.clone(),
-            _ => String::new(),
-        };
-        if !content.is_empty() {
-            if let Some(truncated) = truncate_thinking_in_content(&content) {
-                msg.content = Some(truncated);
-                changed = true;
-            }
+        if let Some(truncated) = msg
+            .content
+            .as_deref()
+            .and_then(truncate_thinking_in_content)
+        {
+            msg.content = Some(truncated);
+            changed = true;
         }
     }
     // Truncate unsigned plaintext reasoning.text only; never touch opaque blobs
@@ -313,13 +339,13 @@ fn truncate_tool_result(msg: &mut Message) -> bool {
     if msg.role != Role::Tool {
         return false;
     }
-    let content = match &msg.content {
-        Some(c) => c.clone(),
+    let truncated = match msg.content.as_deref() {
+        Some(c) => policy::truncate_content(msg.name.as_deref(), c),
         None => return false,
     };
-    match policy::truncate_content(msg.name.as_deref(), &content) {
-        Some(truncated) => {
-            msg.content = Some(truncated);
+    match truncated {
+        Some(new_content) => {
+            msg.content = Some(new_content);
             true
         }
         None => false,

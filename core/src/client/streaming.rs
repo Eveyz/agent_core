@@ -15,19 +15,20 @@ pub struct SseParser;
 impl SseParser {
     pub fn parse_stream(response: Response) -> impl Stream<Item = Result<StreamEvent>> {
         stream::unfold(
-            (response, String::new(), false, VecDeque::new()),
-            |(mut resp, mut buffer, mut done, mut pending)| async move {
+            (response, String::new(), 0usize, false, VecDeque::new()),
+            |(mut resp, mut buffer, mut cursor, mut done, mut pending)| async move {
                 if let Some(event) = pending.pop_front() {
-                    return Some((Ok(event), (resp, buffer, done, pending)));
+                    return Some((Ok(event), (resp, buffer, cursor, done, pending)));
                 }
                 if done {
                     return None;
                 }
 
                 loop {
-                    if let Some(line_end) = buffer.find('\n') {
-                        let line = buffer[..line_end].trim().to_string();
-                        buffer = buffer[line_end + 1..].to_string();
+                    if let Some(rel_end) = buffer[cursor..].find('\n') {
+                        let line_end = cursor + rel_end;
+                        let line = buffer[cursor..line_end].trim();
+                        cursor = line_end + 1;
 
                         if line.is_empty() {
                             continue;
@@ -39,7 +40,7 @@ impl SseParser {
                                 done = true;
                                 return Some((
                                     Ok(StreamEvent::Done),
-                                    (resp, buffer, done, pending),
+                                    (resp, buffer, cursor, done, pending),
                                 ));
                             }
 
@@ -57,7 +58,10 @@ impl SseParser {
                                 Ok(events) => {
                                     pending.extend(events);
                                     if let Some(event) = pending.pop_front() {
-                                        return Some((Ok(event), (resp, buffer, done, pending)));
+                                        return Some((
+                                            Ok(event),
+                                            (resp, buffer, cursor, done, pending),
+                                        ));
                                     }
                                 }
                                 Err(e) => {
@@ -67,6 +71,17 @@ impl SseParser {
                             }
                         }
                         continue;
+                    }
+
+                    // Compact consumed prefix once per network chunk instead of
+                    // reallocating the remaining buffer on every SSE line (O(K²) -> O(K)).
+                    if cursor > 0 {
+                        if cursor >= buffer.len() {
+                            buffer.clear();
+                        } else {
+                            buffer.drain(..cursor);
+                        }
+                        cursor = 0;
                     }
 
                     match resp.chunk().await {
@@ -84,8 +99,9 @@ impl SseParser {
                             buffer.push_str(&text);
                         }
                         Ok(None) => {
-                            if !buffer.trim().is_empty() {
-                                let trimmed = buffer.trim();
+                            let remaining = &buffer[cursor..];
+                            if !remaining.trim().is_empty() {
+                                let trimmed = remaining.trim();
                                 if trimmed.starts_with('{') {
                                     debug!(body = %trimmed, "SSE stream ended with non-SSE JSON (likely an API error)");
                                     done = true;
@@ -98,19 +114,22 @@ impl SseParser {
                                                 trimmed
                                             }
                                         )),
-                                        (resp, buffer, done, pending),
+                                        (resp, buffer, cursor, done, pending),
                                     ));
                                 }
                                 debug!(remaining = %trimmed, "SSE stream ended with unparsed data");
                             }
                             done = true;
-                            return Some((Ok(StreamEvent::Done), (resp, buffer, done, pending)));
+                            return Some((
+                                Ok(StreamEvent::Done),
+                                (resp, buffer, cursor, done, pending),
+                            ));
                         }
                         Err(e) => {
                             done = true;
                             return Some((
                                 Err(anyhow::anyhow!("stream error: {e}")),
-                                (resp, buffer, done, pending),
+                                (resp, buffer, cursor, done, pending),
                             ));
                         }
                     }
@@ -383,8 +402,11 @@ struct PartialToolCall {
     id: Option<String>,
     function_name: Option<String>,
     arguments: String,
-    /// Last path hint we already notified the UI about (dedupe).
+    /// Last path hint we already notified the UI about (dedupe + skip future rescans).
     notified_hint_path: Option<String>,
+    /// Byte offset in `arguments` up to which we have already scanned for a path
+    /// key — prevents O(N²) full-string rescans on 50 KB+ `write_file`/`edit` streams.
+    hint_scan_from: usize,
     /// Whether we have emitted at least one preparing notification for this slot.
     notified_once: bool,
 }
@@ -444,10 +466,27 @@ impl ToolCallAccumulator {
             entry.arguments.push_str(&delta);
         }
 
-        let hint = extract_path_hint(&entry.arguments);
-        if hint.is_some() && hint != entry.notified_hint_path {
-            entry.notified_hint_path = hint.clone();
-            changed = true;
+        // Only scan for a path hint until the first complete path hint is found,
+        // and advance `hint_scan_from` incrementally so streaming a 50 KB payload
+        // is O(N) instead of O(N²).
+        if entry.notified_hint_path.is_none() && !entry.arguments.is_empty() {
+            let scan_slice = &entry.arguments[entry.hint_scan_from..];
+            match scan_path_hint_incremental(scan_slice) {
+                PathHintScan::Found(hint) => {
+                    entry.notified_hint_path = Some(hint);
+                    changed = true;
+                }
+                PathHintScan::PendingAt(rel_pos) => {
+                    // Hold cursor right at the incomplete `"path": "...` key.
+                    entry.hint_scan_from += rel_pos;
+                }
+                PathHintScan::NotFound => {
+                    // Keep 16 bytes of overlap in case `"file_path"` spans a delta boundary.
+                    let next = entry.arguments.len().saturating_sub(16);
+                    entry.hint_scan_from =
+                        crate::util::floor_char_boundary(&entry.arguments, next);
+                }
+            }
         }
 
         if !changed {
@@ -497,42 +536,82 @@ impl ToolCallAccumulator {
     }
 }
 
+enum PathHintScan {
+    Found(String),
+    /// Found a path key at byte offset `rel_pos`, awaiting closing quote in next delta.
+    PendingAt(usize),
+    NotFound,
+}
+
+fn scan_path_hint_incremental(slice: &str) -> PathHintScan {
+    let mut earliest_pending: Option<usize> = None;
+    for key in ["\"path\"", "\"file_path\"", "\"file\""] {
+        let mut offset = 0usize;
+        while let Some(rel) = slice[offset..].find(key) {
+            let key_pos = offset + rel;
+            let after_key = &slice[key_pos + key.len()..];
+            let trimmed = after_key.trim_start();
+            if trimmed.is_empty() {
+                earliest_pending = Some(earliest_pending.map_or(key_pos, |e| e.min(key_pos)));
+                break;
+            }
+            let Some(after_colon) = trimmed.strip_prefix(':') else {
+                offset = key_pos + key.len();
+                continue;
+            };
+            let after_colon = after_colon.trim_start();
+            if after_colon.is_empty() {
+                earliest_pending = Some(earliest_pending.map_or(key_pos, |e| e.min(key_pos)));
+                break;
+            }
+            let Some(after_quote) = after_colon.strip_prefix('"') else {
+                offset = key_pos + key.len();
+                continue;
+            };
+            let mut out = String::new();
+            let mut chars = after_quote.chars();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => match chars.next() {
+                        Some(n) => out.push(n),
+                        None => {
+                            earliest_pending =
+                                Some(earliest_pending.map_or(key_pos, |e| e.min(key_pos)));
+                            break;
+                        }
+                    },
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    _ => out.push(c),
+                }
+            }
+            if closed {
+                if !out.is_empty() {
+                    return PathHintScan::Found(out);
+                }
+                offset = key_pos + key.len();
+            } else {
+                earliest_pending = Some(earliest_pending.map_or(key_pos, |e| e.min(key_pos)));
+                break;
+            }
+        }
+    }
+    match earliest_pending {
+        Some(pos) => PathHintScan::PendingAt(pos),
+        None => PathHintScan::NotFound,
+    }
+}
+
 /// Best-effort extract of `"path"` / `"file_path"` from a partial JSON args
 /// string. Does not require the full object to be valid JSON.
 pub fn extract_path_hint(partial_args: &str) -> Option<String> {
-    for key in ["\"path\"", "\"file_path\"", "\"file\""] {
-        if let Some(v) = extract_json_string_after_key(partial_args, key) {
-            if !v.is_empty() {
-                return Some(v);
-            }
-        }
+    match scan_path_hint_incremental(partial_args) {
+        PathHintScan::Found(v) => Some(v),
+        _ => None,
     }
-    None
-}
-
-fn extract_json_string_after_key(s: &str, key: &str) -> Option<String> {
-    let mut rest = s;
-    while let Some(pos) = rest.find(key) {
-        rest = &rest[pos + key.len()..];
-        let trimmed = rest.trim_start();
-        let after_colon = trimmed.strip_prefix(':')?.trim_start();
-        let after_quote = after_colon.strip_prefix('"')?;
-        let mut out = String::new();
-        let mut chars = after_quote.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => match chars.next() {
-                    Some(n) => out.push(n),
-                    None => return None, // incomplete escape
-                },
-                '"' => return Some(out), // complete string only
-                _ => out.push(c),
-            }
-        }
-        // Incomplete string — wait for the closing quote before notifying.
-        return None;
-    }
-    None
 }
 
 // ── Token accumulator (IPC debouncer) ───────────────────────────────
@@ -1018,5 +1097,61 @@ mod tool_preparing_tests {
         let n = n.expect("second index should notify");
         assert_eq!(n.index, 1);
         assert_eq!(n.hint_path.as_deref(), Some("b.ts"));
+    }
+
+    #[test]
+    fn tool_call_accumulator_handles_split_path_key_and_large_streaming_payload_in_linear_time() {
+        let mut acc = ToolCallAccumulator::new();
+        // Split `"file_path": "src/main.rs"` across awkward chunk boundaries.
+        let _ = acc.push(StreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call_big".into()),
+            function_name: Some("write_file".into()),
+            arguments_delta: Some(r#"{"content": ""#.into()),
+        });
+        // Stream 40 KB of content in 2,000 tiny 20-byte chunks BEFORE the path key appears.
+        let t0 = std::time::Instant::now();
+        for _ in 0..2_000 {
+            let n = acc.push(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                function_name: None,
+                arguments_delta: Some("0123456789abcdefghij".into()),
+            });
+            assert!(n.is_none());
+        }
+        // Now emit `"file_path"` split mid-key and mid-value.
+        assert!(
+            acc.push(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                function_name: None,
+                arguments_delta: Some(r#"", "file_"#.into()),
+            })
+            .is_none()
+        );
+        assert!(
+            acc.push(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                function_name: None,
+                arguments_delta: Some(r#"path": "src/"#.into()),
+            })
+            .is_none()
+        );
+        let found = acc
+            .push(StreamEvent::ToolCallDelta {
+                index: 0,
+                id: None,
+                function_name: None,
+                arguments_delta: Some(r#"main.rs"}"#.into()),
+            })
+            .expect("should emit hint_path once closing quote arrives");
+        assert_eq!(found.hint_path.as_deref(), Some("src/main.rs"));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(250),
+            "incremental scan should be O(N), took {:?}",
+            t0.elapsed()
+        );
     }
 }

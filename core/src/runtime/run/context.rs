@@ -14,6 +14,13 @@ use crate::types::{Message, Role};
 
 use super::Run;
 
+/// Per-Run cached static instruction files read once from disk.
+pub(super) struct CachedDiskInstructions {
+    pub frozen_sections: Vec<(String, String)>,
+    /// Path-scoped `.agverse/rules/*.md` entries: `(name_lower, display_name, content)`.
+    pub scoped_rules: Vec<(String, String, String)>,
+}
+
 impl Run {
     // ── Context management ────────────────────────────────────────
 
@@ -39,7 +46,7 @@ impl Run {
             .collect()
     }
 
-    pub(super) fn refresh_context_segments(&mut self) {
+    pub(super) async fn refresh_context_segments(&mut self) {
         // ── Sync skill script tools to the Run's ToolRegistry ──────
         // Must run BEFORE tool catalog segment so new tools appear in the
         // catalog on the same turn they are registered.
@@ -54,10 +61,11 @@ impl Run {
         let env_str = Context::build_environment_string(cwd.as_deref(), None, None);
         self.context.set_environment(&env_str);
 
-        // Segment 4: TOOL CATALOG — use cached render when available, and always
-        // keep serialized tool definitions token count up to date for budgeting.
-        let tool_defs = self.registry.tool_definitions();
-        self.context.set_tool_definitions_tokens(&tool_defs);
+        // Segment 4: TOOL CATALOG — use cached definitions + precomputed token
+        // estimate so we never re-serialize 50+ schemas to JSON every turn.
+        let (tool_defs, tool_defs_tokens) = self.registry.tool_definitions_with_tokens();
+        self.context
+            .set_tool_definitions_tokens_precomputed(tool_defs_tokens);
         if let Some((_, ref cached)) = self.tool_catalog_cache {
             self.context.set_tool_catalog(cached);
         } else {
@@ -91,62 +99,43 @@ impl Run {
                     }
                 }
 
-                // Layered instructions:
-                // - Frozen system prefix (`project_instructions`):
-                //     Memory Mode, Core Memory, ~/.agverse/agverse.md (+ .local.md),
-                //     {cwd}/agverse.md (or AGENTS.md), {cwd}/agverse.local.md,
-                //     and static "global" / "default" `.agverse/rules/*.md`.
-                // - Dynamic per-turn (`active_memory`):
-                //     path-matched `.agverse/rules/*.md` and recall gate hits.
-
-                // 1. Global (cross-project — NOT the active project; slow-changing → frozen)
-                let global_path = crate::paths::get_global_agverse_md_path();
-                if let Ok(content) = std::fs::read_to_string(&global_path) {
-                    let injected = crate::memory::agverse_md::prepare_for_injection(
-                        &content,
-                        &crate::memory::agverse_md::InjectOptions::default(),
-                    );
-                    if !injected.is_empty() {
-                        frozen_sections
-                            .push(("Global Memory (cross-project)".to_string(), injected));
-                    }
+                // Load static disk instruction files (`agverse.md`, `AGENTS.md`,
+                // `.agverse/rules/*.md`) ONCE per Run off the Tokio worker thread.
+                if self.cached_disk_instructions.is_none() {
+                    let cwd_clone = cwd.clone();
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        load_disk_instructions(cwd_clone.as_deref())
+                    })
+                    .await
+                    .unwrap_or(CachedDiskInstructions {
+                        frozen_sections: Vec::new(),
+                        scoped_rules: Vec::new(),
+                    });
+                    self.cached_disk_instructions = Some(loaded);
                 }
 
-                let mut global_local_path = global_path.clone();
-                global_local_path.set_file_name("agverse.local.md");
-                if let Ok(content) = std::fs::read_to_string(&global_local_path) {
-                    let injected = crate::memory::agverse_md::prepare_for_injection(
-                        &content,
-                        &crate::memory::agverse_md::InjectOptions {
-                            budget_chars: 1_500,
-                            pending_inject_max: 0,
-                        },
-                    );
-                    if !injected.is_empty() {
-                        frozen_sections.push((
-                            "Global User Preferences (cross-project)".to_string(),
-                            injected,
-                        ));
+                if let Some(ref disk) = self.cached_disk_instructions {
+                    frozen_sections.extend(disk.frozen_sections.iter().cloned());
+
+                    // Only scan recent conversation text if path-scoped rules actually exist.
+                    if !disk.scoped_rules.is_empty() {
+                        let conversation_text = self
+                            .context
+                            .raw_messages()
+                            .iter()
+                            .rev()
+                            .take(5)
+                            .filter_map(|m| m.content.as_deref())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .to_lowercase();
+                        for (name_lower, display_name, content) in &disk.scoped_rules {
+                            if conversation_text.contains(name_lower.as_str()) {
+                                dynamic_instructions
+                                    .push((format!("Rule: {display_name}"), content.clone()));
+                            }
+                        }
                     }
-                }
-
-                // Extract recent conversation text to match path-scoped rules
-                let conversation_text = self
-                    .context
-                    .raw_messages()
-                    .iter()
-                    .rev()
-                    .take(5)
-                    .filter_map(|m| m.content.as_deref())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .to_lowercase();
-
-                if let Some(ref dir) = cwd {
-                    let (frozen_project, scoped_rules) =
-                        partition_cwd_instructions(dir, &conversation_text);
-                    frozen_sections.extend(frozen_project);
-                    dynamic_instructions.extend(scoped_rules);
                 }
 
                 if !dynamic_instructions.is_empty() {
@@ -161,10 +150,12 @@ impl Run {
                     .iter()
                     .rev()
                     .find(|m| m.role == Role::User)
-                    .and_then(|m| m.content.as_deref());
+                    .and_then(|m| m.content.as_deref())
+                    .map(str::to_string);
 
-                let intent = intent_for_mode(route_recall_intent(last_user), mode);
-                self.apply_recall_intent(&mut mem_str, last_user, intent);
+                let intent = intent_for_mode(route_recall_intent(last_user.as_deref()), mode);
+                self.apply_recall_intent(&mut mem_str, last_user.as_deref(), intent)
+                    .await;
             }
 
             self.context
@@ -301,8 +292,10 @@ impl Run {
     }
 
     /// Apply memory-router recall intent to the active memory string.
-    fn apply_recall_intent(
-        &self,
+    /// Caches results per user query across tool-calling turns and offloads
+    /// ONNX `embed_single` + SQLite search off Tokio async worker threads.
+    async fn apply_recall_intent(
+        &mut self,
         mem_str: &mut String,
         last_user: Option<&str>,
         intent: RecallIntent,
@@ -317,118 +310,179 @@ impl Run {
                 let Some(query) = last_user else {
                     return;
                 };
-                let Some(ref mem_arc) = self.brain.memory else {
-                    mem_str.push_str(RECALL_HINT);
-                    mem_str.push('\n');
+                if let Some((ref cached_q, ref cached_block)) = self.cached_recall
+                    && cached_q == query
+                {
+                    mem_str.push_str(cached_block);
                     return;
-                };
-
-                let model = mem_arc
-                    .try_lock_for(Duration::from_secs(1))
-                    .and_then(|m| m.embedding_model().cloned());
-                let embedding: Option<Vec<f32>> =
-                    model.and_then(|model| model.embed_single(query).ok());
-
-                let Some(guard) = mem_arc.try_lock_for(Duration::from_secs(1)) else {
-                    mem_str.push_str(RECALL_HINT);
-                    mem_str.push('\n');
-                    return;
-                };
-
-                let Some(ref sid) = self.session_id else {
-                    mem_str.push_str(RECALL_HINT);
-                    mem_str.push('\n');
-                    return;
-                };
-                let results = if let Some(ref emb) = embedding {
-                    guard
-                        .search_conversation_for_session_precomputed(sid, emb, query, 3)
-                        .unwrap_or_else(|_| {
-                            guard
-                                .search_conversation_for_session_keyword(sid, query, 3)
-                                .unwrap_or_default()
-                        })
-                } else {
-                    guard
-                        .search_conversation_for_session_keyword(sid, query, 3)
-                        .unwrap_or_default()
-                };
-
-                let formatted = format_recall_results(&results, 1200);
-                if formatted.is_empty() {
-                    mem_str.push_str(RECALL_HINT);
-                } else {
-                    mem_str.push_str(&formatted);
                 }
-                mem_str.push('\n');
+
+                let Some(mem_arc) = self.brain.memory.clone() else {
+                    mem_str.push_str(RECALL_HINT);
+                    mem_str.push('\n');
+                    return;
+                };
+                let Some(sid) = self.session_id.clone() else {
+                    mem_str.push_str(RECALL_HINT);
+                    mem_str.push('\n');
+                    return;
+                };
+
+                let query_owned = query.to_string();
+                let formatted_block = tokio::task::spawn_blocking(move || {
+                    let model = mem_arc
+                        .try_lock_for(Duration::from_secs(1))
+                        .and_then(|m| m.embedding_model().cloned());
+                    let embedding: Option<Vec<f32>> =
+                        model.and_then(|model| model.embed_single(&query_owned).ok());
+
+                    let Some(guard) = mem_arc.try_lock_for(Duration::from_secs(1)) else {
+                        return format!("{RECALL_HINT}\n");
+                    };
+                    let results = if let Some(ref emb) = embedding {
+                        guard
+                            .search_conversation_for_session_precomputed(&sid, emb, &query_owned, 3)
+                            .unwrap_or_else(|_| {
+                                guard
+                                    .search_conversation_for_session_keyword(&sid, &query_owned, 3)
+                                    .unwrap_or_default()
+                            })
+                    } else {
+                        guard
+                            .search_conversation_for_session_keyword(&sid, &query_owned, 3)
+                            .unwrap_or_default()
+                    };
+
+                    let formatted = format_recall_results(&results, 1200);
+                    if formatted.is_empty() {
+                        format!("{RECALL_HINT}\n")
+                    } else {
+                        format!("{formatted}\n")
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| format!("{RECALL_HINT}\n"));
+
+                mem_str.push_str(&formatted_block);
+                self.cached_recall = Some((query.to_string(), formatted_block));
             }
         }
     }
 }
 
-fn partition_cwd_instructions(
-    dir: &str,
-    conversation_text: &str,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
-    let mut frozen = Vec::new();
-    let mut dynamic = Vec::new();
+fn load_disk_instructions(cwd: Option<&str>) -> CachedDiskInstructions {
+    let mut frozen_sections = Vec::new();
+    let mut scoped_rules = Vec::new();
 
-    // Project root (active repo for this Working Directory)
-    for name in &["agverse.md", "AGENTS.md"] {
-        let path = std::path::Path::new(dir).join(name);
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            let injected = if *name == "agverse.md" {
-                crate::memory::agverse_md::prepare_for_injection(
-                    &content,
-                    &crate::memory::agverse_md::InjectOptions {
-                        budget_chars: 12_000,
-                        pending_inject_max: 0,
-                    },
-                )
-            } else {
-                content.trim().to_string()
-            };
-            if !injected.is_empty() {
-                frozen.push((format!("Project Instructions (cwd: {name})"), injected));
+    // 1. Global (cross-project — NOT the active project; slow-changing → frozen)
+    let global_path = crate::paths::get_global_agverse_md_path();
+    if let Ok(content) = std::fs::read_to_string(&global_path) {
+        let injected = crate::memory::agverse_md::prepare_for_injection(
+            &content,
+            &crate::memory::agverse_md::InjectOptions::default(),
+        );
+        if !injected.is_empty() {
+            frozen_sections.push(("Global Memory (cross-project)".to_string(), injected));
+        }
+    }
+
+    let mut global_local_path = global_path;
+    global_local_path.set_file_name("agverse.local.md");
+    if let Ok(content) = std::fs::read_to_string(&global_local_path) {
+        let injected = crate::memory::agverse_md::prepare_for_injection(
+            &content,
+            &crate::memory::agverse_md::InjectOptions {
+                budget_chars: 1_500,
+                pending_inject_max: 0,
+            },
+        );
+        if !injected.is_empty() {
+            frozen_sections.push((
+                "Global User Preferences (cross-project)".to_string(),
+                injected,
+            ));
+        }
+    }
+
+    // 2. Project root + rules directory
+    if let Some(dir) = cwd {
+        for name in &["agverse.md", "AGENTS.md"] {
+            let path = std::path::Path::new(dir).join(name);
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let injected = if *name == "agverse.md" {
+                    crate::memory::agverse_md::prepare_for_injection(
+                        &content,
+                        &crate::memory::agverse_md::InjectOptions {
+                            budget_chars: 12_000,
+                            pending_inject_max: 0,
+                        },
+                    )
+                } else {
+                    content.trim().to_string()
+                };
+                if !injected.is_empty() {
+                    frozen_sections.push((format!("Project Instructions (cwd: {name})"), injected));
+                }
+                break;
             }
-            break;
         }
-    }
 
-    // Local (personal, gitignored)
-    let local_path = std::path::Path::new(dir).join("agverse.local.md");
-    if let Ok(content) = std::fs::read_to_string(&local_path) {
-        let trimmed = content.trim();
-        if !trimmed.is_empty() {
-            frozen.push(("Project Local (cwd)".to_string(), trimmed.to_string()));
+        let local_path = std::path::Path::new(dir).join("agverse.local.md");
+        if let Ok(content) = std::fs::read_to_string(&local_path) {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                frozen_sections.push(("Project Local (cwd)".to_string(), trimmed.to_string()));
+            }
         }
-    }
 
-    // Rules directory (.agverse/rules/*.md): static global/default -> frozen prefix;
-    // path-scoped -> dynamic per-turn active_memory.
-    let rules_dir = std::path::Path::new(dir).join(".agverse/rules");
-    if rules_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&rules_dir) {
-            let mut rule_files: Vec<_> = entries
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-                .collect();
-            rule_files.sort_by_key(|e| e.path());
-            for entry in rule_files {
-                if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                    let path = entry.path();
-                    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rule");
-                    let name_lower = name.to_lowercase();
-                    if name_lower == "global" || name_lower == "default" {
-                        frozen.push((format!("Rule: {name}"), content));
-                    } else if conversation_text.contains(&name_lower) {
-                        dynamic.push((format!("Rule: {name}"), content));
+        let rules_dir = std::path::Path::new(dir).join(".agverse/rules");
+        if rules_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&rules_dir) {
+                let mut rule_files: Vec<_> = entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
+                    .collect();
+                rule_files.sort_by_key(|e| e.path());
+                for entry in rule_files {
+                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                        let path = entry.path();
+                        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rule");
+                        let name_lower = name.to_lowercase();
+                        if name_lower == "global" || name_lower == "default" {
+                            frozen_sections.push((format!("Rule: {name}"), content));
+                        } else {
+                            scoped_rules.push((name_lower, name.to_string(), content));
+                        }
                     }
                 }
             }
         }
     }
 
+    CachedDiskInstructions {
+        frozen_sections,
+        scoped_rules,
+    }
+}
+
+#[cfg(test)]
+fn partition_cwd_instructions(
+    dir: &str,
+    conversation_text: &str,
+) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    let loaded = load_disk_instructions(Some(dir));
+    let mut frozen = Vec::new();
+    for (k, v) in loaded.frozen_sections {
+        if !k.starts_with("Global ") {
+            frozen.push((k, v));
+        }
+    }
+    let mut dynamic = Vec::new();
+    for (name_lower, display_name, content) in loaded.scoped_rules {
+        if conversation_text.contains(&name_lower) {
+            dynamic.push((format!("Rule: {display_name}"), content));
+        }
+    }
     (frozen, dynamic)
 }
 

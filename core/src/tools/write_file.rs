@@ -40,7 +40,8 @@ impl Tool for WriteFileTool {
 
         let content = args["content"]
             .as_str()
-            .context("missing required parameter 'content'")?;
+            .context("missing required parameter 'content'")?
+            .to_string();
 
         let session_id = args.get("_session_id").and_then(|v| v.as_str());
         let prompt_id = args.get("_prompt_id").and_then(|v| v.as_str());
@@ -48,24 +49,35 @@ impl Tool for WriteFileTool {
         let resolved_path =
             crate::paths::resolve_tool_path(path, session_id, prompt_id, working_dir);
         let resolved_path_str = resolved_path.to_string_lossy().to_string();
+        let byte_len = content.len();
 
-        if let Some(parent) = resolved_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent).await.with_context(|| {
-                    format!("failed to create parent dirs for: {resolved_path_str}")
-                })?;
+        // Single blocking-pool hop: attempt write directly and create parent
+        // directories only when missing (common case skips redundant dir stats).
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            match std::fs::write(&resolved_path, &content) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if let Some(parent) = resolved_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent).with_context(|| {
+                            format!("failed to create parent dirs for: {resolved_path_str}")
+                        })?;
+                    }
+                    std::fs::write(&resolved_path, &content)
+                        .with_context(|| format!("failed to write file: {resolved_path_str}"))?;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("failed to write file: {resolved_path_str}"));
+                }
             }
-        }
-
-        tokio::fs::write(&resolved_path, content)
-            .await
-            .with_context(|| format!("failed to write file: {resolved_path_str}"))?;
-
-        Ok(format!(
-            "Successfully wrote {} bytes to {}",
-            content.len(),
-            resolved_path_str
-        ))
+            Ok(format!(
+                "Successfully wrote {} bytes to {}",
+                byte_len, resolved_path_str
+            ))
+        })
+        .await?
     }
 }
 

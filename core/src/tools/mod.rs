@@ -83,6 +83,13 @@ pub trait Tool: Send + Sync {
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
         None
     }
+
+    /// Whether this tool uses `on_update` / `event_sender` in `execute_with_stream`.
+    /// Non-streaming tools (the vast majority: read_file, grep, glob, edit, MCP, etc.)
+    /// take a zero-channel fast path in `ToolOrchestrator`.
+    fn supports_streaming(&self) -> bool {
+        false
+    }
 }
 
 /// Sanitize a tool name for the OpenAI-compatible `function.name` field.
@@ -114,6 +121,13 @@ pub struct ToolRegistry {
     /// names; tool calls coming back from the API carry the sanitized name
     /// and need to be routed to the correct internal tool.
     api_name_to_internal: HashMap<String, String>,
+    /// Cached canonicalized & sorted `ToolDefinition`s plus precomputed rough
+    /// token overhead, invalidated on `register`/`remove_all`.
+    cached_definitions: Mutex<Option<(Arc<Vec<ToolDefinition>>, usize)>>,
+    /// Cached `registry_fingerprint()`, invalidated on `register`/`remove_all`.
+    cached_fingerprint: Mutex<Option<String>>,
+    /// Compiled JSON Schema validators keyed by internal tool name (invalidated on mutation).
+    cached_validators: Mutex<HashMap<String, Arc<jsonschema::Validator>>>,
 }
 
 impl Default for ToolRegistry {
@@ -127,7 +141,16 @@ impl ToolRegistry {
         Self {
             tools: HashMap::new(),
             api_name_to_internal: HashMap::new(),
+            cached_definitions: Mutex::new(None),
+            cached_fingerprint: Mutex::new(None),
+            cached_validators: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn invalidate_caches(&self) {
+        *self.cached_definitions.lock() = None;
+        *self.cached_fingerprint.lock() = None;
+        self.cached_validators.lock().clear();
     }
 
     pub fn with_defaults() -> Self {
@@ -151,6 +174,7 @@ impl ToolRegistry {
         let api_name = tool.api_name();
         self.tools.insert(internal_name.clone(), tool);
         self.api_name_to_internal.insert(api_name, internal_name);
+        self.invalidate_caches();
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -170,18 +194,32 @@ impl ToolRegistry {
         None
     }
 
-    /// Returns a fingerprint of the current registry contents.
-    /// Compares tool names and their parameter schemas so callers can skip
-    /// catalog rendering when nothing changed.
+    /// Returns a fingerprint of the current registry contents (cached across turns).
     pub fn registry_fingerprint(&self) -> String {
+        let mut cache = self.cached_fingerprint.lock();
+        if let Some(ref fp) = *cache {
+            return fp.clone();
+        }
         let mut names: Vec<&str> = self.tools.keys().map(|s| s.as_str()).collect();
         names.sort_unstable();
-        // Simple fingerprint: concat all tool names — sufficient because tool
-        // names form a namespace and parameter schemas are stable per name.
-        names.join("|")
+        let fp = names.join("|");
+        *cache = Some(fp.clone());
+        fp
     }
 
-    pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
+    /// Zero-copy cached access to canonicalized, sorted tool definitions.
+    /// Rebuilt only when tools are registered or removed.
+    pub fn tool_definitions_arc(&self) -> Arc<Vec<ToolDefinition>> {
+        self.tool_definitions_with_tokens().0
+    }
+
+    /// Cached `(definitions, serialized_token_estimate)` so callers avoid
+    /// re-serializing 50+ tool schemas to JSON on every turn.
+    pub fn tool_definitions_with_tokens(&self) -> (Arc<Vec<ToolDefinition>>, usize) {
+        let mut cache = self.cached_definitions.lock();
+        if let Some((ref defs, tokens)) = *cache {
+            return (defs.clone(), tokens);
+        }
         let mut defs: Vec<_> = self
             .tools
             .values()
@@ -195,17 +233,45 @@ impl ToolRegistry {
             })
             .collect();
         defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
-        defs
+        let tokens = if defs.is_empty() {
+            0
+        } else {
+            serde_json::to_string(&defs)
+                .map(|s| crate::context::rough_token_count(&s))
+                .unwrap_or(0)
+        };
+        let arc = Arc::new(defs);
+        *cache = Some((arc.clone(), tokens));
+        (arc, tokens)
+    }
+
+    pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
+        (*self.tool_definitions_arc()).clone()
     }
 
     pub fn validate_args(&self, name: &str, args: &Value) -> Result<()> {
         let tool = self
             .get(name)
             .with_context(|| format!("tool '{name}' not found"))?;
+        let internal_name = tool.name();
 
-        let schema = tool.parameters_schema();
-        let validator =
-            jsonschema::validator_for(&schema).context("failed to create JSON schema validator")?;
+        let validator = {
+            let cached = self.cached_validators.lock().get(internal_name).cloned();
+            match cached {
+                Some(v) => v,
+                None => {
+                    let schema = tool.parameters_schema();
+                    let compiled = Arc::new(
+                        jsonschema::validator_for(&schema)
+                            .context("failed to create JSON schema validator")?,
+                    );
+                    self.cached_validators
+                        .lock()
+                        .insert(internal_name.to_string(), compiled.clone());
+                    compiled
+                }
+            }
+        };
 
         if let Err(e) = validator.validate(args) {
             anyhow::bail!("validation failed for tool '{name}': {e}");
@@ -333,6 +399,7 @@ impl ToolRegistry {
                 self.tools.remove(&internal);
             }
         }
+        self.invalidate_caches();
     }
 }
 
@@ -475,5 +542,20 @@ mod tests {
         );
         let out = registry.call_one(&call, None, None).await;
         assert_eq!(out, "ok-sanitized");
+    }
+
+    #[test]
+    fn tool_definitions_arc_is_cached_and_invalidated_on_mutation() {
+        let mut registry = ToolRegistry::with_defaults();
+        let (defs1, tok1) = registry.tool_definitions_with_tokens();
+        let (defs2, tok2) = registry.tool_definitions_with_tokens();
+        assert!(Arc::ptr_eq(&defs1, &defs2), "repeated reads must hit cache");
+        assert_eq!(tok1, tok2);
+        assert!(tok1 > 0);
+
+        registry.remove_all(&["glob"]);
+        let (defs3, tok3) = registry.tool_definitions_with_tokens();
+        assert!(!Arc::ptr_eq(&defs1, &defs3), "mutation must invalidate cache");
+        assert!(tok3 < tok1);
     }
 }

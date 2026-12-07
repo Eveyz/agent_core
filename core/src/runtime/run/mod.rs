@@ -53,6 +53,7 @@ use crate::config::ModelConfig;
 use crate::context::ContextEngine as Context;
 use crate::context::ContextUsageSnapshot;
 use crate::context_processor::ContextProcessor;
+use crate::runtime::guard::LoopGuard;
 use crate::error_recovery::{RecoveryContext, RecoveryEngine};
 use crate::hooks::HookRegistry;
 use crate::mode::AgentMode;
@@ -185,6 +186,18 @@ pub struct Run {
 
     /// Deterministic file touch ledger for RollingSummary (PLAN-0016).
     file_ledger: crate::runtime::FileLedger,
+
+    /// Incremental O(1)-per-tool-call loop detector for the active user turn.
+    /// Reset whenever a new `Role::User` message is appended.
+    loop_guard: LoopGuard,
+
+    /// Per-Run cache of static disk instruction files (`agverse.md`, `AGENTS.md`,
+    /// `.agverse/rules/*.md`) so multi-turn tool loops don't hit disk every turn.
+    cached_disk_instructions: Option<context::CachedDiskInstructions>,
+
+    /// Per-Run cache of the latest `AutoInject` memory recall `(query, formatted_block)`
+    /// so repeated tool turns under the same user message skip ONNX inference + SQLite search.
+    cached_recall: Option<(String, String)>,
 
     /// Last stable prefix fingerprint — used to detect drift across turns.
     /// Initialized lazily on Turn 0 after `refresh_context_segments()` loads
@@ -488,6 +501,9 @@ impl Run {
             goal_continue_nudges: 0,
             execution: ExecutionState::new(),
             file_ledger,
+            loop_guard: LoopGuard::new(),
+            cached_disk_instructions: None,
+            cached_recall: None,
         })
     }
 
@@ -522,6 +538,9 @@ impl Run {
     /// compactable model window. Compaction must never call this — it only
     /// mutates `context.messages` in place.
     pub(crate) fn append_conversation(&mut self, msg: Message) {
+        if msg.role == crate::types::Role::User {
+            self.loop_guard = LoopGuard::new();
+        }
         self.full_transcript.push(msg.clone());
         self.context.add(msg);
     }

@@ -286,19 +286,49 @@ fn records_stagnantly_equal(a: &LoopCallRecord, b: &LoopCallRecord) -> bool {
         && ((a.is_error && b.is_error) || (!a.is_error && !b.is_error && a.output_hash == b.output_hash))
 }
 
-fn canonicalize_value(val: &Value) -> Value {
+/// Streamingly hash a JSON `Value` in canonical (sorted-key) order without
+/// deep-cloning the `Value` tree or allocating an intermediate JSON `String`.
+fn hash_value_canonical<H: Hasher>(val: &Value, state: &mut H) {
     match val {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            let mut out = serde_json::Map::new();
-            for k in keys {
-                out.insert(k.clone(), canonicalize_value(&map[k]));
-            }
-            Value::Object(out)
+        Value::Null => 0u8.hash(state),
+        Value::Bool(b) => {
+            1u8.hash(state);
+            b.hash(state);
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_value).collect()),
-        other => other.clone(),
+        Value::Number(n) => {
+            2u8.hash(state);
+            if let Some(i) = n.as_i64() {
+                0u8.hash(state);
+                i.hash(state);
+            } else if let Some(u) = n.as_u64() {
+                1u8.hash(state);
+                u.hash(state);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(state);
+                f.to_bits().hash(state);
+            }
+        }
+        Value::String(s) => {
+            3u8.hash(state);
+            s.hash(state);
+        }
+        Value::Array(arr) => {
+            4u8.hash(state);
+            arr.len().hash(state);
+            for item in arr {
+                hash_value_canonical(item, state);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(state);
+            map.len().hash(state);
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for k in keys {
+                k.hash(state);
+                hash_value_canonical(&map[k], state);
+            }
+        }
     }
 }
 
@@ -306,9 +336,7 @@ fn canonical_args_hash(args_json: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     match serde_json::from_str::<Value>(args_json) {
         Ok(val) => {
-            let canonical = canonicalize_value(&val);
-            let serialized = serde_json::to_string(&canonical).unwrap_or_default();
-            serialized.hash(&mut hasher);
+            hash_value_canonical(&val, &mut hasher);
         }
         Err(_) => {
             args_json.trim().hash(&mut hasher);

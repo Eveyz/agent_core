@@ -14,7 +14,14 @@ mod error;
 mod html;
 
 use error::{format_http_error, format_http_status, is_image_content_type, upgrade_to_https};
-use html::{build_browser_headers, check_robots, extract_meta, extract_og_image, extract_readable};
+use html::{
+    RobotsCache, build_browser_headers, check_robots_cached, extract_meta, extract_og_image,
+    extract_readable,
+};
+
+/// Hard cap on downloaded HTTP response body bytes (5 MB) so binary or runaway
+/// responses never consume unbounded RAM before HTML extraction.
+const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 
 /// Resolve the page's Open Graph / Twitter card image to an absolute URL.
 /// Extraction panics (e.g. from malformed HTML) are swallowed so callers
@@ -166,34 +173,36 @@ impl DomainRateLimiter {
         Ok(parsed.host_str().unwrap_or("unknown").to_string())
     }
 
-    /// Waits if needed to satisfy the per-domain rate limit, then
-    /// updates the last-access time. Returns the actual delay waited.
+    /// Waits if needed to satisfy the per-domain rate limit, atomically reserving
+    /// the next allowed slot to prevent concurrent same-domain TOCTOU bursts.
     async fn wait(&self, url_str: &str) -> Option<Duration> {
         let host = Self::extract_host(url_str).ok()?;
 
         let required_delay = {
-            let map = self.last_access.lock().unwrap();
-            if let Some(last) = map.get(&host) {
+            let mut map = self.last_access.lock().unwrap();
+            let now = Instant::now();
+            if map.len() > 256 {
+                map.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+            }
+            if let Some(last) = map.get(&host).copied() {
                 let required = self.random_delay();
-                let elapsed = last.elapsed();
-                if elapsed < required {
-                    Some(required - elapsed)
+                let next_allowed = last + required;
+                if next_allowed > now {
+                    let wait = next_allowed - now;
+                    map.insert(host, next_allowed);
+                    Some(wait)
                 } else {
+                    map.insert(host, now);
                     None
                 }
             } else {
+                map.insert(host, now);
                 None
             }
         };
 
         if let Some(d) = required_delay {
             tokio::time::sleep(d).await;
-        }
-
-        // Record access time
-        {
-            let mut map = self.last_access.lock().unwrap();
-            map.insert(host, Instant::now());
         }
 
         required_delay
@@ -209,19 +218,32 @@ impl DomainRateLimiter {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// WebFetchTool — now with state: cookie jar + rate limiter + redirect
-// tracking.
+// WebFetchTool — persistent HTTP/2 client + cookie jar + robots.txt TTL
+// cache + rate limiter + off-thread HTML/Markdown extraction.
 // ─────────────────────────────────────────────────────────────────────
 
 pub struct WebFetchTool {
-    cookie_store: Arc<Jar>,
+    client: reqwest::Client,
+    robots_cache: RobotsCache,
     rate_limiter: DomainRateLimiter,
 }
 
 impl WebFetchTool {
     pub fn new() -> Self {
+        let cookie_store = Arc::new(Jar::default());
+        let client = reqwest::Client::builder()
+            .cookie_provider(cookie_store)
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .gzip(true)
+            .brotli(true)
+            .redirect(reqwest::redirect::Policy::limited(8))
+            .build()
+            .expect("failed to build shared webfetch HTTP client");
+
         Self {
-            cookie_store: Arc::new(Jar::default()),
+            client,
+            robots_cache: RobotsCache::new(),
             rate_limiter: DomainRateLimiter::new(2.0, 5.0),
         }
     }
@@ -277,27 +299,27 @@ Use when you need to retrieve and analyze web content."
         // ── Pick a weighted random UA + Client Hints ────────────────
         let profile = pick_ua_profile();
 
-        // ── Build browser-like headers ──────────────────────────────
-        let headers = build_browser_headers(profile, &url_to_fetch);
+        // ── Build per-request browser-like headers (reusing shared TLS/HTTP2 pool) ─
+        let mut headers = build_browser_headers(profile, &url_to_fetch);
+        if let Ok(ua_val) = reqwest::header::HeaderValue::from_str(profile.ua) {
+            headers.insert(reqwest::header::USER_AGENT, ua_val);
+        }
 
-        let client = reqwest::Client::builder()
-            .user_agent(profile.ua)
-            .default_headers(headers)
-            .cookie_provider(self.cookie_store.clone())
-            .timeout(std::time::Duration::from_secs_f64(timeout_secs))
-            .gzip(true)
-            .brotli(true)
-            .redirect(reqwest::redirect::Policy::limited(8))
-            .build()
-            .context("failed to create HTTP client")?;
-
-        // ── Robots.txt check ────────────────────────────────────────
+        // ── Robots.txt check (cached per-origin for 10 minutes) ─────
         if let Ok(parsed_url) = url::Url::parse(&url_to_fetch) {
-            check_robots(&client, &parsed_url, &url_to_fetch).await?;
+            check_robots_cached(&self.client, &self.robots_cache, &parsed_url, &url_to_fetch)
+                .await?;
         }
 
         // ── Fetch with redirect chain tracking ──────────────────────
-        let response = match client.get(&url_to_fetch).send().await {
+        let mut response = match self
+            .client
+            .get(&url_to_fetch)
+            .headers(headers)
+            .timeout(std::time::Duration::from_secs_f64(timeout_secs))
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(e) => return Ok(format_http_error(&url_to_fetch, rate_delay, &e)),
         };
@@ -321,30 +343,7 @@ Use when you need to retrieve and analyze web content."
             ));
         }
 
-        let bytes = match response.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                return Ok(format!(
-                    "Failed to read response body from {final_url}: {e}\n\n\
-                     The request succeeded (status {status_code}) but the response body \
-                     could not be retrieved."
-                ));
-            }
-        };
-
-        let body = if bytes.starts_with(&[0x1f, 0x8b]) {
-            use std::io::Read;
-            let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
-            let mut decoded = Vec::new();
-            if decoder.read_to_end(&mut decoded).is_ok() {
-                String::from_utf8_lossy(&decoded).to_string()
-            } else {
-                String::from_utf8_lossy(&bytes).to_string()
-            }
-        } else {
-            String::from_utf8_lossy(&bytes).to_string()
-        };
-
+        // Reject image responses BEFORE downloading the body.
         if is_image_content_type(&content_type) {
             return Ok(format!(
                 "Fetched URL: {final_url}\nContent-Type: {content_type}\nStatus: {status_code}\n\n\
@@ -353,21 +352,68 @@ Use when you need to retrieve and analyze web content."
             ));
         }
 
-        // ── Content extraction pipeline ─────────────────────────────
-        // 1. Extract meta tags (title, description, og:tags) from raw HTML
-        // 2. Readability: extract main article content from noisy HTML
-        // 3. htmd: convert clean HTML to Markdown (token-efficient)
-        //
-        // Wrap in catch_unwind: untrusted HTML has historically panicked
-        // this path (UTF-8 mid-char slices, parser bugs). A tool error is
-        // preferable to aborting the Tokio worker.
-        let (meta, extracted) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let meta = extract_meta(&body);
-            let readable = extract_readable(&body, &final_url);
-            (meta, readable)
-        })) {
-            Ok(pair) => pair,
-            Err(_) => {
+        // Stream response body with a hard byte cap so huge pages never blow memory.
+        let cap_hint = response
+            .content_length()
+            .map(|l| (l as usize).min(MAX_RESPONSE_BYTES))
+            .unwrap_or(64 * 1024);
+        let mut bytes = Vec::with_capacity(cap_hint);
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = MAX_RESPONSE_BYTES.saturating_sub(bytes.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    bytes.extend_from_slice(&chunk[..take]);
+                    if bytes.len() >= MAX_RESPONSE_BYTES {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return Ok(format!(
+                        "Failed to read response body from {final_url}: {e}\n\n\
+                         The request succeeded (status {status_code}) but the response body \
+                         could not be retrieved."
+                    ));
+                }
+            }
+        }
+
+        // ── Offload CPU-heavy decompression + Readability + htmd off Tokio workers ─
+        // Wrapped in catch_unwind inside the blocking thread so parser bugs on
+        // malformed HTML can never crash or stall async worker threads.
+        let final_url_for_extract = final_url.clone();
+        let extraction = tokio::task::spawn_blocking(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let body = if bytes.starts_with(&[0x1f, 0x8b]) {
+                    use std::io::Read;
+                    let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+                    let mut decoded = Vec::new();
+                    let mut limited = decoder.by_ref().take(MAX_RESPONSE_BYTES as u64);
+                    if limited.read_to_end(&mut decoded).is_ok() {
+                        String::from_utf8_lossy(&decoded).into_owned()
+                    } else {
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                } else {
+                    match String::from_utf8(bytes) {
+                        Ok(s) => s,
+                        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                    }
+                };
+                let meta = extract_meta(&body);
+                let readable = extract_readable(&body, &final_url_for_extract);
+                (meta, readable)
+            }))
+        })
+        .await;
+
+        let (meta, extracted) = match extraction {
+            Ok(Ok(pair)) => pair,
+            _ => {
                 tracing::error!(url = %final_url, "webfetch: content extraction panicked");
                 return Ok(format!(
                     "Fetched: {final_url}\nStatus: {status_code}\n\n\

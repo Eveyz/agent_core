@@ -32,10 +32,10 @@ impl McpChannel {
             .collect()
     }
 
-    /// Call a tool on this server.
+    /// Call a tool on this server without holding the global manager lock across I/O.
     pub async fn invoke(&self, tool_name: &str, args: &Value) -> Result<String> {
-        let mut mgr = self.manager.lock().await;
-        mgr.call_tool(&self.server, tool_name, args.clone()).await
+        McpClientManager::call_tool_concurrent(&self.manager, &self.server, tool_name, args.clone())
+            .await
     }
 
     /// Convert tool definitions to the format expected by LLM tool schema.

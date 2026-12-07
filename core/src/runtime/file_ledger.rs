@@ -57,16 +57,16 @@ impl FileLedger {
     }
 
     /// Update from a successful tool call's name + JSON arguments.
+    /// Guards on tool name BEFORE parsing JSON so non-file tools pay zero parse cost.
     pub fn observe_tool(&mut self, name: &str, arguments: &str) {
-        let path = extract_path_arg(arguments);
         match name {
             "read_file" => {
-                if let Some(p) = path {
+                if let Some(p) = extract_path_arg(arguments) {
                     self.record_read(p);
                 }
             }
             "write_file" | "edit" => {
-                if let Some(p) = path {
+                if let Some(p) = extract_path_arg(arguments) {
                     self.record_wrote(p);
                 }
             }

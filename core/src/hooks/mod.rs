@@ -77,12 +77,23 @@ impl HookRegistry {
     }
 
     pub fn fire_pre_tool_use(&self, tool_name: &str, input: &Value) -> PreToolResult {
+        if self.hooks.is_empty() {
+            return PreToolResult::Proceed(input.clone());
+        }
+        self.fire_pre_tool_use_owned(tool_name, input.clone())
+    }
+
+    /// Zero-clone variant when no pre-tool hooks are registered.
+    pub fn fire_pre_tool_use_owned(&self, tool_name: &str, input: Value) -> PreToolResult {
+        if self.hooks.is_empty() {
+            return PreToolResult::Proceed(input);
+        }
         let event = HookEvent::PreToolUse {
             tool_name: tool_name.to_string(),
             input: input.clone(),
         };
 
-        let mut current_input = input.clone();
+        let mut current_input = input;
 
         for hook in &self.hooks {
             if let Some(action) = hook.handle(&event) {
@@ -102,13 +113,29 @@ impl HookRegistry {
     }
 
     pub fn fire_post_tool_use(&self, tool_name: &str, input: &Value, output: &str) -> String {
+        if self.hooks.is_empty() {
+            return output.to_string();
+        }
+        self.fire_post_tool_use_owned(tool_name, input, output.to_string())
+    }
+
+    /// Zero-clone variant when no post-tool hooks are registered.
+    pub fn fire_post_tool_use_owned(
+        &self,
+        tool_name: &str,
+        input: &Value,
+        output: String,
+    ) -> String {
+        if self.hooks.is_empty() {
+            return output;
+        }
         let event = HookEvent::PostToolUse {
             tool_name: tool_name.to_string(),
             input: input.clone(),
-            output: output.to_string(),
+            output: output.clone(),
         };
 
-        let mut current_output = output.to_string();
+        let mut current_output = output;
 
         for hook in &self.hooks {
             if let Some(action) = hook.handle(&event) {
@@ -126,6 +153,9 @@ impl HookRegistry {
     }
 
     pub fn fire_session_start(&self, session_id: &str) {
+        if self.hooks.is_empty() {
+            return;
+        }
         let event = HookEvent::SessionStart {
             session_id: session_id.to_string(),
         };
@@ -135,6 +165,9 @@ impl HookRegistry {
     }
 
     pub fn fire_session_end(&self, session_id: &str) {
+        if self.hooks.is_empty() {
+            return;
+        }
         let event = HookEvent::SessionEnd {
             session_id: session_id.to_string(),
         };
@@ -145,6 +178,9 @@ impl HookRegistry {
 
     /// Fire all hooks for `TurnStart`.
     pub fn fire_turn_start(&self, turn_index: usize) {
+        if self.hooks.is_empty() {
+            return;
+        }
         let event = HookEvent::TurnStart { turn_index };
         for hook in &self.hooks {
             hook.handle(&event);
@@ -153,6 +189,9 @@ impl HookRegistry {
 
     /// Fire all hooks for `TurnEnd`.
     pub fn fire_turn_end(&self, turn_index: usize) {
+        if self.hooks.is_empty() {
+            return;
+        }
         let event = HookEvent::TurnEnd { turn_index };
         for hook in &self.hooks {
             hook.handle(&event);
@@ -162,6 +201,9 @@ impl HookRegistry {
     /// Fire all `BeforeModel` hooks. Returns `Some(preset_text)` if any hook
     /// requested the LLM call be skipped with a preset response.
     pub fn fire_before_model(&self, messages: &[Value]) -> Option<String> {
+        if self.hooks.is_empty() {
+            return None;
+        }
         let event = HookEvent::BeforeModel {
             messages: messages.to_vec(),
         };
@@ -177,6 +219,9 @@ impl HookRegistry {
 
     /// Fire all `AfterModel` hooks.
     pub fn fire_after_model(&self, text: &str, tool_call_count: usize) {
+        if self.hooks.is_empty() {
+            return;
+        }
         let event = HookEvent::AfterModel {
             text: text.to_string(),
             tool_call_count,

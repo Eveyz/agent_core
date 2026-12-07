@@ -33,6 +33,10 @@ pub(crate) struct SchedNode {
     pub mutations: Vec<ResourceKey>,
     /// Resources this call only *reads*. Reads never create edges.
     pub reads: Vec<ResourceKey>,
+    /// When true (e.g. a tool overriding `execution_mode() == Sequential` like `repl`),
+    /// this node acts as an ordering barrier against all preceding and succeeding nodes
+    /// without forcing unrelated read-only nodes before/after it to serialize.
+    pub sequential_barrier: bool,
 }
 
 /// A normalized handle on something a tool touches.
@@ -86,7 +90,10 @@ impl DepGraph {
         // go forward), so there is no cycle to detect here.
         for b in 1..n {
             for a in 0..b {
-                if shares_mutable_resource(&nodes[a], &nodes[b]) {
+                if nodes[a].sequential_barrier
+                    || nodes[b].sequential_barrier
+                    || shares_mutable_resource(&nodes[a], &nodes[b])
+                {
                     g.dependents[a].push(b);
                     g.indegree[b] += 1;
                 }
@@ -223,10 +230,17 @@ pub(crate) fn classify_resources_in_dir(
                 reads.push(ResourceKey::DirPrefix("/".to_string()));
             }
         }
-        // Bash mutates the working tree (conservatively) and is keyed by program.
+        // Bash: pure read-only inspection commands (no redirects/subshells/compounds)
+        // are classified as DirPrefix reads so they parallelize safely with `read_file`,
+        // `grep`, and `glob` while still serializing with `write_file`/`edit`/mutating shells.
         "shell" | "bash" => {
             if let Some(cmd) = command {
-                mutations.push(ResourceKey::BashProgram(leading_program(cmd)));
+                if is_pure_readonly_shell(cmd) {
+                    let prefix = dir_prefix_for_working_dir(working_dir);
+                    reads.push(ResourceKey::DirPrefix(prefix));
+                } else {
+                    mutations.push(ResourceKey::BashProgram(leading_program(cmd)));
+                }
             } else {
                 mutations.push(ResourceKey::BashProgram("(shell)".to_string()));
             }
@@ -324,6 +338,59 @@ fn leading_program(cmd: &str) -> String {
     first.rsplit('/').next().unwrap_or(first).to_string()
 }
 
+fn dir_prefix_for_working_dir(working_dir: Option<&str>) -> String {
+    if let Some(wd) = working_dir
+        && !wd.is_empty()
+    {
+        let norm = normalize_path(wd);
+        if norm == "/" || norm.is_empty() {
+            norm
+        } else {
+            format!("{norm}/")
+        }
+    } else {
+        "/".to_string()
+    }
+}
+
+/// True only for simple, non-compound read-only shell commands with no redirection
+/// or subshell substitution. Conservatively excludes `git` and anything with
+/// shell metacharacters (`>`, `<`, `|`, `;`, `&`, `$`, `` ` ``).
+fn is_pure_readonly_shell(cmd: &str) -> bool {
+    if cmd.contains("&&")
+        || cmd.contains("||")
+        || cmd.contains(';')
+        || cmd.contains('|')
+        || cmd.contains('>')
+        || cmd.contains('<')
+        || cmd.contains('$')
+        || cmd.contains('`')
+        || cmd.contains('\n')
+    {
+        return false;
+    }
+    let trimmed = cmd.trim();
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let prog = first.rsplit('/').next().unwrap_or(first);
+    matches!(
+        prog,
+        "ls" | "pwd"
+            | "cat"
+            | "head"
+            | "tail"
+            | "wc"
+            | "rg"
+            | "grep"
+            | "stat"
+            | "file"
+            | "which"
+            | "tree"
+            | "bat"
+            | "du"
+            | "df"
+    )
+}
+
 /// Extract the hostname from a URL-ish string.
 fn host_of(url: &str) -> String {
     url.trim_start_matches("https://")
@@ -348,6 +415,7 @@ mod tests {
                 args: serde_json::json!({"path": "a.rs"}),
                 mutations: vec![],
                 reads: vec![ResourceKey::Path("a.rs".into())],
+                sequential_barrier: false,
             },
             SchedNode {
                 idx: 1,
@@ -356,6 +424,7 @@ mod tests {
                 args: serde_json::json!({"path": "b.rs"}),
                 mutations: vec![],
                 reads: vec![ResourceKey::Path("b.rs".into())],
+                sequential_barrier: false,
             },
         ];
         let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
@@ -372,6 +441,7 @@ mod tests {
                 args: serde_json::json!({"path": "a.rs"}),
                 mutations: vec![ResourceKey::Path("a.rs".into())],
                 reads: vec![],
+                sequential_barrier: false,
             },
             SchedNode {
                 idx: 1,
@@ -380,6 +450,7 @@ mod tests {
                 args: serde_json::json!({"path": "a.rs"}),
                 mutations: vec![],
                 reads: vec![ResourceKey::Path("a.rs".into())],
+                sequential_barrier: false,
             },
         ];
         let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
@@ -397,6 +468,7 @@ mod tests {
                 args: serde_json::json!({"path": format!("f{i}")}),
                 mutations: vec![],
                 reads: vec![ResourceKey::Path(format!("f{i}"))],
+                sequential_barrier: false,
             })
             .collect();
         let g = DepGraph::build(&nodes, ToolExecutionMode::Sequential);
@@ -447,6 +519,7 @@ mod tests {
             args,
             mutations,
             reads,
+            sequential_barrier: false,
         }
     }
 
@@ -555,5 +628,55 @@ mod tests {
         ];
         let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
         assert_eq!(g.indegree, vec![0, 1]);
+    }
+
+    #[test]
+    fn sequential_barrier_preserves_parallelism_of_surrounding_reads() {
+        let mut repl_node = make_node(2, "repl", serde_json::json!({"language": "python", "code": "1+1"}), None);
+        repl_node.sequential_barrier = true;
+
+        let nodes = vec![
+            make_node(0, "read_file", serde_json::json!({"path": "a.rs"}), None),
+            make_node(1, "read_file", serde_json::json!({"path": "b.rs"}), None),
+            repl_node,
+            make_node(3, "read_file", serde_json::json!({"path": "c.rs"}), None),
+            make_node(4, "read_file", serde_json::json!({"path": "d.rs"}), None),
+        ];
+        let g = DepGraph::build(&nodes, ToolExecutionMode::Parallel);
+        // Reads 0 and 1 run in parallel; repl (2) waits on both 0 and 1; reads 3 and 4
+        // each wait only on repl (2), so 3 and 4 run in parallel once repl finishes.
+        assert_eq!(g.indegree, vec![0, 0, 2, 1, 1]);
+        assert_eq!(g.dependents[2], vec![3, 4]);
+    }
+
+    #[test]
+    fn readonly_shell_parallelizes_with_reads_but_serializes_with_writes() {
+        let parallel_nodes = vec![
+            make_node(0, "read_file", serde_json::json!({"path": "src/lib.rs"}), Some("/repo")),
+            make_node(1, "shell", serde_json::json!({"command": "ls -la src"}), Some("/repo")),
+        ];
+        assert_eq!(
+            DepGraph::build(&parallel_nodes, ToolExecutionMode::Parallel).indegree,
+            vec![0, 0]
+        );
+
+        let write_then_ls = vec![
+            make_node(0, "write_file", serde_json::json!({"path": "src/lib.rs"}), Some("/repo")),
+            make_node(1, "shell", serde_json::json!({"command": "ls -la src"}), Some("/repo")),
+        ];
+        assert_eq!(
+            DepGraph::build(&write_then_ls, ToolExecutionMode::Parallel).indegree,
+            vec![0, 1]
+        );
+
+        // Redirect turns `ls` into a mutation -> must serialize with reads.
+        let redirect_shell = vec![
+            make_node(0, "shell", serde_json::json!({"command": "ls > out.txt"}), Some("/repo")),
+            make_node(1, "read_file", serde_json::json!({"path": "out.txt"}), Some("/repo")),
+        ];
+        assert_eq!(
+            DepGraph::build(&redirect_shell, ToolExecutionMode::Parallel).indegree,
+            vec![0, 1]
+        );
     }
 }

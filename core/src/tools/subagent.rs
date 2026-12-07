@@ -346,6 +346,10 @@ Args: id (string), task (string), system_prompt (optional), tools (optional arra
         })
     }
 
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         self.execute_with_stream(args, None, None).await
     }
@@ -513,6 +517,10 @@ Args: tasks (array of {id, task, tools?, max_iterations?})"
             },
             "required": ["tasks"]
         })
+    }
+
+    fn supports_streaming(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {

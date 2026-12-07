@@ -93,11 +93,49 @@ pub(crate) fn build_browser_headers(profile: &UaProfile, _url: &str) -> header::
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Robots.txt check
+// Robots.txt check with per-origin TTL cache (10 min, bounded to 256 origins)
 // ─────────────────────────────────────────────────────────────────────
 
-pub(crate) async fn check_robots(
+const ROBOTS_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const ROBOTS_CACHE_MAX_ORIGINS: usize = 256;
+
+#[derive(Clone, Default)]
+pub(crate) struct RobotsCache {
+    entries: std::sync::Arc<
+        parking_lot::Mutex<std::collections::HashMap<String, (Option<String>, std::time::Instant)>>,
+    >,
+}
+
+impl RobotsCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, origin: &str) -> Option<Option<String>> {
+        let map = self.entries.lock();
+        let (body, fetched_at) = map.get(origin)?;
+        if fetched_at.elapsed() < ROBOTS_CACHE_TTL {
+            Some(body.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(&self, origin: String, body: Option<String>) {
+        let mut map = self.entries.lock();
+        if map.len() >= ROBOTS_CACHE_MAX_ORIGINS {
+            map.retain(|_, (_, ts)| ts.elapsed() < ROBOTS_CACHE_TTL);
+            if map.len() >= ROBOTS_CACHE_MAX_ORIGINS {
+                map.clear();
+            }
+        }
+        map.insert(origin, (body, std::time::Instant::now()));
+    }
+}
+
+pub(crate) async fn check_robots_cached(
     client: &reqwest::Client,
+    cache: &RobotsCache,
     parsed_url: &Url,
     url_to_fetch: &str,
 ) -> Result<()> {
@@ -105,29 +143,32 @@ pub(crate) async fn check_robots(
     if origin.is_empty() || origin == "null" {
         return Ok(());
     }
-    let robots_url = format!("{}/robots.txt", origin);
-    let Ok(robots_resp) = client
-        .get(&robots_url)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    else {
-        return Ok(());
+
+    let robots_body = if let Some(cached) = cache.get(&origin) {
+        cached
+    } else {
+        let robots_url = format!("{}/robots.txt", origin);
+        let fetched = match client
+            .get(&robots_url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
+            _ => None,
+        };
+        cache.insert(origin, fetched.clone());
+        fetched
     };
-    if !robots_resp.status().is_success() {
-        return Ok(());
-    }
-    let Ok(robots_body) = robots_resp.text().await else {
-        return Ok(());
-    };
-    let mut matcher = robotstxt::DefaultMatcher::default();
-    // Use "*" as the user-agent since we rotate UAs — this is the most
-    // conservative (and polite) choice.
-    if !matcher.one_agent_allowed_by_robots(&robots_body, "*", parsed_url.as_str()) {
-        bail!(
-            "Access denied by robots.txt for URL: {url_to_fetch}\n\n\
-             The site explicitly forbids automated access to this path."
-        );
+
+    if let Some(body) = robots_body {
+        let mut matcher = robotstxt::DefaultMatcher::default();
+        if !matcher.one_agent_allowed_by_robots(&body, "*", parsed_url.as_str()) {
+            bail!(
+                "Access denied by robots.txt for URL: {url_to_fetch}\n\n\
+                 The site explicitly forbids automated access to this path."
+            );
+        }
     }
     Ok(())
 }
@@ -145,22 +186,18 @@ pub(crate) fn extract_meta(html: &str) -> String {
     let mut og_site = String::new();
     let mut twitter_card = String::new();
 
-    // Quick scan with simple string matching (no full HTML parser needed).
-    // ASCII lowercase keeps byte offsets aligned with `html` for slicing.
-    let lower = html.to_ascii_lowercase();
-    let title_start = lower.find("<title>");
-
-    // <title> tag
-    if let Some(ts) = title_start {
-        let content_start = ts + 7; // len("<title>")
-        if let Some(te) = lower[content_start..].find("</title>") {
-            title = html[content_start..content_start + te].trim().to_string();
-        }
-    }
-
-    // <meta ...> tags — scan up to first 16 KB for meta
+    // Scan only the first 16 KB (`head_prefix`) once for BOTH `<title>` and `<meta>`
+    // instead of lowercasing the entire multi-hundred-KB HTML body.
     let scan = head_prefix(html);
     let scan_lower = scan.to_ascii_lowercase();
+
+    // <title> tag
+    if let Some(ts) = scan_lower.find("<title>") {
+        let content_start = ts + 7; // len("<title>")
+        if let Some(te) = scan_lower[content_start..].find("</title>") {
+            title = scan[content_start..content_start + te].trim().to_string();
+        }
+    }
 
     let mut pos = 0;
     while let Some(m_idx) = scan_lower[pos..].find("<meta ") {
@@ -170,10 +207,11 @@ pub(crate) fn extract_meta(html: &str) -> String {
 
         let Some(end) = tag_end else { continue };
         let tag_slice = &scan[abs_idx..end];
+        let tag_lower = &scan_lower[abs_idx..end];
 
-        let name = extract_attr(tag_slice, "name");
-        let property = extract_attr(tag_slice, "property");
-        let content = extract_attr(tag_slice, "content");
+        let name = extract_attr_with_lower(tag_slice, tag_lower, "name=");
+        let property = extract_attr_with_lower(tag_slice, tag_lower, "property=");
+        let content = extract_attr_with_lower(tag_slice, tag_lower, "content=");
 
         if content.is_empty() {
             continue;
@@ -245,9 +283,11 @@ pub fn extract_og_image(html: &str) -> Option<String> {
 
         let Some(end) = tag_end else { continue };
         let tag_slice = &scan[abs_idx..end];
-        let name = extract_attr(tag_slice, "name").to_lowercase();
-        let property = extract_attr(tag_slice, "property").to_lowercase();
-        let content = extract_attr(tag_slice, "content");
+        let tag_lower = &scan_lower[abs_idx..end];
+        let name = extract_attr_with_lower(tag_slice, tag_lower, "name=").to_ascii_lowercase();
+        let property =
+            extract_attr_with_lower(tag_slice, tag_lower, "property=").to_ascii_lowercase();
+        let content = extract_attr_with_lower(tag_slice, tag_lower, "content=");
         if content.is_empty() {
             continue;
         }
@@ -271,16 +311,15 @@ pub fn extract_og_image(html: &str) -> Option<String> {
     }
 }
 
-/// Extract an HTML attribute value from a tag fragment.
-/// Handles quoted (single/double) and unquoted values.
-fn extract_attr(tag: &str, attr_name: &str) -> String {
-    let lower = tag.to_ascii_lowercase();
-    let pattern = format!("{attr_name}=");
-    let Some(attr_start) = lower.find(&pattern) else {
+/// Extract an HTML attribute value from a tag fragment using a pre-lowercased
+/// slice (`tag_lower`) to avoid lowercasing the tag 3x per `<meta>` element.
+/// `attr_eq` must already include the trailing `=` (e.g. `"content="`).
+fn extract_attr_with_lower(tag: &str, tag_lower: &str, attr_eq: &str) -> String {
+    let Some(attr_start) = tag_lower.find(attr_eq) else {
         return String::new();
     };
 
-    let after_eq = attr_start + pattern.len();
+    let after_eq = attr_start + attr_eq.len();
     let rest = &tag[after_eq..];
 
     // Quoted value
@@ -303,6 +342,9 @@ fn extract_attr(tag: &str, attr_name: &str) -> String {
 
 /// Basic HTML entity unescaping for meta values.
 fn unescape_html(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
     s.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")

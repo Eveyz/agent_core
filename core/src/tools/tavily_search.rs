@@ -1,23 +1,31 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use super::Tool;
+
+const TAVILY_CACHE_TTL: Duration = Duration::from_secs(60);
+const TAVILY_CACHE_MAX_ENTRIES: usize = 64;
 
 pub struct TavilySearchTool {
     api_key: String,
     client: reqwest::Client,
+    cache: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl TavilySearchTool {
     pub fn new(api_key: String) -> Self {
-        use std::time::Duration;
         Self {
             api_key,
             client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("failed to build tavily http client"),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -26,6 +34,27 @@ impl TavilySearchTool {
         std::env::var("TAVILY_API_KEY")
             .ok()
             .map(|key| Self::new(key))
+    }
+
+    fn cache_get(&self, key: &str) -> Option<String> {
+        let map = self.cache.lock();
+        let (val, inserted) = map.get(key)?;
+        if inserted.elapsed() < TAVILY_CACHE_TTL {
+            Some(val.clone())
+        } else {
+            None
+        }
+    }
+
+    fn cache_insert(&self, key: String, val: String) {
+        let mut map = self.cache.lock();
+        if map.len() >= TAVILY_CACHE_MAX_ENTRIES {
+            map.retain(|_, (_, ts)| ts.elapsed() < TAVILY_CACHE_TTL);
+            if map.len() >= TAVILY_CACHE_MAX_ENTRIES {
+                map.clear();
+            }
+        }
+        map.insert(key, (val, Instant::now()));
     }
 }
 
@@ -59,6 +88,10 @@ Use this whenever you need to find up-to-date information on the internet."
         let query = args["query"]
             .as_str()
             .context("missing required parameter 'query'")?;
+        let cache_key = query.trim();
+        if let Some(cached) = self.cache_get(cache_key) {
+            return Ok(cached);
+        }
 
         let request_body = json!({
             "api_key": self.api_key,
@@ -111,11 +144,19 @@ Use this whenever you need to find up-to-date information on the internet."
                     } else {
                         output.push_str("Failed to extract results from API.");
                     }
+                    self.cache_insert(cache_key.to_string(), output.clone());
                     return Ok(output);
                 }
                 Ok(r) => {
                     let status = r.status();
-                    last_err = Some(anyhow::anyhow!("Tavily API error: {status}"));
+                    let err = anyhow::anyhow!("Tavily API error: {status}");
+                    // Fail fast on non-retryable 4xx client errors (400/401/403/404/422).
+                    let retryable =
+                        status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408;
+                    if !retryable {
+                        return Err(err);
+                    }
+                    last_err = Some(err);
                     if attempt + 1 < MAX_RETRIES {
                         let delay = std::time::Duration::from_millis(500 * 2u64.pow(attempt));
                         tokio::time::sleep(delay).await;

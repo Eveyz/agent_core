@@ -904,6 +904,14 @@ impl ContextEngine {
         self.tool_definitions_fingerprint = Some(fp);
     }
 
+    /// Set a precomputed tool-definitions token estimate directly (e.g. from
+    /// `ToolRegistry::tool_definitions_with_tokens()`), skipping per-turn JSON
+    /// serialization of all schemas.
+    pub fn set_tool_definitions_tokens_precomputed(&mut self, tokens: usize) {
+        self.tool_definitions_tokens = tokens;
+        self.tool_definitions_fingerprint = None;
+    }
+
     /// Calibrate token estimates from provider-reported prompt token usage using
     /// an exponential moving average clamped to `[0.8, 1.6]`.
     pub fn calibrate_from_provider_usage(&mut self, actual_prompt_tokens: u64) {
