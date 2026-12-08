@@ -17,14 +17,26 @@ const ReadFileWidget = memo(function ReadFileWidget({
 
   const offset = argObj?.offset as number | undefined;
   const limit = argObj?.limit as number | undefined;
-  
+  const endLine = argObj?.end_line as number | undefined;
+  const tail = argObj?.tail as number | undefined;
+  const outline = Boolean(argObj?.outline);
+
   let range = '';
-  if (offset !== undefined) {
-    if (limit !== undefined) {
-      range = `L${offset}–L${offset + limit - 1}`;
+  if (outline) {
+    range = 'outline';
+  } else if (tail !== undefined) {
+    range = `last ${tail}L`;
+  } else if (offset !== undefined || endLine !== undefined) {
+    const start = offset ?? 1;
+    if (endLine !== undefined) {
+      range = `L${start}–L${endLine}`;
+    } else if (limit !== undefined) {
+      range = `L${start}–L${start + limit - 1}`;
     } else {
-      range = `L${offset}`;
+      range = `L${start}`;
     }
+  } else if (limit !== undefined) {
+    range = `L1–L${limit}`;
   }
 
   const labelPrefix = active ? 'Reading' : is_error ? 'Read failed:' : 'Read';

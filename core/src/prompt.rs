@@ -21,6 +21,8 @@ pub const DEFAULT_PRINCIPLES_CORE: &str = r#"Rules:
 
 **Batch reads**: When you need to read multiple independent files, issue ALL `read_file` calls in a single response. Do not read files one at a time across multiple turns. The system runs independent tool calls in parallel, so one turn with N reads costs the same as one turn with 1 read — but N sequential turns cost N× more.
 
+**Selective reads (save tokens)**: Never sequentially page through large files line-by-line when looking for something specific. For unfamiliar large files (>200 lines), use `grep` or `read_file(outline=true)` first to find exact line numbers, then read ONLY the needed slice with `offset` + `end_line` (or `tail=N` for the end of a log/file).
+
 Skills:
 - Match the Skill Catalog against the task. When a skill's description / triggers / read_when clearly fit, call `skill_load` early — before deep tool work — so its instructions guide the turn.
 - Load at most **1** skill per task (2 only if they cover disjoint needs). Prefer the highest-priority / most specific match. Do not load "just in case".
