@@ -47,6 +47,10 @@ impl Tool for ConversationSearchTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let query = args["query"].as_str().context("missing 'query'")?;
         let top_k = args["top_k"].as_u64().unwrap_or(5) as usize;
@@ -135,6 +139,10 @@ impl Tool for ConversationSearchDateTool {
             },
             "required": ["start_date", "end_date"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {

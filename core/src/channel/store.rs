@@ -2,10 +2,17 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
-use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use crate::{agent_registry, memory::storage::Storage};
+use crate::{
+    agent_registry,
+    memory::storage::Storage,
+    workspace_isolation::{
+        WorkspaceChange, apply_changes_to_project, cleanup_git_worktree, copy_dir_all,
+        git_worktree_changed_files, has_git_entry,
+    },
+};
+pub(crate) use crate::workspace_isolation::resolve_workspace_child;
 
 use super::{
     CHANNEL_RUN_MAX_HOPS, CHANNEL_RUN_MAX_MESSAGES, CHANNEL_RUN_MAX_TURNS, Channel,
@@ -60,13 +67,13 @@ impl ChannelStore {
     }
 
     pub fn get(&self, channel_id: &str) -> Result<Channel> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         load_channel(&db, channel_id)?.with_context(|| format!("channel '{channel_id}' not found"))
     }
 
     pub fn list(&self, project_id: &str) -> Result<Vec<Channel>> {
-        let db = self.storage.conn();
-        let mut statement = db.prepare(
+        let db = self.storage.read_conn();
+        let mut statement = db.prepare_cached(
             "SELECT id FROM agent_conversations
              WHERE project_id = ?1
              ORDER BY updated_at DESC, id DESC",
@@ -80,7 +87,7 @@ impl ChannelStore {
     }
 
     pub fn latest_direct(&self, agent_id: &str, project_id: &str) -> Result<Option<Channel>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let id: Option<String> = db
             .query_row(
                 "SELECT conversation.id FROM agent_conversations AS conversation
@@ -148,7 +155,7 @@ impl ChannelStore {
         };
         let lead = agent_registry::get(&self.storage, &lead_id)?;
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let channel = insert_channel_tx(&tx, &command, &lead, self.channels_dir.as_deref())?;
         tx.commit()?;
         drop(db);
@@ -195,7 +202,7 @@ impl ChannelStore {
         }
 
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM agent_swarm_messages
              WHERE message_id IN (
@@ -238,7 +245,7 @@ impl ChannelStore {
         let agent = agent_registry::get(&self.storage, agent_id)
             .with_context(|| format!("channel member '{agent_id}' does not exist"))?;
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let channel = load_channel(&tx, channel_id)?
             .with_context(|| format!("channel '{channel_id}' not found"))?;
         if channel.member(agent_id).is_some() {
@@ -271,7 +278,7 @@ impl ChannelStore {
         let agent = agent_registry::get(&self.storage, agent_id)
             .with_context(|| format!("channel member '{agent_id}' does not exist"))?;
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let channel = load_channel(&tx, channel_id)?
             .with_context(|| format!("channel '{channel_id}' not found"))?;
         if channel.member(agent_id).is_none() {
@@ -323,7 +330,7 @@ impl ChannelStore {
         let agent = agent_registry::get(&self.storage, agent_id)
             .with_context(|| format!("channel member '{agent_id}' does not exist"))?;
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let channel = load_channel(&tx, channel_id)?
             .with_context(|| format!("channel '{channel_id}' not found"))?;
         if channel.member(agent_id).is_none() {
@@ -371,7 +378,7 @@ impl ChannelStore {
         instructions: Option<&str>,
     ) -> Result<Channel> {
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let channel = load_channel(&tx, channel_id)?
             .with_context(|| format!("channel '{channel_id}' not found"))?;
         let now = Utc::now().to_rfc3339();
@@ -489,79 +496,12 @@ impl ChannelStore {
             return Ok("No workspace changes to apply.".into());
         }
         let project_root = Path::new(&project_path);
-        let mut applied = 0usize;
-        let mut had_deletes = false;
-        for change in &changed {
-            match change {
-                WorkspaceChange::Upsert(relative) => {
-                    let rel_str = relative.to_string_lossy();
-                    let from = resolve_workspace_child(&workspace, &rel_str)?;
-                    let to = resolve_workspace_child(project_root, &rel_str)?;
-                    let meta = match std::fs::symlink_metadata(&from) {
-                        Ok(meta) => meta,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => {
-                            return Err(err).with_context(|| {
-                                format!("failed to inspect '{}'", from.display())
-                            });
-                        }
-                    };
-                    if let Some(parent) = to.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    if meta.file_type().is_dir() {
-                        copy_dir_all(&from, &to)?;
-                    } else {
-                        std::fs::copy(&from, &to).with_context(|| {
-                            format!("failed to apply '{}' to '{}'", from.display(), to.display())
-                        })?;
-                    }
-                    applied += 1;
-                }
-                WorkspaceChange::Delete(relative) => {
-                    let rel_str = relative.to_string_lossy();
-                    let _ = resolve_workspace_child(&workspace, &rel_str)?;
-                    let to = resolve_workspace_child(project_root, &rel_str)?;
-                    match std::fs::symlink_metadata(&to) {
-                        Ok(meta) => {
-                            if meta.file_type().is_dir() {
-                                std::fs::remove_dir_all(&to).with_context(|| {
-                                    format!("failed to delete directory '{}'", to.display())
-                                })?;
-                            } else {
-                                std::fs::remove_file(&to).with_context(|| {
-                                    format!("failed to delete file '{}'", to.display())
-                                })?;
-                            }
-                            had_deletes = true;
-                            applied += 1;
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => {
-                            return Err(err).with_context(|| {
-                                format!("failed to inspect '{}'", to.display())
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if applied == 0 {
-            return Ok("No workspace changes to apply.".into());
-        }
-        if had_deletes {
-            Ok(format!(
-                "Applied {applied} path(s) onto the project working tree. Resolve any conflicts there."
-            ))
-        } else {
-            Ok(format!(
-                "Copied {applied} path(s) onto the project working tree. Resolve any conflicts there."
-            ))
-        }
+        let report = apply_changes_to_project(&workspace, project_root, &changed)?;
+        Ok(report.summary)
     }
 
     pub fn is_member(&self, channel_id: &str, agent_id: &str) -> Result<bool> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         Ok(db
             .query_row(
                 "SELECT 1 FROM channel_memberships WHERE channel_id = ?1 AND agent_id = ?2",
@@ -581,12 +521,12 @@ impl ChannelStore {
     }
 
     pub fn entries(&self, channel_id: &str) -> Result<Vec<ChannelEntry>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         list_entries(&db, channel_id)
     }
 
     pub fn entry_by_id(&self, entry_id: &str) -> Result<Option<ChannelEntry>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         load_entry(&db, entry_id)
     }
 
@@ -597,9 +537,9 @@ impl ChannelStore {
         channel_id: &str,
         limit: usize,
     ) -> Result<(Vec<ChannelEntry>, Option<i64>)> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let fetch = (limit.max(1) + 1) as i64;
-        let mut statement = db.prepare(
+        let mut statement = db.prepare_cached(
             "SELECT id, channel_id, run_id, entry_type, author, payload, sequence, created_at, updated_at
              FROM channel_entries
              WHERE channel_id = ?1
@@ -628,8 +568,8 @@ impl ChannelStore {
         channel_id: &str,
         after_sequence: i64,
     ) -> Result<Vec<ChannelEntry>> {
-        let db = self.storage.conn();
-        let mut statement = db.prepare(
+        let db = self.storage.read_conn();
+        let mut statement = db.prepare_cached(
             "SELECT id, channel_id, run_id, entry_type, author, payload, sequence, created_at, updated_at
              FROM channel_entries
              WHERE channel_id = ?1 AND sequence > ?2
@@ -644,7 +584,7 @@ impl ChannelStore {
     /// Fetch `(author, text)` of the latest entry via index seek + SQLite `json_extract`,
     /// avoiding deserializing historical entries or embedded tool transcripts.
     pub fn last_entry_preview(&self, channel_id: &str) -> Result<Option<(String, String)>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         db.query_row(
             "SELECT author, COALESCE(json_extract(payload, '$.text'), '')
              FROM channel_entries
@@ -661,7 +601,7 @@ impl ChannelStore {
     /// Count unread user-visible entries via an indexed SQL aggregate instead of
     /// loading all rows into memory.
     pub fn unread_count(&self, channel_id: &str, last_read_sequence: i64) -> Result<u32> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let count: i64 = db.query_row(
             "SELECT COUNT(*) FROM channel_entries
              WHERE channel_id = ?1
@@ -682,7 +622,7 @@ impl ChannelStore {
     /// Texts of `user_post` and `agent_post` entries starting from the latest `user_post`,
     /// extracted directly in SQLite without parsing embedded `messages` arrays.
     pub fn texts_since_last_user(&self, channel_id: &str) -> Result<Vec<String>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let start_seq: i64 = db
             .query_row(
                 "SELECT COALESCE(MAX(sequence), 0) FROM channel_entries
@@ -717,8 +657,8 @@ impl ChannelStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let db = self.storage.conn();
-        let mut statement = db.prepare(
+        let db = self.storage.read_conn();
+        let mut statement = db.prepare_cached(
             "SELECT author, COALESCE(json_extract(payload, '$.text'), '')
              FROM channel_entries
              WHERE channel_id = ?1
@@ -740,7 +680,7 @@ impl ChannelStore {
 
     /// Load the channel's shared RoomBoard (Grok-Bots style shared working state).
     pub fn load_room_board(&self, channel_id: &str) -> Result<super::RoomBoard> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let json: Option<String> = db
             .query_row(
                 "SELECT room_board_json FROM agent_conversations WHERE id = ?1",
@@ -769,7 +709,7 @@ impl ChannelStore {
 
     /// Workspace binding mode for this channel (`isolated` scratch or `project` root).
     pub fn workspace_mode(&self, channel_id: &str) -> Result<super::ChannelWorkspaceMode> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let raw: Option<String> = db
             .query_row(
                 "SELECT workspace_mode FROM agent_conversations WHERE id = ?1",
@@ -803,7 +743,7 @@ impl ChannelStore {
     pub fn resolved_workspace_dir(&self, channel_id: &str) -> Result<PathBuf> {
         let mode = self.workspace_mode(channel_id)?;
         if mode == super::ChannelWorkspaceMode::Project {
-            let db = self.storage.conn();
+            let db = self.storage.read_conn();
             let project_path: Option<String> = db
                 .query_row(
                     "SELECT p.path FROM agent_conversations AS c
@@ -832,7 +772,7 @@ impl ChannelStore {
         payload: serde_json::Value,
     ) -> Result<ChannelEntry> {
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         load_channel(&tx, channel_id)?
             .with_context(|| format!("channel '{channel_id}' not found"))?;
         let entry = append_entry_tx(&tx, channel_id, run_id, entry_type, author, payload)?;
@@ -866,7 +806,7 @@ impl ChannelStore {
     ) -> Result<ChannelRun> {
         self.require_member(channel_id, lead_agent_id)?;
         let mut db = self.storage.conn();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if active_run_id(&tx, channel_id)?.is_some() {
             bail!("channel '{channel_id}' already has an open run");
         }
@@ -921,7 +861,7 @@ impl ChannelStore {
     }
 
     pub fn active_run(&self, channel_id: &str) -> Result<Option<ChannelRun>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let Some(id) = active_run_id(&db, channel_id)? else {
             return Ok(None);
         };
@@ -929,7 +869,7 @@ impl ChannelStore {
     }
 
     pub fn run(&self, run_id: &str) -> Result<ChannelRun> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         load_run(&db, run_id)?.with_context(|| format!("channel run '{run_id}' not found"))
     }
 
@@ -1076,112 +1016,11 @@ fn cleanup_channel_git_worktree(
     workspace: &Path,
     channel_dir: &Path,
 ) {
-    let is_worktree = is_git_worktree_workspace(workspace) || channel_dir.join(BASE_COMMIT_FILE).exists();
-    if !is_worktree {
+    if !has_git_entry(workspace) && !channel_dir.join(BASE_COMMIT_FILE).exists() {
         return;
     }
-
-    let repo_dir: Option<PathBuf> = project_path
-        .map(PathBuf::from)
-        .filter(|path| {
-            let git_entry = path.join(".git");
-            git_entry.exists() || std::fs::symlink_metadata(&git_entry).is_ok()
-        })
-        .or_else(|| resolve_git_repo_from_worktree(workspace));
-
-    let Some(repo_dir) = repo_dir else {
-        return;
-    };
-
-    if workspace.exists() {
-        let remove = std::process::Command::new("git")
-            .args([
-                "worktree",
-                "remove",
-                "--force",
-                &workspace.to_string_lossy(),
-            ])
-            .current_dir(&repo_dir)
-            .output();
-        match remove {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                tracing::warn!(
-                    "git worktree remove failed for channel {channel_id}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let _ = std::fs::remove_dir_all(workspace);
-                let _ = std::process::Command::new("git")
-                    .args(["worktree", "prune"])
-                    .current_dir(&repo_dir)
-                    .output();
-            }
-            Err(err) => {
-                tracing::warn!("git worktree remove error for channel {channel_id}: {err}");
-            }
-        }
-    } else {
-        let _ = std::process::Command::new("git")
-            .args(["worktree", "prune"])
-            .current_dir(&repo_dir)
-            .output();
-    }
-
     let branch = format!("channel/{}", channel_short_id(channel_id));
-    let has_branch = std::process::Command::new("git")
-        .args([
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .current_dir(&repo_dir)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !has_branch {
-        return;
-    }
-
-    let head_branch = std::process::Command::new("git")
-        .args(["symbolic-ref", "--short", "-q", "HEAD"])
-        .current_dir(&repo_dir)
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
-    if head_branch.as_deref() == Some(branch.as_str()) {
-        return;
-    }
-
-    let del = std::process::Command::new("git")
-        .args(["branch", "-D", &branch])
-        .current_dir(&repo_dir)
-        .output();
-    if let Ok(out) = del
-        && !out.status.success()
-    {
-        tracing::warn!(
-            "git branch -D {branch} failed for channel {channel_id}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-}
-
-fn resolve_git_repo_from_worktree(workspace: &Path) -> Option<PathBuf> {
-    if !workspace.exists() {
-        return None;
-    }
-    let out = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(workspace)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let common_dir = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-    common_dir.parent().map(Path::to_path_buf)
+    cleanup_git_worktree(project_path, workspace, channel_dir, Some(&branch), channel_id);
 }
 
 pub(crate) fn insert_channel_tx(
@@ -1473,21 +1312,8 @@ fn load_run(db: &rusqlite::Connection, run_id: &str) -> Result<Option<ChannelRun
 
 const MAX_ARTIFACTS: usize = 200;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WorkspaceChange {
-    Upsert(PathBuf),
-    Delete(PathBuf),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ChangeKind {
-    Upsert,
-    Delete,
-}
-
 fn is_git_worktree_workspace(workspace: &Path) -> bool {
-    let git_entry = workspace.join(".git");
-    git_entry.exists() || std::fs::symlink_metadata(&git_entry).is_ok()
+    has_git_entry(workspace)
 }
 
 pub(crate) fn list_artifacts_under(root: &Path) -> Result<Vec<ChannelArtifact>> {
@@ -1579,69 +1405,6 @@ fn collect_artifacts(
     Ok(())
 }
 
-fn copy_dir_all(from: &Path, to: &Path) -> Result<()> {
-    let canonical_from = std::fs::canonicalize(from)
-        .with_context(|| format!("failed to canonicalize source directory '{}'", from.display()))?;
-    ensure_no_symlink_escape(from, &canonical_from, from)?;
-    if let Ok(meta) = std::fs::symlink_metadata(to)
-        && meta.file_type().is_symlink()
-    {
-        bail!("refusing to copy into symlink '{}'", to.display());
-    }
-    std::fs::create_dir_all(to)?;
-    let canonical_to = std::fs::canonicalize(to)
-        .with_context(|| format!("failed to canonicalize target directory '{}'", to.display()))?;
-    copy_dir_all_inner(&canonical_from, from, &canonical_to, to)
-}
-
-fn copy_dir_all_inner(
-    canonical_from_root: &Path,
-    from: &Path,
-    canonical_to_root: &Path,
-    to: &Path,
-) -> Result<()> {
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let source_path = entry.path();
-        let meta = std::fs::symlink_metadata(&source_path)?;
-        if meta.file_type().is_symlink() {
-            let resolved = std::fs::canonicalize(&source_path).with_context(|| {
-                format!("symlink escapes workspace: '{}'", source_path.display())
-            })?;
-            if !resolved.starts_with(canonical_from_root) {
-                bail!("symlink escapes workspace: '{}'", source_path.display());
-            }
-            if resolved.is_dir() {
-                bail!(
-                    "symlinked directory escapes safety check: '{}'",
-                    source_path.display()
-                );
-            }
-        }
-        let target = to.join(entry.file_name());
-        if let Ok(target_meta) = std::fs::symlink_metadata(&target)
-            && target_meta.file_type().is_symlink()
-        {
-            let resolved = std::fs::canonicalize(&target).with_context(|| {
-                format!("destination symlink escapes workspace: '{}'", target.display())
-            })?;
-            if !resolved.starts_with(canonical_to_root) {
-                bail!(
-                    "destination symlink escapes workspace: '{}'",
-                    target.display()
-                );
-            }
-        }
-        if meta.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
-            copy_dir_all_inner(canonical_from_root, &source_path, canonical_to_root, &target)?;
-        } else {
-            std::fs::copy(&source_path, &target)?;
-        }
-    }
-    Ok(())
-}
-
 fn list_git_worktree_artifacts(
     workspace: &Path,
     base_commit: Option<&str>,
@@ -1677,47 +1440,7 @@ fn workspace_changed_files(
     base_commit: Option<&str>,
 ) -> Result<Vec<WorkspaceChange>> {
     if is_git_worktree_workspace(workspace) {
-        let mut map = BTreeMap::<PathBuf, ChangeKind>::new();
-        if let Some(base) = base_commit.map(str::trim).filter(|s| !s.is_empty()) {
-            let range = format!("{base}..HEAD");
-            let diff = std::process::Command::new("git")
-                .args(["diff", "--name-status", "-z", &range])
-                .current_dir(workspace)
-                .output()
-                .context("git diff in channel workspace")?;
-            if diff.status.success() {
-                parse_git_diff_name_status_z(&diff.stdout, &mut map)?;
-            } else {
-                tracing::warn!(
-                    "git diff --name-status -z {} failed in '{}': {}",
-                    range,
-                    workspace.display(),
-                    String::from_utf8_lossy(&diff.stderr)
-                );
-            }
-        }
-
-        let status = std::process::Command::new("git")
-            .args(["status", "--porcelain", "-z", "-uall"])
-            .current_dir(workspace)
-            .output()
-            .context("git status in channel workspace")?;
-        if !status.status.success() {
-            bail!(
-                "git status failed in '{}': {}",
-                workspace.display(),
-                String::from_utf8_lossy(&status.stderr)
-            );
-        }
-        parse_git_status_porcelain_z(&status.stdout, &mut map)?;
-
-        return Ok(map
-            .into_iter()
-            .map(|(path, kind)| match kind {
-                ChangeKind::Upsert => WorkspaceChange::Upsert(path),
-                ChangeKind::Delete => WorkspaceChange::Delete(path),
-            })
-            .collect());
+        return git_worktree_changed_files(workspace, base_commit);
     }
 
     Ok(list_artifacts_under(workspace)?
@@ -1725,159 +1448,4 @@ fn workspace_changed_files(
         .filter(|artifact| !artifact.is_dir)
         .map(|artifact| WorkspaceChange::Upsert(PathBuf::from(artifact.relative_path)))
         .collect())
-}
-
-fn parse_git_diff_name_status_z(
-    bytes: &[u8],
-    changes: &mut BTreeMap<PathBuf, ChangeKind>,
-) -> Result<()> {
-    let mut parts = bytes.split(|&b| b == 0);
-    while let Some(status_raw) = parts.next() {
-        if status_raw.is_empty() {
-            continue;
-        }
-        let status = std::str::from_utf8(status_raw).context("non-utf8 git diff status")?;
-        if status.starts_with('R') {
-            let Some(old_raw) = parts.next() else {
-                break;
-            };
-            let Some(new_raw) = parts.next() else {
-                break;
-            };
-            let old_path = PathBuf::from(std::str::from_utf8(old_raw)?);
-            let new_path = PathBuf::from(std::str::from_utf8(new_raw)?);
-            changes.insert(old_path, ChangeKind::Delete);
-            changes.insert(new_path, ChangeKind::Upsert);
-        } else if status.starts_with('C') {
-            let Some(_old_raw) = parts.next() else {
-                break;
-            };
-            let Some(new_raw) = parts.next() else {
-                break;
-            };
-            let new_path = PathBuf::from(std::str::from_utf8(new_raw)?);
-            changes.insert(new_path, ChangeKind::Upsert);
-        } else {
-            let Some(path_raw) = parts.next() else {
-                break;
-            };
-            let path = PathBuf::from(std::str::from_utf8(path_raw)?);
-            if status.starts_with('D') {
-                changes.insert(path, ChangeKind::Delete);
-            } else {
-                changes.insert(path, ChangeKind::Upsert);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn parse_git_status_porcelain_z(
-    bytes: &[u8],
-    changes: &mut BTreeMap<PathBuf, ChangeKind>,
-) -> Result<()> {
-    let mut parts = bytes.split(|&b| b == 0);
-    while let Some(entry) = parts.next() {
-        if entry.is_empty() {
-            continue;
-        }
-        if entry.len() < 4 || entry[2] != b' ' {
-            continue;
-        }
-        let x = entry[0] as char;
-        let y = entry[1] as char;
-        let path1 = PathBuf::from(std::str::from_utf8(&entry[3..])?);
-        if x == 'R' || x == 'C' {
-            let Some(old_raw) = parts.next() else {
-                break;
-            };
-            let old_path = PathBuf::from(std::str::from_utf8(old_raw)?);
-            if x == 'R' {
-                changes.insert(old_path, ChangeKind::Delete);
-            }
-            if y == 'D' {
-                changes.insert(path1, ChangeKind::Delete);
-            } else {
-                changes.insert(path1, ChangeKind::Upsert);
-            }
-        } else {
-            if path1 == Path::new(".git") {
-                continue;
-            }
-            if y == 'D' || (x == 'D' && y == ' ') {
-                changes.insert(path1, ChangeKind::Delete);
-            } else {
-                changes.insert(path1, ChangeKind::Upsert);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ensure_no_symlink_escape(root: &Path, canonical_root: &Path, path: &Path) -> Result<()> {
-    let Ok(relative) = path.strip_prefix(root) else {
-        return Ok(());
-    };
-    let mut current = root.to_path_buf();
-    for component in relative.components() {
-        let Component::Normal(part) = component else {
-            continue;
-        };
-        current.push(part);
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let resolved = std::fs::canonicalize(&current).with_context(|| {
-                    format!("symlink escapes workspace: '{}'", current.display())
-                })?;
-                if !resolved.starts_with(canonical_root) {
-                    bail!("symlink escapes workspace: '{}'", current.display());
-                }
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn resolve_workspace_child(root: &Path, relative_path: &str) -> Result<PathBuf> {
-    let relative = relative_path.trim();
-    if relative.is_empty()
-        || Path::new(relative).is_absolute()
-        || relative.split(['/', '\\']).any(|part| part == "..")
-    {
-        bail!("invalid artifact path");
-    }
-    let path = Path::new(relative);
-    let mut joined = root.to_path_buf();
-    let canonical_root = std::fs::canonicalize(root).ok();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => {
-                joined.push(part);
-                match std::fs::symlink_metadata(&joined) {
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        let Some(ref canon_root) = canonical_root else {
-                            bail!("symlink escapes workspace: '{}'", joined.display());
-                        };
-                        let resolved = std::fs::canonicalize(&joined).with_context(|| {
-                            format!("symlink escapes workspace: '{}'", joined.display())
-                        })?;
-                        if !resolved.starts_with(canon_root) {
-                            bail!("symlink escapes workspace: '{}'", joined.display());
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("invalid artifact path");
-            }
-        }
-    }
-    Ok(joined)
 }

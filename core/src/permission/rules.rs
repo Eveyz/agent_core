@@ -4,6 +4,15 @@
 //! individual rules via config.toml [permissions.rules].
 
 use super::types::{ApprovalLevel, DangerLevel, ToolPermissionPattern};
+use std::sync::{Arc, OnceLock};
+
+/// Shared immutable process-wide default rules so subagent/run spawns avoid
+/// re-allocating 20+ rule structs and 45+ command strings on every construction.
+pub fn shared_default_rules() -> Arc<[(ToolPermissionPattern, DangerLevel, ApprovalLevel)]> {
+    static RULES: OnceLock<Arc<[(ToolPermissionPattern, DangerLevel, ApprovalLevel)]>> =
+        OnceLock::new();
+    Arc::clone(RULES.get_or_init(|| Arc::from(default_rules_with_danger())))
+}
 
 /// Default rules with danger levels. Returns `(pattern, danger_level, approval_level)`.
 pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, ApprovalLevel)> {

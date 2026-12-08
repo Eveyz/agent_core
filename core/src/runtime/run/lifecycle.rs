@@ -53,6 +53,39 @@ impl Run {
             }
         }
 
+        // Acquire a workspace read/write lease before mutating files in a shared
+        // project directory. Ask & Plan take Read (concurrent reads allowed);
+        // Build takes Write (exclusive on canonical cwd). Isolated worktrees and
+        // adhoc chats have unique cwds so they never contend with each other.
+        let _workspace_lease = if let (Some(leases), Some(wd)) =
+            (self.workspace_leases.clone(), self.working_dir.clone())
+        {
+            let wd_path = std::path::PathBuf::from(&wd);
+            if wd_path.is_dir() {
+                let access = match self.mode {
+                    crate::mode::AgentMode::Build => crate::channel::WorkspaceAccess::Write,
+                    crate::mode::AgentMode::Ask | crate::mode::AgentMode::Plan => {
+                        crate::channel::WorkspaceAccess::Read
+                    }
+                };
+                match leases.acquire(&wd_path, access, &self.cancel).await {
+                    Ok(lease) => Some(lease),
+                    Err(_) => {
+                        self.cleanup_on_exit();
+                        self.transition(RunState::Cancelled);
+                        self.emit(RunEvent::RunCancelled {
+                            reason: "cancelled while waiting for workspace lock".into(),
+                        });
+                        return;
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         self.emit(RunEvent::RunStarted);
         self.transition(RunState::Running);
 

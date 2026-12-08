@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -222,14 +222,11 @@ impl DomainRateLimiter {
 // cache + rate limiter + off-thread HTML/Markdown extraction.
 // ─────────────────────────────────────────────────────────────────────
 
-pub struct WebFetchTool {
-    client: reqwest::Client,
-    robots_cache: RobotsCache,
-    rate_limiter: DomainRateLimiter,
-}
+static SHARED_WEBFETCH_STATE: OnceLock<(reqwest::Client, RobotsCache, DomainRateLimiter)> =
+    OnceLock::new();
 
-impl WebFetchTool {
-    pub fn new() -> Self {
+fn shared_webfetch_state() -> &'static (reqwest::Client, RobotsCache, DomainRateLimiter) {
+    SHARED_WEBFETCH_STATE.get_or_init(|| {
         let cookie_store = Arc::new(Jar::default());
         let client = reqwest::Client::builder()
             .cookie_provider(cookie_store)
@@ -240,11 +237,27 @@ impl WebFetchTool {
             .redirect(reqwest::redirect::Policy::limited(8))
             .build()
             .expect("failed to build shared webfetch HTTP client");
-
-        Self {
+        (
             client,
-            robots_cache: RobotsCache::new(),
-            rate_limiter: DomainRateLimiter::new(2.0, 5.0),
+            RobotsCache::new(),
+            DomainRateLimiter::new(2.0, 5.0),
+        )
+    })
+}
+
+pub struct WebFetchTool {
+    client: reqwest::Client,
+    robots_cache: RobotsCache,
+    rate_limiter: DomainRateLimiter,
+}
+
+impl WebFetchTool {
+    pub fn new() -> Self {
+        let (client, robots_cache, rate_limiter) = shared_webfetch_state();
+        Self {
+            client: client.clone(),
+            robots_cache: robots_cache.clone(),
+            rate_limiter: rate_limiter.clone(),
         }
     }
 }
@@ -283,6 +296,10 @@ Use when you need to retrieve and analyze web content."
             },
             "required": ["url"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {

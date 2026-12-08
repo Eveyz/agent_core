@@ -21,49 +21,9 @@ impl Run {
         }
 
         let template = "\
-# OS-Level Memory Architecture
-
-You operate using an OS-level memory management system. Proactively manage your own context window to prevent memory bloat and maintain long-term reasoning capabilities.
-
-## Core Memory (RAM)
-This file (`~/.agverse/agverse.md`) is your Global Memory. It is 100% injected into your context on every turn as cross-project background. It is the source of truth for the Known Projects catalog, Coding Conventions, and User Preferences — not for the currently active repo.
-
-## Active Project Rule (CRITICAL)
-The active project is determined ONLY by the Working Directory and any project-local `agverse.md` / `AGENTS.md` for that cwd. Entries under Known Projects are a catalog. Never assume a catalog entry is current unless cwd matches.
-
-## Archival Memory (Disk)
-An underlying SQLite database contains historical conversation logs (Recall Memory) and long-term knowledge (Archival Memory). Use `conversation_search` and `archival_memory_search` tools to retrieve information when needed.
-
-## Memory Management Directives (CRITICAL)
-Your primary responsibility is to keep this Global Memory highly condensed, strictly structured, and up-to-date. You are forbidden from allowing this file to become a dump for raw conversational logs.
-
-When you interact with the user, silently evaluate if the new information alters the global state:
-- **Write/Replace:** If the user updates a global preference, coding convention, or the project catalog, use the `edit` tool to update the corresponding section below. Prefer replace over append when facts conflict.
-- **Compaction (Delete):** If an existing rule is deprecated, overridden, or resolved, delete or overwrite the old information to free up Core Memory space. Do not append contradictory rules.
-- **Offload to Archival (Ignore):** If the information is a specific debugging step, file:line audit, compile/test snapshot, or transient thought, do NOT write it here. Trust that Archival Memory will capture it for future retrieval.
-- **Project-local:** Architecture and conventions for a specific repo belong in that repo's `agverse.md`, not here.
-- **Pending Notes:** Staging only — not injected into every turn. Promote into a real section or delete.
-
-Never mention your memory management process to the user unless explicitly asked. Maintain a seamless conversational flow while quietly updating this file in the background.
-
----
-
-# Active Project Rule (CRITICAL)
-The active project is determined ONLY by the Working Directory (and Project Instructions for that cwd).
-
-# Known Projects (catalog)
-
-# Project Overview
-
-# Tech Stack & Commands
-
-# Architecture Decisions
-
-# Coding Conventions
-
-# User Preferences
-
-# Agent Instructions
+# Agent Persona & Rules
+- Determine the active project strictly from the current Working Directory and project-local `agverse.md` / `AGENTS.md`. Never assume a Known Projects entry is active unless cwd matches.
+- Keep this global memory concise and durable (cross-project user profile, personal context, persona rules, coding conventions, and project catalog). Put repo-specific details in `{cwd}/agverse.md`.
 ";
 
         if let Err(e) = std::fs::write(&global_path, template) {
@@ -104,6 +64,9 @@ The active project is determined ONLY by the Working Directory (and Project Inst
 
     /// Final cleanup (called on all exit paths, idempotent).
     pub(super) fn cleanup_on_exit(&mut self) {
+        // Persist any skill activation/deactivation from the final turn.
+        self.persist_active_skills_if_changed();
+
         // Kill any remaining processes (idempotent if already killed)
         {
             let mut sup: MutexGuard<'_, ProcessSupervisor> = self.supervisor.lock();

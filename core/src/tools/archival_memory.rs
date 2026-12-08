@@ -45,6 +45,10 @@ impl Tool for ArchivalMemoryInsertTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let content = args["content"].as_str().context("missing 'content'")?;
         let metadata = args["metadata"].as_str();
@@ -102,6 +106,10 @@ impl Tool for ArchivalMemorySearchTool {
             },
             "required": ["query"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {
@@ -204,6 +212,10 @@ impl Tool for ArchivalMemoryDeleteTool {
             },
             "required": ["id"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {

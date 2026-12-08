@@ -1,5 +1,6 @@
 import { memo, useState, useMemo, useEffect, useCallback } from 'react';
 import { useSelector } from 'react-redux';
+import { invoke } from '@tauri-apps/api/core';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import PanelRightCloseIcon from 'lucide-react/dist/esm/icons/panel-right-close.mjs';
 import FilePlusIcon from 'lucide-react/dist/esm/icons/file-plus.mjs';
@@ -7,20 +8,37 @@ import ListIcon from 'lucide-react/dist/esm/icons/list.mjs';
 import FileTextIcon from 'lucide-react/dist/esm/icons/file-text.mjs';
 import BookOpenIcon from 'lucide-react/dist/esm/icons/book-open.mjs';
 import MonitorIcon from 'lucide-react/dist/esm/icons/monitor.mjs';
+import FileIcon from 'lucide-react/dist/esm/icons/file.mjs';
 import { ReviewTab } from '../review/ReviewTab';
 import { OverviewTab } from '../review/OverviewTab';
 import { DocumentTab } from '../review/DocumentTab';
 import { PreviewPanel } from '../preview/PreviewPanel';
 import { RootState } from '../../store';
 import { selectActiveSessionEntries } from '../../features/chat/selectors';
-import { selectHasPreviewSession, selectPreviewPanelOpen, showPreviewPanel } from '../../features/preview/previewSlice';
+import {
+  selectActiveSessionMeta,
+  type SessionArtifact,
+} from '../../features/project/projectSlice';
+import {
+  selectHasPreviewSession,
+  selectPreviewPanelOpen,
+  showPreviewPanel,
+} from '../../features/preview/previewSlice';
 
-export type RightSidebarTab = 'overview' | 'review' | 'plan' | 'walkthrough' | 'preview';
+export type RightSidebarTab =
+  | 'overview'
+  | 'review'
+  | 'plan'
+  | 'walkthrough'
+  | 'artifact'
+  | 'preview';
 
 export interface RightSidebarOpenRequest {
   tab?: RightSidebarTab;
   filePath?: string;
   section?: string;
+  artifactPath?: string;
+  artifactName?: string;
   seq: number;
 }
 
@@ -36,23 +54,29 @@ const EXPANDED_STYLE: React.CSSProperties = { width: 500 };
 const RightSidebarExpanded = memo(function RightSidebarExpanded({
   activeTab,
   setActiveTab,
+  selectedArtifact,
   onToggle,
 }: {
   activeTab: RightSidebarTab;
   setActiveTab: (tab: RightSidebarTab) => void;
+  selectedArtifact: { path: string; name: string } | null;
   onToggle: () => void;
 }) {
   const dispatch = useAppDispatch();
   const hasPreviewSession = useSelector(selectHasPreviewSession);
   const activePreviewId = useSelector((state: RootState) => state.preview.activePreviewId);
+  const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
+  const activeSession = useSelector(selectActiveSessionMeta);
   const activeProjectPath = useSelector((state: RootState) => {
     const id = state.project.activeProjectId;
     return id ? state.project.projects.find((p) => p.id === id)?.path : undefined;
   });
+  const effectiveWorkspacePath = activeSession?.cwd || activeProjectPath;
   const entries = useSelector(selectActiveSessionEntries);
+  const [sessionArtifacts, setSessionArtifacts] = useState<SessionArtifact[]>([]);
 
   // Extract a stable sorted key of written artifact paths so token streaming
-  // does not recreate `planPaths`/`walkthroughPaths` and spam `read_file` IPC.
+  // does not recreate `planPaths`/`walkthroughPaths` and spam IPC.
   const artifactsKey = useMemo(() => {
     const files = new Set<string>();
     for (const entry of entries) {
@@ -62,7 +86,10 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
           block.type === 'tool' &&
           !block.is_error &&
           block.result &&
-          (block.name === 'write_to_file' || block.name === 'write_file')
+          (block.name === 'write_to_file' ||
+            block.name === 'write_file' ||
+            block.name === 'edit' ||
+            block.name === 'edit_file')
         ) {
           const args = block.args as Record<string, unknown> | undefined;
           const path =
@@ -78,23 +105,63 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
     return files.size > 0 ? Array.from(files).sort().join('\0') : '';
   }, [entries]);
 
+  // Keep backend-indexed + disk-discovered session artifacts fresh across turns.
+  useEffect(() => {
+    if (!activeSessionId) {
+      setSessionArtifacts([]);
+      return;
+    }
+    let cancelled = false;
+    void invoke<SessionArtifact[]>('list_session_artifacts', { sessionId: activeSessionId })
+      .then((list) => {
+        if (!cancelled) {
+          setSessionArtifacts(Array.isArray(list) ? list : []);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSessionArtifacts([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, artifactsKey, entries.length]);
+
   const artifactPaths = useMemo(
     () => (artifactsKey ? artifactsKey.split('\0') : []),
     [artifactsKey],
   );
 
+  const backendPlanPaths = useMemo(
+    () =>
+      sessionArtifacts
+        .filter((a) => a.kind === 'plan')
+        .map((a) => a.path),
+    [sessionArtifacts],
+  );
+
+  const backendWalkthroughPaths = useMemo(
+    () =>
+      sessionArtifacts
+        .filter((a) => a.kind === 'walkthrough')
+        .map((a) => a.path),
+    [sessionArtifacts],
+  );
+
   const hasPlan = useMemo(
     () =>
+      backendPlanPaths.length > 0 ||
       artifactPaths.some((path) => {
         const lower = path.toLowerCase();
         return lower.includes('plan.md') || lower.includes('implementation_plan.md');
       }),
-    [artifactPaths],
+    [backendPlanPaths, artifactPaths],
   );
 
   const hasWalkthrough = useMemo(
-    () => artifactPaths.some((path) => path.toLowerCase().includes('walkthrough.md')),
-    [artifactPaths],
+    () =>
+      backendWalkthroughPaths.length > 0 ||
+      artifactPaths.some((path) => path.toLowerCase().includes('walkthrough.md')),
+    [backendWalkthroughPaths, artifactPaths],
   );
 
   const planPaths = useMemo(() => {
@@ -102,21 +169,33 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
       const lower = path.toLowerCase();
       return lower.endsWith('plan.md') || lower.endsWith('implementation_plan.md');
     });
-    return [...fromSession, 'docs/active_plans/PLAN.md', 'PLAN.md'];
-  }, [artifactPaths]);
+    return Array.from(
+      new Set([
+        ...backendPlanPaths,
+        ...fromSession,
+        'plan.md',
+        'implementation_plan.md',
+        'docs/active_plans/PLAN.md',
+        'PLAN.md',
+      ]),
+    );
+  }, [backendPlanPaths, artifactPaths]);
 
   const walkthroughPaths = useMemo(() => {
     const fromSession = artifactPaths.filter((path) =>
       path.toLowerCase().endsWith('walkthrough.md'),
     );
-    return [
-      ...fromSession,
-      'docs/active_plans/walkthrough.md',
-      'docs/walkthrough.md',
-      'walkthrough.md',
-      'docs/archive/walkthrough.md',
-    ];
-  }, [artifactPaths]);
+    return Array.from(
+      new Set([
+        ...backendWalkthroughPaths,
+        ...fromSession,
+        'walkthrough.md',
+        'docs/active_plans/walkthrough.md',
+        'docs/walkthrough.md',
+        'docs/archive/walkthrough.md',
+      ]),
+    );
+  }, [backendWalkthroughPaths, artifactPaths]);
 
   const reopenPreview = useCallback(() => {
     if (!activePreviewId) return;
@@ -128,10 +207,12 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
       setActiveTab('overview');
     } else if (activeTab === 'walkthrough' && !hasWalkthrough) {
       setActiveTab('overview');
+    } else if (activeTab === 'artifact' && !selectedArtifact) {
+      setActiveTab('overview');
     } else if (activeTab === 'preview' && !hasPreviewSession) {
       setActiveTab('overview');
     }
-  }, [activeTab, hasPlan, hasWalkthrough, hasPreviewSession, setActiveTab]);
+  }, [activeTab, hasPlan, hasWalkthrough, hasPreviewSession, selectedArtifact, setActiveTab]);
 
   return (
     <>
@@ -169,7 +250,7 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
               onClick={() => setActiveTab('plan')}
             >
               <FileTextIcon size={14} className="tab-icon" />
-              Implementation Plan
+              Plan
             </button>
           )}
           {hasWalkthrough && (
@@ -179,6 +260,16 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
             >
               <BookOpenIcon size={14} className="tab-icon" />
               Walkthrough
+            </button>
+          )}
+          {selectedArtifact && (
+            <button
+              className={`tab-btn ${activeTab === 'artifact' ? 'active' : ''}`}
+              onClick={() => setActiveTab('artifact')}
+              title={selectedArtifact.path}
+            >
+              <FileIcon size={14} className="tab-icon" />
+              {selectedArtifact.name}
             </button>
           )}
         </div>
@@ -192,18 +283,29 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
         {activeTab === 'preview' && hasPreviewSession && <PreviewPanel />}
         {activeTab === 'plan' && (
           <DocumentTab
-            projectPath={activeProjectPath}
+            sessionId={activeSessionId}
+            projectPath={effectiveWorkspacePath}
             relativePaths={planPaths}
             title="Implementation Plan"
-            placeholderMessage="Create a PLAN.md file inside your project's docs/active_plans/ directory to display your implementation plan here."
+            placeholderMessage="Switch to Plan mode or ask the agent to write plan.md to display your implementation plan here."
           />
         )}
         {activeTab === 'walkthrough' && (
           <DocumentTab
-            projectPath={activeProjectPath}
+            sessionId={activeSessionId}
+            projectPath={effectiveWorkspacePath}
             relativePaths={walkthroughPaths}
             title="Walkthrough"
-            placeholderMessage="Create a walkthrough.md file inside your project's docs/active_plans/ or docs/ directory to display your completion walkthrough here."
+            placeholderMessage="Ask the agent to write walkthrough.md to display a completion walkthrough here."
+          />
+        )}
+        {activeTab === 'artifact' && selectedArtifact && (
+          <DocumentTab
+            sessionId={activeSessionId}
+            projectPath={effectiveWorkspacePath}
+            relativePaths={[selectedArtifact.path]}
+            title={selectedArtifact.name}
+            placeholderMessage="This artifact file could not be read from disk."
           />
         )}
       </div>
@@ -220,7 +322,17 @@ export const RightSidebar = memo(function RightSidebar({
   const [activeTab, setActiveTab] = useState<RightSidebarTab>(
     () => openRequest?.tab ?? 'overview',
   );
+  const [selectedArtifact, setSelectedArtifact] = useState<{
+    path: string;
+    name: string;
+  } | null>(null);
   const previewPanelOpen = useSelector(selectPreviewPanelOpen);
+  const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
+
+  // Clear selected artifact preview when switching sessions.
+  useEffect(() => {
+    setSelectedArtifact(null);
+  }, [activeSessionId]);
 
   useEffect(() => {
     if (previewPanelOpen) {
@@ -230,12 +342,19 @@ export const RightSidebar = memo(function RightSidebar({
 
   useEffect(() => {
     if (!openRequest) return;
+    if (openRequest.artifactPath) {
+      setSelectedArtifact({
+        path: openRequest.artifactPath,
+        name:
+          openRequest.artifactName ||
+          openRequest.artifactPath.split(/[\\/]/).pop() ||
+          'Artifact',
+      });
+    }
     if (openRequest.tab) {
       setActiveTab(openRequest.tab);
     }
     if (openRequest.filePath || openRequest.section) {
-      // Replay deep-link details on next animation frame so lazy-mounted
-      // ReviewTab / OverviewTab listeners receive the initial request.
       const raf = requestAnimationFrame(() => {
         window.dispatchEvent(
           new CustomEvent('open-right-sidebar', {
@@ -249,8 +368,22 @@ export const RightSidebar = memo(function RightSidebar({
 
   useEffect(() => {
     const handleOpen = (e: Event) => {
-      const customEvent = e as CustomEvent<{ tab?: RightSidebarTab; __replayed?: boolean }>;
+      const customEvent = e as CustomEvent<{
+        tab?: RightSidebarTab;
+        artifactPath?: string;
+        artifactName?: string;
+        __replayed?: boolean;
+      }>;
       if (customEvent.detail?.__replayed) return;
+      if (customEvent.detail?.artifactPath) {
+        setSelectedArtifact({
+          path: customEvent.detail.artifactPath,
+          name:
+            customEvent.detail.artifactName ||
+            customEvent.detail.artifactPath.split(/[\\/]/).pop() ||
+            'Artifact',
+        });
+      }
       if (customEvent.detail?.tab) {
         setActiveTab(customEvent.detail.tab);
       }
@@ -269,6 +402,7 @@ export const RightSidebar = memo(function RightSidebar({
         <RightSidebarExpanded
           activeTab={activeTab}
           setActiveTab={setActiveTab}
+          selectedArtifact={selectedArtifact}
           onToggle={onToggle}
         />
       )}

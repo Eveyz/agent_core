@@ -90,14 +90,19 @@ pub fn route_recall_intent(message: Option<&str>) -> RecallIntent {
     RecallIntent::None
 }
 
-/// Map router intent to runtime action for a given memory mode.
-pub fn intent_for_mode(intent: RecallIntent, mode: crate::config::MemoryMode) -> RecallIntent {
-    match (intent, mode) {
+/// Map router intent to runtime action using an explicit proactive-recall flag.
+pub fn intent_for_proactive(intent: RecallIntent, proactive_enabled: bool) -> RecallIntent {
+    match (intent, proactive_enabled) {
         (RecallIntent::None, _) => RecallIntent::None,
         (RecallIntent::Hint, _) => RecallIntent::Hint,
-        (RecallIntent::AutoInject, crate::config::MemoryMode::Deep) => RecallIntent::AutoInject,
-        (RecallIntent::AutoInject, _) => RecallIntent::Hint,
+        (RecallIntent::AutoInject, true) => RecallIntent::AutoInject,
+        (RecallIntent::AutoInject, false) => RecallIntent::Hint,
     }
+}
+
+/// Map router intent to runtime action for a given memory mode.
+pub fn intent_for_mode(intent: RecallIntent, mode: crate::config::MemoryMode) -> RecallIntent {
+    intent_for_proactive(intent, mode == crate::config::MemoryMode::Deep)
 }
 
 /// Short hint injected into active memory (cache-friendly, ~20 tokens).

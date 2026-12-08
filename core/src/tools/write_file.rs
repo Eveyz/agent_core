@@ -33,6 +33,10 @@ impl Tool for WriteFileTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let path = args["path"]
             .as_str()

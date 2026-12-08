@@ -188,7 +188,16 @@ impl Drop for AgentRunHistoryGuard {
         self.entry.output = format!("Custom agent was cancelled or aborted\n\n{recovery}");
         self.entry.success = false;
         self.entry.process_time_ms = self.started.elapsed().as_millis() as i64;
-        let _ = super::history::record(&self.storage, &self.entry);
+        // Avoid blocking a Tokio worker thread on SQLite I/O inside Drop.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let storage = self.storage.clone();
+            let entry = self.entry.clone();
+            handle.spawn_blocking(move || {
+                let _ = super::history::record(&storage, &entry);
+            });
+        } else {
+            let _ = super::history::record(&self.storage, &self.entry);
+        }
     }
 }
 
@@ -225,13 +234,34 @@ impl CustomAgentRunner {
             projected_trailing_context,
         } = invocation;
 
-        let restored_messages = match context_mode {
-            CustomAgentContextMode::Projected => (
-                projected_messages.unwrap_or_default(),
-                working_dir.clone().unwrap_or_default(),
-            ),
+        let model_config = super::build_model_config(&agent, &self.brain.config);
+
+        let (restored_full_messages, restored_model_window, session_cwd) = match context_mode {
+            CustomAgentContextMode::Projected => {
+                let msgs = projected_messages.unwrap_or_default();
+                (
+                    msgs.clone(),
+                    msgs,
+                    working_dir.clone().unwrap_or_default(),
+                )
+            }
             CustomAgentContextMode::ResumeSession => {
-                let restored = self.session_manager.resume(&session_id)?;
+                let sm = self.session_manager.clone();
+                let sid = session_id.clone();
+                let active_model_id = model_config.model_id.clone();
+                let (restored, checkpoint) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let restored = sm.resume(&sid)?;
+                    let checkpoint = if let Some(ref session) = restored {
+                        sm.load_model_window_checkpoint(&sid, &session.messages, &active_model_id)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    Ok((restored, checkpoint))
+                })
+                .await
+                .context("resume custom agent session task failed")??;
                 let session_cwd = restored
                     .as_ref()
                     .map(|session| session.meta.cwd.clone())
@@ -239,14 +269,12 @@ impl CustomAgentRunner {
                 if swarm_context.is_none() && working_dir.is_none() {
                     working_dir = restored.as_ref().map(|session| session.meta.cwd.clone());
                 }
-                (
-                    restored.map(|session| session.messages).unwrap_or_default(),
-                    session_cwd,
-                )
+                let full = restored.map(|session| session.messages).unwrap_or_default();
+                let window = checkpoint.unwrap_or_else(|| full.clone());
+                (full, window, session_cwd)
             }
-            CustomAgentContextMode::Fresh => (Vec::new(), String::new()),
+            CustomAgentContextMode::Fresh => (Vec::new(), Vec::new(), String::new()),
         };
-        let (restored_messages, session_cwd) = restored_messages;
         let is_swarm_turn = swarm_context.is_some();
         if is_swarm_turn {
             working_dir = Some(require_swarm_working_dir(working_dir.as_deref())?);
@@ -293,7 +321,6 @@ impl CustomAgentRunner {
             &subagent_config.system_prompt,
         );
 
-        let model_config = super::build_model_config(&agent, &self.brain.config);
         let supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
         let mut registry = if agent.tools.is_empty() {
             self.brain.build_tool_registry(AgentMode::Build)
@@ -384,9 +411,9 @@ impl CustomAgentRunner {
             memory,
             Some(agent.memory_identity()),
         )
-        .with_history(restored_messages)
+        .with_dual_history(restored_full_messages, restored_model_window)
         .with_runtime_scope(Some(session_id.clone()), None, workflow_run_id.clone())
-        .with_supervisor(supervisor)
+        .with_owned_supervisor(supervisor.clone())
         .with_cancel_token(cancel_token);
         if let Some(resolver) = approval_resolver {
             subagent = subagent.with_approval_resolver(resolver);
@@ -396,6 +423,14 @@ impl CustomAgentRunner {
         history_guard.set_runtime(runtime_id.clone(), subagent.transcript_file());
         let started = std::time::Instant::now();
         let run_result = subagent.run_with_sender(&effective_input, event_tx).await;
+        // Belt-and-suspenders clean exit: ensure any process spawned through
+        // runner-registered tools (e.g. skill scripts) is killed and reaped
+        // even if an Arc<Mutex<ProcessSupervisor>> clone is held briefly.
+        ProcessSupervisor::kill_all_and_reap(
+            &supervisor,
+            std::time::Duration::from_millis(500),
+        )
+        .await;
         let transcript_ref = subagent
             .transcript_path()
             .map(|path| path.display().to_string());
@@ -423,25 +458,38 @@ impl CustomAgentRunner {
         };
 
         if context_mode == CustomAgentContextMode::ResumeSession {
-            let mut messages = subagent.messages();
+            let mut full_arc_messages: Vec<Arc<crate::types::Message>> =
+                subagent.full_arc_messages().to_vec();
+            let model_window = subagent.messages();
             if let Some(metadata) = input_metadata
-                && let Some(input_message) = messages
-                    .iter_mut()
-                    .rev()
-                    .find(|message| message.role == crate::types::Role::User)
+                && let Some(pos) = full_arc_messages
+                    .iter()
+                    .rposition(|message| message.role == crate::types::Role::User)
             {
-                input_message.metadata = Some(metadata);
+                let mut patched = (*full_arc_messages[pos]).clone();
+                patched.metadata = Some(metadata);
+                full_arc_messages[pos] = Arc::new(patched);
             }
-            self.session_manager.save(
-                Some(&session_id),
-                &messages,
-                if is_swarm_turn {
-                    &session_cwd
-                } else {
-                    working_dir.as_deref().unwrap_or("")
-                },
-                &model_config.model_id,
-            )?;
+            let sm = self.session_manager.clone();
+            let sid = session_id.clone();
+            let save_cwd = if is_swarm_turn {
+                session_cwd.clone()
+            } else {
+                working_dir.as_deref().unwrap_or("").to_string()
+            };
+            let save_model_id = model_config.model_id.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                sm.save_with_checkpoint_arc(
+                    Some(&sid),
+                    &full_arc_messages,
+                    &save_cwd,
+                    &save_model_id,
+                    &model_window,
+                )?;
+                Ok(())
+            })
+            .await
+            .context("save custom agent session task failed")??;
         }
 
         history_guard.entry.output = match &transcript_ref {
@@ -466,7 +514,7 @@ impl CustomAgentRunner {
             iterations_used: result.iterations_used,
             transcript_ref,
             model_used: model_config.model_id,
-            messages: transcript_after_last_user(&subagent.messages()),
+            messages: transcript_after_last_user(&subagent.full_messages()),
         })
     }
 }

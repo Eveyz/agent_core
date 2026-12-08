@@ -17,15 +17,32 @@ pub const PENDING_TTL_DAYS: i64 = 7;
 /// How many Pending Notes lines to inject (0 = never inject Pending).
 pub const PENDING_INJECT_MAX: usize = 0;
 
-/// Canonical section headers Reflection may write into.
-pub const STANDARD_SECTIONS: &[&str] = &[
-    "Known Projects (catalog)",
+/// Canonical global sections for `~/.agverse/agverse.md` (created lazily when non-empty).
+pub const GLOBAL_SECTIONS: &[&str] = &[
+    "User Profile & Preferences",
+    "Personal Notes & Context",
+    "Agent Persona & Rules",
+    "Global Coding Conventions",
+    "Known Projects",
+];
+
+/// Canonical project-local sections for `{project_root}/agverse.md` (created lazily when non-empty).
+pub const PROJECT_SECTIONS: &[&str] = &[
     "Project Overview",
     "Tech Stack & Commands",
-    "Architecture Decisions",
-    "Coding Conventions",
-    "User Preferences",
-    "Agent Instructions",
+    "Architecture & Conventions",
+];
+
+/// All canonical section headers Reflection may write into (Global first, then Project).
+pub const STANDARD_SECTIONS: &[&str] = &[
+    "User Profile & Preferences",
+    "Personal Notes & Context",
+    "Agent Persona & Rules",
+    "Global Coding Conventions",
+    "Known Projects",
+    "Project Overview",
+    "Tech Stack & Commands",
+    "Architecture & Conventions",
 ];
 
 const PENDING_SECTION: &str = "Pending Notes";
@@ -70,33 +87,73 @@ pub struct MaintainReport {
     pub sections_ensured: bool,
 }
 
-/// Normalize a free-form section label to a canonical standard section.
+/// Normalize a free-form or bilingual section label to a canonical standard section.
 pub fn normalize_section_name(raw: &str) -> Option<&'static str> {
     let key = raw.trim().to_lowercase();
     let key = key.trim_start_matches('#').trim();
     if key.is_empty() || key == "pending notes" || key == "pending" {
         return None;
     }
-    if key.contains("known project") || key == "catalog" {
-        return Some("Known Projects (catalog)");
+    if key.contains("known project") || key == "catalog" || key.contains("已知项目") {
+        return Some("Known Projects");
     }
-    if key.contains("project overview") || key == "overview" || key == "project" {
+    if key.contains("project overview")
+        || key == "overview"
+        || key == "project"
+        || key.contains("项目概览")
+    {
         return Some("Project Overview");
     }
-    if key.contains("tech stack") || key.contains("commands") || key == "stack" {
+    if key.contains("tech stack")
+        || key.contains("commands")
+        || key == "stack"
+        || key.contains("技术栈")
+    {
         return Some("Tech Stack & Commands");
     }
-    if key.contains("architecture") || key.contains("decision") {
-        return Some("Architecture Decisions");
+    if key.contains("architecture") || key.contains("decision") || key.contains("架构") {
+        return Some("Architecture & Conventions");
     }
-    if key.contains("coding") || key.contains("convention") || key.contains("style") {
-        return Some("Coding Conventions");
+    if key.contains("coding")
+        || key.contains("convention")
+        || key.contains("编码规范")
+    {
+        return Some("Global Coding Conventions");
     }
-    if key.contains("user preference") || key.contains("preference") || key == "preferences" {
-        return Some("User Preferences");
+    if key.contains("user profile")
+        || key.contains("user preference")
+        || key.contains("preference")
+        || key == "preferences"
+        || key.contains("个人偏好")
+        || key.contains("用户偏好")
+        || key.contains("用户规则")
+        || key.contains("用户画像")
+    {
+        return Some("User Profile & Preferences");
     }
-    if key.contains("agent instruction") || key.contains("instruction") {
-        return Some("Agent Instructions");
+    if key.contains("personal")
+        || key.contains("life")
+        || key.contains("domain knowledge")
+        || key.contains("auto memor")
+        || key.contains("自动记忆")
+        || key.contains("个人背景")
+        || key.contains("个人笔记")
+        || key.contains("日常笔记")
+        || key.contains("通用知识")
+    {
+        return Some("Personal Notes & Context");
+    }
+    if key.contains("agent instruction")
+        || key.contains("agent persona")
+        || key.contains("agent identity")
+        || key.contains("persona")
+        || key.contains("instruction")
+        || key.contains("行为规则")
+        || key.contains("人格")
+        || key.contains("交互风格")
+        || key.contains("身份")
+    {
+        return Some("Agent Persona & Rules");
     }
     // Exact match against canonical names (case-insensitive).
     for section in STANDARD_SECTIONS {
@@ -108,34 +165,56 @@ pub fn normalize_section_name(raw: &str) -> Option<&'static str> {
 }
 
 pub fn scope_for_section(section: &str) -> FactScope {
-    match section {
-        "User Preferences" | "Agent Instructions" | "Known Projects (catalog)" => FactScope::Global,
-        _ => FactScope::Project,
+    let canonical = normalize_section_name(section).unwrap_or(section);
+    if GLOBAL_SECTIONS.contains(&canonical) {
+        FactScope::Global
+    } else {
+        FactScope::Project
     }
 }
 
-/// Ensure standard `# Section` headers exist so facts never dump into Pending
-/// solely because the template was incomplete.
+/// Canonicalize bilingual/legacy section headers and drop completely empty sections.
+/// Sections are created lazily only when they receive content.
 pub fn ensure_standard_sections(content: &str) -> String {
-    let mut result = content.to_string();
-    if result.is_empty() {
-        result.push_str("# OS-Level Memory Architecture\n\n");
+    if content.trim().is_empty() {
+        return String::new();
     }
-    for section in STANDARD_SECTIONS {
-        let header = format!("# {section}");
-        if !has_section_header(&result, section) {
-            if !result.ends_with('\n') {
-                result.push('\n');
-            }
-            result.push_str(&format!("\n{header}\n"));
+    let (preamble, sections) = parse_sections(content);
+    rebuild_markdown(&preamble, &sections)
+}
+
+/// Detect the dominant writing language of existing memory or a conversation
+/// so Reflection writes new/updated bullets in one consistent language.
+pub fn detect_primary_language(text: &str) -> &'static str {
+    let mut cjk = 0usize;
+    let mut latin = 0usize;
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() {
+            latin += 1;
         }
     }
-    result
+    let total = cjk + latin;
+    if total == 0 {
+        return "the same language as the user's conversation";
+    }
+    if (cjk >= 15 && cjk * 100 >= total * 12) || (cjk > 0 && cjk * 100 >= total * 25) {
+        "Chinese (keep technical terms, commands, paths, and identifiers in English)"
+    } else {
+        "English"
+    }
 }
 
 fn has_section_header(content: &str, section: &str) -> bool {
-    let needle = format!("# {section}");
-    content.lines().any(|line| line.trim() == needle)
+    let target_canonical = normalize_section_name(section);
+    content.lines().any(|line| {
+        parse_h1(line).is_some_and(|heading| {
+            heading == section
+                || (target_canonical.is_some()
+                    && normalize_section_name(&heading) == target_canonical)
+        })
+    })
 }
 
 /// Prepare markdown for prompt injection: drop/limit Pending, prioritize
@@ -168,14 +247,15 @@ pub fn prepare_for_injection(content: &str, opts: &InjectOptions) -> String {
 
     // Priority order for always-on injection.
     const PRIORITY: &[&str] = &[
-        "User Preferences",
-        "Agent Instructions",
-        "Known Projects (catalog)",
+        "User Profile & Preferences",
+        "Agent Persona & Rules",
         "Active Project Rule (CRITICAL)",
+        "Personal Notes & Context",
+        "Global Coding Conventions",
+        "Known Projects",
         "Project Overview",
         "Tech Stack & Commands",
-        "Coding Conventions",
-        "Architecture Decisions",
+        "Architecture & Conventions",
         PENDING_SECTION,
     ];
 
@@ -201,6 +281,9 @@ pub fn prepare_for_injection(content: &str, opts: &InjectOptions) -> String {
         let Some(body) = sections.get(*name) else {
             continue;
         };
+        if body.trim().is_empty() {
+            continue;
+        }
         let chunk = format_section(name, body);
         let chunk_len = chunk.chars().count();
         if chunk_len <= remaining {
@@ -235,6 +318,9 @@ pub fn prepare_for_injection(content: &str, opts: &InjectOptions) -> String {
             break;
         }
         let body = sections.get(&name).unwrap();
+        if body.trim().is_empty() {
+            continue;
+        }
         let chunk = format_section(&name, body);
         let chunk_len = chunk.chars().count();
         if chunk_len <= remaining {
@@ -339,8 +425,8 @@ fn looks_like_audit_dump(text: &str) -> bool {
 }
 
 /// True when two facts in the same section are similar enough that the new
-/// one should replace the old (Jaccard over significant words, or long
-/// alphanumeric prefix match).
+/// one should replace the old (ASCII word Jaccard, CJK character-bigram
+/// Jaccard, or high-ratio shared alphanumeric prefix).
 pub fn facts_conflict(a: &str, b: &str) -> bool {
     let na: String = a
         .chars()
@@ -353,29 +439,61 @@ pub fn facts_conflict(a: &str, b: &str) -> bool {
         .flat_map(char::to_lowercase)
         .collect();
     if !na.is_empty() && !nb.is_empty() {
+        if na == nb {
+            return true;
+        }
         let prefix = na
             .chars()
             .zip(nb.chars())
             .take_while(|(x, y)| x == y)
             .count();
-        if prefix >= 20 {
+        let min_chars = na.chars().count().min(nb.chars().count());
+        // Require the shared prefix to cover at least half of the shorter fact
+        // so unrelated bullets sharing a boilerplate intro aren't falsely killed.
+        if prefix >= 24 && prefix * 2 >= min_chars {
             return true;
         }
     }
 
     let wa = significant_words(a);
     let wb = significant_words(b);
-    if wa.is_empty() || wb.is_empty() {
-        return false;
+    if !wa.is_empty() && !wb.is_empty() {
+        let inter = wa.intersection(&wb).count();
+        let union = wa.union(&wb).count().max(1);
+        if (inter as f32 / union as f32) >= 0.55 {
+            return true;
+        }
     }
-    let inter = wa.intersection(&wb).count();
-    let union = wa.union(&wb).count().max(1);
-    (inter as f32 / union as f32) >= 0.55
+
+    // CJK bigram similarity (handles Chinese/Japanese/Korean sentences without spaces).
+    let ca = cjk_bigrams(a);
+    let cb = cjk_bigrams(b);
+    if ca.len() >= 3 && cb.len() >= 3 {
+        let inter = ca.intersection(&cb).count();
+        let union = ca.union(&cb).count().max(1);
+        if (inter as f32 / union as f32) >= 0.55 {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+    )
+}
+
+fn cjk_bigrams(text: &str) -> std::collections::HashSet<(char, char)> {
+    let chars: Vec<char> = text.chars().filter(|c| is_cjk(*c)).collect();
+    chars.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
 fn significant_words(text: &str) -> std::collections::HashSet<String> {
     text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| w.len() > 2)
         .filter(|w| {
             !matches!(
@@ -403,10 +521,10 @@ fn significant_words(text: &str) -> std::collections::HashSet<String> {
         .collect()
 }
 
-/// Append facts into matching sections. Ensures standard sections exist,
-/// normalizes section names, and replaces conflicting bullets in-section.
+/// Append facts into matching sections lazily (creating a section only when it
+/// receives content), normalizing section names and replacing conflicting bullets.
 pub fn append_facts_to_sections(content: &str, facts: &[(String, String)]) -> String {
-    let mut result = ensure_standard_sections(content);
+    let mut result = content.to_string();
 
     for (section_raw, text) in facts {
         let Some(section) = normalize_section_name(section_raw) else {
@@ -439,41 +557,157 @@ fn append_pending(content: String, section: &str, text: &str) -> String {
     )
 }
 
+fn find_section_header_pos(content: &str, section: &str) -> Option<(usize, usize)> {
+    let target_canonical = normalize_section_name(section);
+    let mut offset = 0;
+    let mut alias_match: Option<(usize, usize)> = None;
+    for line in content.split_inclusive('\n') {
+        let line_no_nl = line.trim_end_matches(['\r', '\n']);
+        if let Some(heading) = parse_h1(line_no_nl) {
+            if heading == section {
+                return Some((offset, line_no_nl.len()));
+            }
+            if alias_match.is_none()
+                && target_canonical.is_some()
+                && normalize_section_name(&heading) == target_canonical
+            {
+                alias_match = Some((offset, line_no_nl.len()));
+            }
+        }
+        offset += line.len();
+    }
+    alias_match
+}
+
 fn insert_bullet_in_section(content: &str, section: &str, text: &str) -> String {
     let header = format!("# {section}");
-    let Some(pos) = find_section_header_pos(content, section) else {
-        let mut result = content.to_string();
-        if !result.ends_with('\n') {
-            result.push('\n');
+    let bullet_line = if text.starts_with('-') {
+        text.to_string()
+    } else {
+        format!("- {text}")
+    };
+    let Some((pos, header_len)) = find_section_header_pos(content, section) else {
+        let mut result = content.trim_end().to_string();
+        if !result.is_empty() {
+            result.push_str("\n\n");
         }
-        result.push_str(&format!("\n{header}\n- {text}\n"));
+        result.push_str(&format!("{header}\n{bullet_line}\n"));
         return result;
     };
-    let after_header = pos + header.len();
+    let after_header = pos + header_len;
     let next_section = content[after_header..]
         .find("\n# ")
         .map(|p| after_header + p)
         .unwrap_or(content.len());
+    let mut insert_at = next_section;
+    while insert_at > after_header && content.as_bytes()[insert_at - 1] == b'\n' {
+        insert_at -= 1;
+    }
     let mut result = content.to_string();
-    let bullet = if text.starts_with('-') {
-        format!("\n{text}")
-    } else {
-        format!("\n- {text}")
-    };
-    result.insert_str(next_section, &bullet);
+    result.insert_str(insert_at, &format!("\n{bullet_line}"));
     result
 }
 
-fn find_section_header_pos(content: &str, section: &str) -> Option<usize> {
-    let needle = format!("# {section}");
-    let mut offset = 0;
-    for line in content.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n']).trim() == needle {
-            return Some(offset);
-        }
-        offset += line.len();
+/// Normalize text for exact bullet comparison (strips punctuation/case).
+fn normalize_bullet_key(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Insert a single fact into its canonical section lazily without creating empty sections.
+pub fn insert_fact_bullet(content: &str, section_raw: &str, text: &str) -> String {
+    let Some(section) = normalize_section_name(section_raw) else {
+        return content.to_string();
+    };
+    let needle = normalize_bullet_key(text);
+    if content.lines().any(|line| {
+        is_bullet(line) && normalize_bullet_key(bullet_text(line)) == needle
+    }) {
+        return content.to_string();
     }
-    None
+    insert_bullet_in_section(content, section, text)
+}
+
+/// Replace an existing bullet matching `old_text` with `new_text` (or insert
+/// into `section_hint` if the old bullet wasn't found in markdown).
+pub fn replace_bullet_text(
+    content: &str,
+    section_hint: Option<&str>,
+    old_text: &str,
+    new_text: &str,
+) -> (String, bool) {
+    let old_key = normalize_bullet_key(old_text);
+    let mut replaced = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in content.lines() {
+        if !replaced && is_bullet(line) {
+            let candidate = bullet_text(line);
+            let matched = normalize_bullet_key(candidate) == old_key
+                || candidate
+                    .split_once("] ")
+                    .is_some_and(|(_, t)| normalize_bullet_key(t) == old_key);
+            if matched {
+                let bullet = if new_text.starts_with('-') {
+                    new_text.to_string()
+                } else {
+                    format!("- {new_text}")
+                };
+                lines.push(bullet);
+                replaced = true;
+                continue;
+            }
+        }
+        lines.push(line.to_string());
+    }
+    if replaced {
+        let mut out = lines.join("\n");
+        if content.ends_with('\n') {
+            out.push('\n');
+        }
+        return (out, true);
+    }
+    if let Some(sec) = section_hint {
+        return (insert_fact_bullet(content, sec, new_text), true);
+    }
+    (content.to_string(), false)
+}
+
+/// Remove any bullet matching `old_text` across `agverse.md`.
+pub fn remove_bullet_text(content: &str, old_text: &str) -> (String, bool) {
+    let old_key = normalize_bullet_key(old_text);
+    if old_key.is_empty() {
+        return (content.to_string(), false);
+    }
+    let mut removed = false;
+    let kept: Vec<&str> = content
+        .lines()
+        .filter(|line| {
+            if !is_bullet(line) {
+                return true;
+            }
+            let candidate = bullet_text(line);
+            let matched = normalize_bullet_key(candidate) == old_key
+                || candidate
+                    .split_once("] ")
+                    .is_some_and(|(_, t)| normalize_bullet_key(t) == old_key);
+            if matched {
+                removed = true;
+                false
+            } else {
+                true
+            }
+        })
+        .collect();
+    if !removed {
+        return (content.to_string(), false);
+    }
+    let mut out = kept.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, true)
 }
 
 fn remove_conflicts_in_section(content: &str, section: &str, new_text: &str) -> String {
@@ -599,9 +833,10 @@ pub fn trim_to_soft_limit(content: &str, soft_limit: usize) -> (String, usize) {
     let (preamble, mut sections) = parse_sections(content);
     let mut trimmed = 0;
     const TRIM_ORDER: &[&str] = &[
-        "Architecture Decisions",
+        "Architecture & Conventions",
         "Project Overview",
         "Tech Stack & Commands",
+        "Personal Notes & Context",
     ];
 
     for section in TRIM_ORDER {
@@ -676,6 +911,33 @@ pub fn maintain_agverse_file(path: &std::path::Path) -> anyhow::Result<MaintainR
     Ok(report)
 }
 
+pub fn agverse_backup_path(path: &std::path::Path) -> std::path::PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".prev.bak");
+    std::path::PathBuf::from(os)
+}
+
+pub fn has_agverse_backup(path: &std::path::Path) -> bool {
+    agverse_backup_path(path).is_file()
+}
+
+pub fn save_agverse_backup(
+    path: &std::path::Path,
+    content: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    let backup = agverse_backup_path(path);
+    atomic_write(&backup, content)?;
+    Ok(backup)
+}
+
+pub fn restore_agverse_backup(path: &std::path::Path) -> anyhow::Result<String> {
+    let backup = agverse_backup_path(path);
+    let restored = std::fs::read_to_string(&backup)
+        .map_err(|e| anyhow::anyhow!("No previous agverse.md backup available to restore: {e}"))?;
+    atomic_write(path, &restored)?;
+    Ok(restored)
+}
+
 fn atomic_write(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -694,22 +956,44 @@ fn parse_sections(content: &str) -> (String, HashMap<String, String>) {
     let mut current: Option<String> = None;
     let mut body = String::new();
 
+    let mut flush = |name: String, raw_body: String| {
+        // Canonicalize bilingual/alias headings (e.g. `# 个人偏好 / 用户规则 (User Preferences)`)
+        // into one standard key and merge bodies cleanly when duplicate sections exist.
+        let key = normalize_section_name(&name)
+            .map(str::to_string)
+            .unwrap_or(name);
+        let cleaned = raw_body.trim_end().to_string();
+        match sections.get_mut(&key) {
+            Some(existing) => {
+                if !cleaned.is_empty() {
+                    if !existing.is_empty() {
+                        existing.push('\n');
+                    }
+                    existing.push_str(&cleaned);
+                }
+            }
+            None => {
+                sections.insert(key, cleaned);
+            }
+        }
+    };
+
     for line in content.lines() {
         if let Some(name) = parse_h1(line) {
             if let Some(prev) = current.take() {
-                sections.insert(prev, body.trim_end().to_string());
+                flush(prev, std::mem::take(&mut body));
             } else if !body.is_empty() {
                 preamble = body.trim_end().to_string();
+                body.clear();
             }
             current = Some(name);
-            body = String::new();
         } else {
             body.push_str(line);
             body.push('\n');
         }
     }
     if let Some(prev) = current {
-        sections.insert(prev, body.trim_end().to_string());
+        flush(prev, body);
     } else if preamble.is_empty() {
         preamble = body.trim_end().to_string();
     } else {
@@ -757,15 +1041,11 @@ fn rebuild_markdown(preamble: &str, sections: &HashMap<String, String>) -> Strin
         rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
     });
     for name in names {
-        let body = sections.get(&name).map(|s| s.as_str()).unwrap_or("");
-        out.push_str(&format!("# {name}\n"));
-        if !body.is_empty() {
-            out.push_str(body);
-            if !body.ends_with('\n') {
-                out.push('\n');
-            }
+        let body = sections.get(&name).map(|s| s.as_str()).unwrap_or("").trim();
+        if body.is_empty() {
+            continue;
         }
-        out.push('\n');
+        out.push_str(&format!("# {name}\n{body}\n\n"));
     }
     out
 }
@@ -794,18 +1074,34 @@ mod tests {
     fn normalize_section_aliases() {
         assert_eq!(
             normalize_section_name("architecture decisions"),
-            Some("Architecture Decisions")
+            Some("Architecture & Conventions")
         );
         assert_eq!(
             normalize_section_name("User Preferences"),
-            Some("User Preferences")
+            Some("User Profile & Preferences")
+        );
+        assert_eq!(
+            normalize_section_name("Personal Notes"),
+            Some("Personal Notes & Context")
+        );
+        assert_eq!(
+            normalize_section_name("Agent 人格 / 交互风格"),
+            Some("Agent Persona & Rules")
+        );
+        assert_eq!(
+            normalize_section_name("编码规范 (Coding Conventions)"),
+            Some("Global Coding Conventions")
+        );
+        assert_eq!(
+            normalize_section_name("Known Projects (catalog)"),
+            Some("Known Projects")
         );
         assert_eq!(normalize_section_name("Pending Notes"), None);
     }
 
     #[test]
     fn prepare_excludes_pending_by_default() {
-        let md = "# User Preferences\n- likes rust\n\n# Pending Notes\n- [Architecture Decisions] too detailed dump\n";
+        let md = "# User Profile & Preferences\n- likes rust\n\n# Pending Notes\n- [Architecture & Conventions] too detailed dump\n";
         let out = prepare_for_injection(md, &InjectOptions::default());
         assert!(out.contains("likes rust"));
         assert!(!out.contains("too detailed dump"));
@@ -814,7 +1110,7 @@ mod tests {
 
     #[test]
     fn prepare_respects_budget() {
-        let mut md = String::from("# User Preferences\n- short pref\n\n# Architecture Decisions\n");
+        let mut md = String::from("# User Profile & Preferences\n- short pref\n\n# Architecture & Conventions\n");
         for i in 0..80 {
             md.push_str(&format!(
                 "- decision number {i} with lots of padding text to inflate size\n"
@@ -835,7 +1131,7 @@ mod tests {
     fn classify_rejects_line_refs_and_transient() {
         assert_eq!(
             classify_fact(
-                "Architecture Decisions",
+                "Architecture & Conventions",
                 "Bug in core/src/runtime/run.rs:1325 needs fix"
             ),
             FactDisposition::ArchivalOnly
@@ -849,46 +1145,54 @@ mod tests {
         );
         assert_eq!(
             classify_fact(
-                "User Preferences",
+                "User Profile & Preferences",
                 "User prefers English responses matching input language"
+            ),
+            FactDisposition::AlwaysOn
+        );
+        assert_eq!(
+            classify_fact(
+                "Personal Notes & Context",
+                "User works in quantitative finance focusing on Model Risk"
             ),
             FactDisposition::AlwaysOn
         );
     }
 
     #[test]
-    fn append_ensures_sections_and_avoids_pending() {
+    fn append_creates_only_needed_sections_lazily_and_avoids_pending() {
         let content = "# Project Overview\n\nSome overview.\n";
         let facts = vec![(
             "User Preferences".to_string(),
             "User prefers dark mode".to_string(),
         )];
         let result = append_facts_to_sections(content, &facts);
-        assert!(result.contains("# User Preferences"));
+        assert!(result.contains("# User Profile & Preferences"));
         assert!(result.contains("- User prefers dark mode"));
         assert!(!result.contains("# Pending Notes"));
+        // Lazy: unpopulated sections must NOT be dumped as empty headers!
+        assert!(!result.contains("# Tech Stack & Commands"));
+        assert!(!result.contains("# Known Projects"));
     }
 
     #[test]
     fn append_replaces_conflicting_fact() {
-        let content = ensure_standard_sections(
-            "# Architecture Decisions\n- Use PostgreSQL for local storage\n",
-        );
+        let content = "# Architecture & Conventions\n- Use PostgreSQL for local storage\n";
         let facts = vec![(
             "Architecture Decisions".to_string(),
             "Use SQLite for local storage".to_string(),
         )];
-        let result = append_facts_to_sections(&content, &facts);
+        let result = append_facts_to_sections(content, &facts);
         assert!(result.contains("SQLite"));
         assert!(!result.contains("PostgreSQL"));
     }
 
     #[test]
     fn clear_and_promote_pending() {
-        let md = "# User Preferences\n\n# Pending Notes\n- [User Preferences] likes tea\n- [Weird] keep me\n";
+        let md = "# User Profile & Preferences\n\n# Pending Notes\n- [User Preferences] likes tea\n- [Weird] keep me\n";
         let (promoted_md, n) = promote_pending_notes(md);
         assert_eq!(n, 1);
-        assert!(promoted_md.contains("# User Preferences"));
+        assert!(promoted_md.contains("# User Profile & Preferences"));
         assert!(promoted_md.contains("likes tea"));
         assert!(promoted_md.contains("keep me"));
 
@@ -909,8 +1213,96 @@ mod tests {
     fn scope_routing() {
         assert_eq!(scope_for_section("User Preferences"), FactScope::Global);
         assert_eq!(
+            scope_for_section("Personal Notes & Context"),
+            FactScope::Global
+        );
+        assert_eq!(
+            scope_for_section("Global Coding Conventions"),
+            FactScope::Global
+        );
+        assert_eq!(scope_for_section("Agent Persona & Rules"), FactScope::Global);
+        assert_eq!(scope_for_section("Known Projects"), FactScope::Global);
+        assert_eq!(
             scope_for_section("Architecture Decisions"),
             FactScope::Project
         );
+        assert_eq!(
+            scope_for_section("Tech Stack & Commands"),
+            FactScope::Project
+        );
+    }
+
+    #[test]
+    fn bilingual_headings_are_recognized_deduplicated_and_empty_sections_pruned() {
+        let md = "# 个人偏好 / 用户规则 (User Preferences)\n- 默认用中文回答\n\n# User Preferences\n\n# Tech Stack & Commands\n\n# 架构决策 (Architecture Decisions)\n- 本地数据统一用 SQLite\n";
+        let (maintained, _) = maintain_agverse_content(md);
+        assert_eq!(
+            maintained.matches("# User Profile & Preferences").count(),
+            1,
+            "duplicate bilingual + English sections must merge into one canonical section:\n{maintained}"
+        );
+        assert!(maintained.contains("默认用中文回答"));
+        assert!(maintained.contains("本地数据统一用 SQLite"));
+        assert!(
+            !maintained.contains("# Tech Stack & Commands"),
+            "empty sections must be pruned lazily:\n{maintained}"
+        );
+    }
+
+    #[test]
+    fn detect_primary_language_handles_mixed_chinese_tech_and_english() {
+        let zh_tech = "# User Profile & Preferences\n- 用户是量化分析师，主力使用 Rust、DeepSeek 和 Tauri。\n- 偏好简洁直接的中文沟通。";
+        assert!(detect_primary_language(zh_tech).starts_with("Chinese"));
+
+        let en_doc = "# User Profile & Preferences\n- User prefers Rust and SQLite for local agent apps.\n- Keep responses concise and direct.";
+        assert_eq!(detect_primary_language(en_doc), "English");
+    }
+
+    #[test]
+    fn backup_and_restore_roundtrip() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("agverse.md");
+        std::fs::write(&path, "# User Profile & Preferences\n- Original\n").unwrap();
+        assert!(!has_agverse_backup(&path));
+        save_agverse_backup(&path, "# User Profile & Preferences\n- Original\n").unwrap();
+        assert!(has_agverse_backup(&path));
+        std::fs::write(&path, "# User Profile & Preferences\n- Reorganized\n").unwrap();
+        let restored = restore_agverse_backup(&path).unwrap();
+        assert!(restored.contains("Original"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), restored);
+    }
+
+    #[test]
+    fn cjk_conflict_detection_and_prefix_safety() {
+        // Chinese similar sentences should detect conflict via CJK bigrams
+        assert!(facts_conflict(
+            "默认回复使用极简中文风格输出",
+            "默认回复使用极简英文风格输出"
+        ));
+        // Unrelated bullets sharing only a short boilerplate prefix must NOT falsely kill each other
+        assert!(!facts_conflict(
+            "In this Rust workspace, use Vitest for frontend unit testing",
+            "In this Rust workspace, use Tailwind CSS for layout and styling"
+        ));
+    }
+
+    #[test]
+    fn replace_and_remove_bullet_work_precisely() {
+        let md = "# User Preferences\n- Use npm for packages\n- Prefer concise replies\n";
+        let (updated, changed) = replace_bullet_text(
+            md,
+            Some("User Preferences"),
+            "Use npm for packages",
+            "Use pnpm for packages",
+        );
+        assert!(changed);
+        assert!(updated.contains("- Use pnpm for packages"));
+        assert!(!updated.contains("Use npm"));
+        assert!(updated.contains("- Prefer concise replies"));
+
+        let (removed_md, removed) = remove_bullet_text(&updated, "Use pnpm for packages");
+        assert!(removed);
+        assert!(!removed_md.contains("Use pnpm"));
+        assert!(removed_md.contains("- Prefer concise replies"));
     }
 }

@@ -15,14 +15,14 @@
 use anyhow::{Context as _, Result};
 use chrono::Utc;
 use serde_json::Value;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use crate::types::AgentEvent;
 
 /// Sink that records the [`AgentEvent`] stream to a JSONL file.
 pub struct TraceCollector {
-    file: std::fs::File,
+    file: BufWriter<std::fs::File>,
     task_id: String,
     max_line_chars: usize,
 }
@@ -41,7 +41,7 @@ impl TraceCollector {
             .open(&path)
             .with_context(|| format!("failed to open trace file: {path:?}"))?;
         Ok(Self {
-            file,
+            file: BufWriter::with_capacity(32 * 1024, file),
             task_id: task_id.to_string(),
             max_line_chars: 64 * 1024,
         })
@@ -118,6 +118,12 @@ impl TraceCollector {
         } else {
             self.file.write_all(line.as_bytes()).map_err(Into::into)
         }
+    }
+}
+
+impl Drop for TraceCollector {
+    fn drop(&mut self) {
+        let _ = self.file.flush();
     }
 }
 

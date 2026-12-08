@@ -122,6 +122,70 @@ impl AgentMemoryStore {
         Ok(id)
     }
 
+    /// Store a `(user, assistant)` conversation turn pair using a single batched
+    /// ONNX embedding call (computed outside the SQLite lock) and a single
+    /// `BEGIN IMMEDIATE` transaction (1 WAL commit instead of 2).
+    pub fn store_pair(
+        &self,
+        memory_key: &str,
+        agent_id: &str,
+        user_content: &str,
+        assistant_content: &str,
+        source: &str,
+    ) -> Result<()> {
+        let mut items: Vec<(&str, &str)> = Vec::with_capacity(2);
+        items.push(("user", user_content));
+        if !assistant_content.is_empty() {
+            items.push(("assistant", assistant_content));
+        }
+
+        let embeddings: Vec<Vec<u8>> = if let Some(ref model) = self.embedding_model {
+            let texts: Vec<String> = items.iter().map(|(_, c)| (*c).to_string()).collect();
+            let vecs = model.embed(&texts)?;
+            vecs.into_iter().map(|v| embedding_to_bytes(&v)).collect()
+        } else {
+            vec![Vec::new(); items.len()]
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let mut db = self.storage.conn();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO agent_memory \
+                 (id, agent_id, memory_key, role, content, embedding, importance, \
+                 memory_strength, access_count, last_accessed_at, category, source, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1.0, 0, NULL, ?8, ?9, ?10)",
+            )?;
+            for ((role, content), embedding_bytes) in items.iter().zip(embeddings.iter()) {
+                let id = uuid::Uuid::new_v4().to_string();
+                let importance = self.scorer.auto_rate_importance(content, role);
+                let category_str = match MemoryCategory::classify(content, role) {
+                    MemoryCategory::Conversation => "Conversation",
+                    MemoryCategory::Decision => "Decision",
+                    MemoryCategory::Code => "Code",
+                    MemoryCategory::Preference => "Preference",
+                    MemoryCategory::Trivia => "Trivia",
+                };
+                stmt.execute(rusqlite::params![
+                    id,
+                    agent_id,
+                    memory_key,
+                    role,
+                    content,
+                    embedding_bytes,
+                    importance,
+                    category_str,
+                    source,
+                    now,
+                ])
+                .context("failed to store agent memory")?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // ── Search ──────────────────────────────────────────────────────
 
     /// Search agent memory. Uses vector similarity when an embedding model is
@@ -157,7 +221,7 @@ impl AgentMemoryStore {
         query: &str,
         top_k: usize,
     ) -> Result<Vec<AgentMemoryRecord>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let fts_query = build_fts_query(query);
 
         let mut candidates: Vec<i64> = Vec::new();
@@ -228,7 +292,7 @@ impl AgentMemoryStore {
         query_text: &str,
         top_k: usize,
     ) -> Result<Vec<AgentMemoryRecord>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
 
         let rowids = collect_candidates(&db, memory_key, query_text);
         if rowids.is_empty() {

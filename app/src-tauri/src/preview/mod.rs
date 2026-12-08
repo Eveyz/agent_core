@@ -55,6 +55,15 @@ pub(crate) fn resolve_preview_workspace(
         return Ok(("__adhoc_chat__".to_string(), canonical));
     }
 
+    let worktrees_dir = agent_core::paths::session_worktrees_dir();
+    let worktrees_root = worktrees_dir.canonicalize().unwrap_or(worktrees_dir);
+    if canonical.starts_with(&worktrees_root) {
+        let workspace_id = session_id
+            .map(|sid| format!("worktree:{sid}"))
+            .unwrap_or_else(|| "__adhoc_chat__".to_string());
+        return Ok((workspace_id, canonical));
+    }
+
     if let Some(sid) = session_id {
         let session_cwd = agent_core::paths::session_dir(sid);
         let _ = std::fs::create_dir_all(&session_cwd);
@@ -74,6 +83,12 @@ fn resolve_workspace_path(
     workspace_id: &str,
     session_id: Option<&str>,
 ) -> Result<PathBuf, String> {
+    if let Some(sid) = workspace_id.strip_prefix("worktree:") {
+        let ws = agent_core::paths::session_worktree_dir(sid);
+        if ws.is_dir() {
+            return Ok(ws);
+        }
+    }
     if workspace_id == "__adhoc_chat__" {
         if let Some(sid) = session_id {
             let session_cwd = agent_core::paths::session_dir(sid);

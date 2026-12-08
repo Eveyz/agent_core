@@ -23,8 +23,35 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+const MAX_STATIC_REGISTRY_DEF_CACHE: usize = 128;
+
+static STATIC_TOOL_DEF_CACHE: OnceLock<Mutex<HashMap<String, ToolDefinition>>> = OnceLock::new();
+static STATIC_VALIDATOR_CACHE: OnceLock<Mutex<HashMap<String, Arc<jsonschema::Validator>>>> =
+    OnceLock::new();
+static STATIC_REGISTRY_DEFS_CACHE: OnceLock<
+    Mutex<HashMap<String, (Arc<Vec<ToolDefinition>>, usize)>>,
+> = OnceLock::new();
+
+fn cached_static_tool_definition(tool: &dyn Tool) -> ToolDefinition {
+    let cache = STATIC_TOOL_DEF_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let name = tool.name();
+    if let Some(existing) = cache.lock().get(name) {
+        return existing.clone();
+    }
+    let def = ToolDefinition {
+        tool_type: "function".to_string(),
+        function: FunctionSchema {
+            name: tool.api_name(),
+            description: tool.description().to_string(),
+            parameters: canonicalize_json_object(&tool.parameters_schema()),
+        },
+    };
+    cache.lock().insert(name.to_string(), def.clone());
+    def
+}
 
 /// Try to acquire the MemoryManager lock with a timeout.
 /// Returns `Ok(guard)` on success, or a JSON busy-message string to return to the LLM.
@@ -89,6 +116,22 @@ pub trait Tool: Send + Sync {
     /// take a zero-channel fast path in `ToolOrchestrator`.
     fn supports_streaming(&self) -> bool {
         false
+    }
+
+    /// Whether this tool's `api_name`, `description`, and `parameters_schema`
+    /// are immutable process-wide constants. Returning `true` allows
+    /// `ToolRegistry` to share canonicalized `ToolDefinition`s, token counts,
+    /// and compiled `jsonschema::Validator`s across all subagent spawns.
+    fn has_static_schema(&self) -> bool {
+        false
+    }
+
+    /// Optional grace window for cooperative cancellation in `ToolOrchestrator`.
+    /// Tools managing child runtimes/tasks (`subagent`, `subagents`, `task_execute`)
+    /// return `Some(duration)` so parent cancellation lets them complete async
+    /// clean exit (process reap, JoinSet drain, transcript/SQLite flush) before drop.
+    fn cancel_grace_period(&self) -> Option<Duration> {
+        None
     }
 }
 
@@ -216,20 +259,44 @@ impl ToolRegistry {
     /// Cached `(definitions, serialized_token_estimate)` so callers avoid
     /// re-serializing 50+ tool schemas to JSON on every turn.
     pub fn tool_definitions_with_tokens(&self) -> (Arc<Vec<ToolDefinition>>, usize) {
-        let mut cache = self.cached_definitions.lock();
-        if let Some((ref defs, tokens)) = *cache {
-            return (defs.clone(), tokens);
+        {
+            let cache = self.cached_definitions.lock();
+            if let Some((ref defs, tokens)) = *cache {
+                return (defs.clone(), tokens);
+            }
         }
+
+        let all_static = !self.tools.is_empty()
+            && self.tools.values().all(|t| t.has_static_schema());
+        let static_fp = if all_static {
+            let fp = self.registry_fingerprint();
+            let global = STATIC_REGISTRY_DEFS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some((defs, tokens)) = global.lock().get(&fp) {
+                let hit = (defs.clone(), *tokens);
+                *self.cached_definitions.lock() = Some((hit.0.clone(), hit.1));
+                return hit;
+            }
+            Some(fp)
+        } else {
+            None
+        };
+
         let mut defs: Vec<_> = self
             .tools
             .values()
-            .map(|t| ToolDefinition {
-                tool_type: "function".to_string(),
-                function: FunctionSchema {
-                    name: t.api_name(),
-                    description: t.description().to_string(),
-                    parameters: canonicalize_json_object(&t.parameters_schema()),
-                },
+            .map(|t| {
+                if t.has_static_schema() {
+                    cached_static_tool_definition(t.as_ref())
+                } else {
+                    ToolDefinition {
+                        tool_type: "function".to_string(),
+                        function: FunctionSchema {
+                            name: t.api_name(),
+                            description: t.description().to_string(),
+                            parameters: canonicalize_json_object(&t.parameters_schema()),
+                        },
+                    }
+                }
             })
             .collect();
         defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
@@ -241,7 +308,14 @@ impl ToolRegistry {
                 .unwrap_or(0)
         };
         let arc = Arc::new(defs);
-        *cache = Some((arc.clone(), tokens));
+        if let Some(fp) = static_fp {
+            let global = STATIC_REGISTRY_DEFS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = global.lock();
+            if guard.len() < MAX_STATIC_REGISTRY_DEF_CACHE {
+                guard.insert(fp, (arc.clone(), tokens));
+            }
+        }
+        *self.cached_definitions.lock() = Some((arc.clone(), tokens));
         (arc, tokens)
     }
 
@@ -255,7 +329,24 @@ impl ToolRegistry {
             .with_context(|| format!("tool '{name}' not found"))?;
         let internal_name = tool.name();
 
-        let validator = {
+        let validator = if tool.has_static_schema() {
+            let global = STATIC_VALIDATOR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+            let cached = global.lock().get(internal_name).cloned();
+            match cached {
+                Some(v) => v,
+                None => {
+                    let schema = tool.parameters_schema();
+                    let compiled = Arc::new(
+                        jsonschema::validator_for(&schema)
+                            .context("failed to create JSON schema validator")?,
+                    );
+                    global
+                        .lock()
+                        .insert(internal_name.to_string(), compiled.clone());
+                    compiled
+                }
+            }
+        } else {
             let cached = self.cached_validators.lock().get(internal_name).cloned();
             match cached {
                 Some(v) => v,

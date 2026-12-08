@@ -38,7 +38,8 @@ impl Drop for ScriptPgidGuard {
 }
 
 pub fn is_skill_script_tool_name(name: &str) -> bool {
-    name.starts_with("skill.")
+    name == "skill_run_script"
+        || name.starts_with("skill.")
         || (name.starts_with("skill_")
             && !matches!(
                 name,
@@ -50,6 +51,173 @@ pub fn is_skill_script_tool_name(name: &str) -> bool {
                     | "skill_list_resources"
                     | "skill_read_resource"
             ))
+}
+
+/// Fixed proxy tool that executes scripts belonging to currently active skills.
+///
+/// Unlike dynamically registering `skill.<name>.<script>` tools into the
+/// `ToolRegistry` on every activation, registering `skill_run_script` ONCE at
+/// Run startup keeps the `tools[]` schema array and Stable `tool_catalog`
+/// completely frozen across skill loads/unloads — preserving prompt KV cache.
+pub struct SkillRunScriptTool {
+    manager: Arc<Mutex<crate::skills::SkillManager>>,
+    supervisor: Option<Arc<Mutex<ProcessSupervisor>>>,
+    /// When `Some`, restricts execution to an explicit allowlist of skill names
+    /// (used by subagents). When `None`, requires the skill to be active in the
+    /// calling session (`_session_id`).
+    allowed_skills: Option<Vec<String>>,
+}
+
+impl SkillRunScriptTool {
+    pub fn new(manager: Arc<Mutex<crate::skills::SkillManager>>) -> Self {
+        Self {
+            manager,
+            supervisor: None,
+            allowed_skills: None,
+        }
+    }
+
+    pub fn scoped(
+        manager: Arc<Mutex<crate::skills::SkillManager>>,
+        allowed_skills: Vec<String>,
+    ) -> Self {
+        Self {
+            manager,
+            supervisor: None,
+            allowed_skills: Some(allowed_skills),
+        }
+    }
+
+    pub fn with_supervisor(mut self, sup: Arc<Mutex<ProcessSupervisor>>) -> Self {
+        self.supervisor = Some(sup);
+        self
+    }
+}
+
+#[async_trait]
+impl Tool for SkillRunScriptTool {
+    fn name(&self) -> &str {
+        "skill_run_script"
+    }
+
+    fn description(&self) -> &str {
+        "Run a script declared or provided by an active skill (listed under `### Active Scripts`). \
+Args: skill (string), script (string), args (optional JSON object converted to CLI flags matching the script's schema)."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "skill": {
+                    "type": "string",
+                    "description": "Name of an active skill providing the script"
+                },
+                "script": {
+                    "type": "string",
+                    "description": "Script name listed under Active Scripts"
+                },
+                "args": {
+                    "type": "object",
+                    "description": "Optional key-value arguments matching the script's schema"
+                }
+            },
+            "required": ["skill", "script"]
+        })
+    }
+
+    fn supports_streaming(&self) -> bool {
+        true
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, args: Value) -> Result<String> {
+        self.execute_with_stream(args, None, None).await
+    }
+
+    async fn execute_with_stream(
+        &self,
+        args: Value,
+        on_update: Option<ToolUpdateFn>,
+        event_sender: Option<EventSender>,
+    ) -> Result<String> {
+        let skill_name = args["skill"]
+            .as_str()
+            .context("missing required parameter 'skill'")?;
+        let script_name = args["script"]
+            .as_str()
+            .context("missing required parameter 'script'")?;
+        let session_id = args.get("_session_id").and_then(|v| v.as_str());
+
+        let script_args = match args.get("args") {
+            None | Some(Value::Null) => Value::Object(serde_json::Map::new()),
+            Some(v @ Value::Object(_)) => v.clone(),
+            Some(_) => anyhow::bail!("'args' must be a JSON object"),
+        };
+
+        // Resolve authorization, source directory, and script metadata under the
+        // lock, then drop the mutex BEFORE spawning the child process.
+        let (source_dir, script_entry) = {
+            let mgr = self.manager.lock();
+            if let Some(ref allowed) = self.allowed_skills {
+                if !allowed.iter().any(|s| s == skill_name) {
+                    anyhow::bail!(
+                        "skill '{skill_name}' is not authorized for this agent's script scope"
+                    );
+                }
+            } else if !mgr.is_active_for(session_id, skill_name) {
+                anyhow::bail!(
+                    "skill '{skill_name}' is not active in this session; call skill_load first"
+                );
+            }
+
+            let source_dir = mgr
+                .source_dir_of(skill_name)
+                .ok_or_else(|| anyhow::anyhow!("skill '{skill_name}' not found"))?
+                .to_path_buf();
+            let entry = mgr
+                .discover_scripts(skill_name)
+                .into_iter()
+                .find(|s| s.name == script_name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "script '{script_name}' not found in active skill '{skill_name}'"
+                    )
+                })?;
+            (source_dir, entry)
+        };
+
+        // Validate `args` against the script's declared JSON Schema when non-empty.
+        if script_entry
+            .schema
+            .as_object()
+            .is_some_and(|obj| !obj.is_empty())
+        {
+            if let Ok(validator) = jsonschema::validator_for(&script_entry.schema) {
+                let errors: Vec<String> = validator
+                    .iter_errors(&script_args)
+                    .map(|e| e.to_string())
+                    .collect();
+                if !errors.is_empty() {
+                    anyhow::bail!(
+                        "invalid args for skill '{skill_name}' script '{script_name}': {}",
+                        errors.join("; ")
+                    );
+                }
+            }
+        }
+
+        let mut runner = SkillScriptTool::new(skill_name, &script_entry, source_dir);
+        if let Some(ref sup) = self.supervisor {
+            runner = runner.with_supervisor(sup.clone());
+        }
+        runner
+            .execute_with_stream(script_args, on_update, event_sender)
+            .await
+    }
 }
 
 /// A tool that runs a script from an activated skill.
@@ -592,5 +760,62 @@ mod tests {
         assert_eq!(output, "eof-ok");
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
         assert_eq!(sup.lock().active_count(), 0);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn skill_run_script_enforces_activation_schema_and_executes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skill_dir = dir.path().join("ops");
+        std::fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        std::fs::write(
+            skill_dir.join("scripts/greet.sh"),
+            "#!/bin/sh\nprintf 'hello %s' \"$2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            r#"---
+name: ops
+description: Ops helper
+scripts:
+  - name: greet
+    description: Greet someone
+    file: scripts/greet.sh
+    schema: '{"type":"object","properties":{"who":{"type":"string"}},"required":["who"]}'
+---
+Body
+"#,
+        )
+        .unwrap();
+
+        let mut mgr = crate::skills::SkillManager::new(dir.path().to_path_buf());
+        mgr.scan().unwrap();
+        let mgr = Arc::new(Mutex::new(mgr));
+        let tool = SkillRunScriptTool::new(mgr.clone());
+
+        // Inactive skill is rejected
+        let err = tool
+            .execute(json!({"skill": "ops", "script": "greet", "args": {"who": "world"}, "_session_id": "s1"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not active"));
+
+        // Activate skill for session s1
+        assert!(mgr.lock().activate_for(Some("s1"), "ops"));
+
+        // Missing required schema property is rejected
+        let schema_err = tool
+            .execute(json!({"skill": "ops", "script": "greet", "args": {}, "_session_id": "s1"}))
+            .await
+            .unwrap_err();
+        assert!(schema_err.to_string().contains("invalid args"));
+
+        // Valid call executes script cleanly
+        let out = tool
+            .execute(json!({"skill": "ops", "script": "greet", "args": {"who": "world"}, "_session_id": "s1"}))
+            .await
+            .unwrap();
+        assert_eq!(out, "hello world");
     }
 }

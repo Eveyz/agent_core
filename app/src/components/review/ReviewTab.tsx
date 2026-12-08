@@ -8,9 +8,17 @@ import FoldVerticalIcon from 'lucide-react/dist/esm/icons/fold-vertical.mjs';
 import UnfoldVerticalIcon from 'lucide-react/dist/esm/icons/unfold-vertical.mjs';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
+import GitBranchIcon from 'lucide-react/dist/esm/icons/git-branch.mjs';
+import LayersIcon from 'lucide-react/dist/esm/icons/layers.mjs';
+import RefreshCwIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
 import { invoke } from '@tauri-apps/api/core';
 import { RootState } from '../../store';
 import { selectActiveSessionEntries } from '../../features/chat/selectors';
+import {
+  selectActiveSessionMeta,
+  type ApplyBackReport,
+  type WorkspaceDiffEntry,
+} from '../../features/project/projectSlice';
 import { basename, parseUnifiedDiff, parseEditSummary } from '../chat/turnHelpers';
 import { getFileIcon } from '../layout/FileTree';
 
@@ -281,12 +289,69 @@ export function ReviewTab() {
   fileContentsRef.current = fileContents;
 
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
+  const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
+  const activeSession = useSelector(selectActiveSessionMeta);
   const projects = useSelector((state: RootState) => state.project.projects);
   const activeProject = projects.find((p) => p.id === activeProjectId);
   const entries = useSelector(selectActiveSessionEntries);
+  const isIsolatedSession = activeSession?.workspace_mode === 'isolated';
+
+  const [isolatedChanges, setIsolatedChanges] = useState<WorkspaceDiffEntry[]>([]);
+  const [loadingIsolated, setLoadingIsolated] = useState(false);
+  const [applyingBack, setApplyingBack] = useState(false);
+  const [applyStatus, setApplyStatus] = useState<string | null>(null);
+  const [applyError, setApplyError] = useState<string | null>(null);
 
   const attemptedPathsRef = useRef<Set<string>>(new Set());
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Reset cached contents when switching sessions so relative paths resolve cleanly.
+  useEffect(() => {
+    attemptedPathsRef.current.clear();
+    setFileContents({});
+    setApplyStatus(null);
+    setApplyError(null);
+  }, [activeSessionId]);
+
+  const refreshIsolatedChanges = useCallback(async () => {
+    if (!activeSessionId || !isIsolatedSession) {
+      setIsolatedChanges([]);
+      return;
+    }
+    setLoadingIsolated(true);
+    try {
+      const diffs = await invoke<WorkspaceDiffEntry[]>('get_session_workspace_changes', {
+        sessionId: activeSessionId,
+      });
+      setIsolatedChanges(Array.isArray(diffs) ? diffs : []);
+    } catch {
+      setIsolatedChanges([]);
+    } finally {
+      setLoadingIsolated(false);
+    }
+  }, [activeSessionId, isIsolatedSession]);
+
+  useEffect(() => {
+    void refreshIsolatedChanges();
+  }, [refreshIsolatedChanges, entries.length]);
+
+  const handleApplyBack = useCallback(async () => {
+    if (!activeSessionId || applyingBack) return;
+    setApplyingBack(true);
+    setApplyStatus(null);
+    setApplyError(null);
+    try {
+      const report = await invoke<ApplyBackReport>('apply_session_changes_back', {
+        sessionId: activeSessionId,
+      });
+      setApplyStatus(report.summary);
+      await refreshIsolatedChanges();
+    } catch (err) {
+      setApplyError(String(err));
+    } finally {
+      setApplyingBack(false);
+    }
+  }, [activeSessionId, applyingBack, refreshIsolatedChanges]);
 
   const fetchFileContent = useCallback(async (path: string) => {
     if (fileContentsRef.current[path] !== undefined || attemptedPathsRef.current.has(path)) {
@@ -294,12 +359,14 @@ export function ReviewTab() {
     }
     attemptedPathsRef.current.add(path);
     try {
-      const content = await invoke<string>('read_file', { path });
+      const content = activeSessionId
+        ? await invoke<string>('read_session_file', { sessionId: activeSessionId, path })
+        : await invoke<string>('read_file', { path });
       setFileContents(prev => ({ ...prev, [path]: content }));
     } catch (err) {
       console.error("Failed to read file for diff context:", err);
     }
-  }, []);
+  }, [activeSessionId]);
 
   useEffect(() => {
     return () => {
@@ -575,6 +642,60 @@ export function ReviewTab() {
       </div>
       
       <div className="review-body" style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+        {isIsolatedSession && (
+          <div className="isolated-review-banner">
+            <div className="isolated-review-banner-top">
+              <span className="isolated-review-label">
+                {activeSession?.isolation_kind === 'git_worktree' ? (
+                  <GitBranchIcon size={13} />
+                ) : (
+                  <LayersIcon size={13} />
+                )}
+                <strong>
+                  {activeSession?.isolation_kind === 'git_worktree'
+                    ? `Worktree · ${activeSession.worktree_branch || 'isolated'}`
+                    : 'Isolated Snapshot (CoW)'}
+                </strong>
+                <span className="isolated-review-count">
+                  {isolatedChanges.length} {isolatedChanges.length === 1 ? 'change' : 'changes'}
+                </span>
+              </span>
+              <span className="isolated-review-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  onClick={() => void refreshIsolatedChanges()}
+                  disabled={loadingIsolated}
+                  title="Refresh isolated workspace changes"
+                >
+                  <RefreshCwIcon size={12} className={loadingIsolated ? 'animate-spin' : undefined} />
+                </button>
+                <button
+                  type="button"
+                  className="isolated-apply-btn"
+                  onClick={() => void handleApplyBack()}
+                  disabled={applyingBack || isolatedChanges.length === 0}
+                >
+                  {applyingBack ? 'Applying…' : 'Apply Back'}
+                </button>
+              </span>
+            </div>
+            {isolatedChanges.length > 0 && (
+              <div className="isolated-change-list">
+                {isolatedChanges.map((item) => (
+                  <div key={item.relative_path} className="isolated-change-row" title={item.relative_path}>
+                    <span className={`isolated-status-tag status-${item.status}`}>
+                      {item.status === 'added' ? 'A' : item.status === 'deleted' ? 'D' : 'M'}
+                    </span>
+                    <span className="isolated-change-path">{item.relative_path}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+            {applyStatus && <div className="isolated-apply-status">{applyStatus}</div>}
+            {applyError && <div className="isolated-apply-error">{applyError}</div>}
+          </div>
+        )}
         {modifiedFiles.length === 0 ? (
           <div className="empty-message">{t('chat.review.noChanges')}</div>
         ) : (

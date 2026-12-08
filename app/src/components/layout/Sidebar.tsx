@@ -44,6 +44,7 @@ import MoreHorizontalIcon from "lucide-react/dist/esm/icons/more-horizontal.mjs"
 import ClockIcon from "lucide-react/dist/esm/icons/clock.mjs";
 import PinIcon from "lucide-react/dist/esm/icons/pin.mjs";
 import PinOffIcon from "lucide-react/dist/esm/icons/pin-off.mjs";
+import GitBranchIcon from "lucide-react/dist/esm/icons/git-branch.mjs";
 const CronjobModal = lazy(() =>
   import("../ui/CronjobModal").then((m) => ({ default: m.CronjobModal })),
 );
@@ -427,16 +428,27 @@ export const Sidebar = memo(function Sidebar({
   );
 
   const handleNewSession = useCallback(
-    async (projectId: string) => {
+    async (projectId: string, workspaceMode?: "direct" | "isolated") => {
       if (creatingSession) return;
       setCreatingSession(true);
       try {
-        await dispatch(createSession(projectId));
+        await dispatch(
+          workspaceMode ? createSession({ projectId, workspaceMode }) : createSession(projectId),
+        ).unwrap();
+        onNavigate?.("chat");
+      } catch (err) {
+        if (workspaceMode === "isolated") {
+          await confirm({
+            title: t("sidebar.actions.newIsolatedSession"),
+            message: String(err),
+            confirmLabel: "OK",
+          });
+        }
       } finally {
         setCreatingSession(false);
       }
     },
-    [dispatch, creatingSession],
+    [dispatch, creatingSession, onNavigate, confirm, t],
   );
 
   const handleSelectSession = useCallback(
@@ -571,7 +583,18 @@ export const Sidebar = memo(function Sidebar({
               className="sidebar-context-trigger"
               onClick={(e) => {
                 e.stopPropagation();
-                handleNewSession(project.id);
+                void handleNewSession(project.id, "isolated");
+              }}
+              title={t("sidebar.actions.newIsolatedSession")}
+              aria-label={t("sidebar.actions.newIsolatedSession")}
+            >
+              <GitBranchIcon size={12} />
+            </button>
+            <button
+              className="sidebar-context-trigger"
+              onClick={(e) => {
+                e.stopPropagation();
+                void handleNewSession(project.id);
               }}
               title={t("sidebar.actions.newSession")}
             >

@@ -14,7 +14,20 @@
 
 use crate::types::Message;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+
+/// Max byte size retained for aged `ActivelyRead` tool results (e.g. `read_file`)
+/// once they leave the hot working window and compression engages.
+const AGED_READ_MAX_CHARS: usize = 4_096;
+/// Max byte size retained for aged `Incidental` tool results in the cold zone.
+const AGED_INCIDENTAL_MAX_CHARS: usize = 4_096;
+/// Max byte size retained for aged content-bearing tool-call arguments
+/// (`write_file`, `edit`, `repl`) after the corresponding tool call succeeded.
+const AGED_CONTENT_ARG_MAX_CHARS: usize = 4_096;
+const AGED_HEAD_LINES: usize = 15;
+const AGED_TAIL_LINES: usize = 15;
+const AGED_PART_MAX_CHARS: usize = 1_400;
 
 // Tool-result truncation (Stage 1) delegates to `hygiene::policy`, shared with
 // the hygiene layer so L2 (request) and L3 (persistent history) stay identical.
@@ -91,6 +104,10 @@ pub struct TurnSummary {
     pub files: SummaryFiles,
     #[serde(default)]
     pub errors_open: Vec<String>,
+    /// Errors resolved in this delta (removed from prior `errors_open` during merge;
+    /// not emitted in rendered summaries).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors_resolved: Vec<String>,
     #[serde(default)]
     pub facts: Vec<String>,
     #[serde(default)]
@@ -217,12 +234,32 @@ impl TurnSummary {
     /// Like [`Self::prompt_for_llm`], optionally prioritizing user-provided focus
     /// instructions (e.g. from `/compact <focus>`).
     pub fn prompt_for_llm_with_focus(turns_text: &str, focus: Option<&str>) -> String {
+        Self::prompt_for_llm_with_context(turns_text, focus, None)
+    }
+
+    /// Like [`Self::prompt_for_llm_with_focus`], also showing the existing
+    /// `[RollingSummary]` so multi-compaction sessions avoid duplicate bullets
+    /// and can mark resolved errors via `errors_resolved`.
+    pub fn prompt_for_llm_with_context(
+        turns_text: &str,
+        focus: Option<&str>,
+        prior_summary: Option<&TurnSummary>,
+    ) -> String {
         let focus_block = focus
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|f| {
                 format!(
                     "\n- User preservation focus (prioritize keeping these details in decisions/facts/notes): {f}"
+                )
+            })
+            .unwrap_or_default();
+        let prior_block = prior_summary
+            .map(TurnSummary::to_context_string)
+            .filter(|s| !s.trim().is_empty())
+            .map(|prior| {
+                format!(
+                    "\nExisting rolling summary (do NOT repeat unchanged items; list any now-fixed items from Open errors under `errors_resolved`):\n{prior}\n"
                 )
             })
             .unwrap_or_default();
@@ -233,6 +270,7 @@ Be concise. Extract only what matters for continuing the work.
 Rules:
 - Do NOT invent Done/In Progress / todo checklists (progress lives elsewhere).
 - Do NOT invent file paths (leave files empty or omit; the runtime merges a file ledger).
+- If an error from the existing summary was fixed in these turns, add a matching phrase to `errors_resolved`.
 - Prefer short bullets. Cap each list at a handful of items.{focus_block}
 
 {{
@@ -240,10 +278,11 @@ Rules:
   "decisions": ["non-obvious choices that cannot be inferred from files alone"],
   "files": {{ "read": [], "wrote": [], "deleted": [] }},
   "errors_open": ["still-open errors or problems"],
+  "errors_resolved": ["previously open errors that are now fixed"],
   "facts": ["important discoveries"],
   "notes": ["rare: user constraints, env quirks"]
 }}
-
+{prior_block}
 Conversation:
 {turns_text}
 
@@ -403,7 +442,16 @@ pub fn merge_summary(
     let decisions = merge_unique_capped(&old.decisions, &delta.decisions, MAX_DECISIONS);
     let facts = merge_unique_capped(&old.facts, &delta.facts, MAX_FACTS);
     let notes = merge_unique_capped(&old.notes, &delta.notes, MAX_NOTES);
-    let errors_open = merge_unique_capped(&old.errors_open, &delta.errors_open, MAX_ERRORS);
+    let surviving_old_errors: Vec<String> = if delta.errors_resolved.is_empty() {
+        old.errors_open.clone()
+    } else {
+        old.errors_open
+            .iter()
+            .filter(|open| !matches_any_resolved(open, &delta.errors_resolved))
+            .cloned()
+            .collect()
+    };
+    let errors_open = merge_unique_capped(&surviving_old_errors, &delta.errors_open, MAX_ERRORS);
 
     let mut read = merge_path_lists(&old.files.read, &delta.files.read, MAX_FILES_PER_BUCKET);
     let mut wrote = merge_path_lists(&old.files.wrote, &delta.files.wrote, MAX_FILES_PER_BUCKET);
@@ -437,9 +485,24 @@ pub fn merge_summary(
             deleted,
         },
         errors_open,
+        errors_resolved: Vec::new(),
         facts,
         notes,
     }
+}
+
+fn matches_any_resolved(open_err: &str, resolved: &[String]) -> bool {
+    let open_lower = open_err.trim().to_ascii_lowercase();
+    if open_lower.is_empty() {
+        return true;
+    }
+    resolved.iter().any(|r| {
+        let r_lower = r.trim().to_ascii_lowercase();
+        !r_lower.is_empty()
+            && (open_lower == r_lower
+                || open_lower.contains(&r_lower)
+                || r_lower.contains(&open_lower))
+    })
 }
 
 fn merge_unique_capped(a: &[String], b: &[String], cap: usize) -> Vec<String> {
@@ -715,51 +778,182 @@ impl Compressor {
 
     // ── Stage 2: dedupCompact ───────────────────────────────────────
 
-    /// Detect consecutive identical tool results and replace with references.
-    /// E.g., three identical `read_file("main.rs")` → keep first, reference others.
+    /// Detect identical tool results and collapse the **earlier** occurrences
+    /// while preserving the **latest** full copy closest to active working memory.
+    ///
+    /// Uses a fixed 40-byte `(sha256, len)` key instead of cloning multi-KB
+    /// payloads into the map, and avoids fragile `#idx` references that would
+    /// break when earlier turns are later dropped.
     /// Returns the number of messages deduplicated.
     pub fn dedup_compact(&self, messages: &mut Vec<Message>) -> usize {
         let mut deduped = 0;
-        let mut seen: HashMap<String, (usize, String)> = HashMap::new(); // content_hash → (msg_index, tool_name)
+        let mut latest_seen: HashMap<([u8; 32], usize), usize> = HashMap::new();
         let limit = snip_dedup_end(messages, self.gradient_keep_recent);
 
-        for i in 0..limit {
-            let (content, tool_name) = {
+        for i in (0..limit).rev() {
+            let Some((digest, content_len, preview, tool_name)) = ({
                 let msg = &messages[i];
                 if msg.role != crate::types::Role::Tool {
-                    continue;
+                    None
+                } else if let Some(content) = msg.content.as_deref() {
+                    if content.len() < 50
+                        || content.starts_with("[Earlier identical ")
+                        || content.starts_with("[Same as #")
+                    {
+                        None
+                    } else {
+                        let name = msg.name.as_deref().unwrap_or("");
+                        let mut hasher = Sha256::new();
+                        hasher.update((name.len() as u64).to_le_bytes());
+                        hasher.update(name.as_bytes());
+                        hasher.update(content.as_bytes());
+                        let digest: [u8; 32] = hasher.finalize().into();
+                        Some((
+                            digest,
+                            content.len(),
+                            truncate_preview(content, 200),
+                            name.to_string(),
+                        ))
+                    }
+                } else {
+                    None
                 }
-                let content = match &msg.content {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let name = msg.name.clone().unwrap_or_default();
-                (content.clone(), name)
+            }) else {
+                continue;
             };
 
-            // Skip very short results (< 50 chars) — not worth deduping
-            if content.len() < 50 {
-                continue;
-            }
-
-            let hash_key = format!("{}::{}", tool_name, content);
-
-            if let Some((first_idx, first_name)) = seen.get(&hash_key) {
-                let truncated = truncate_preview(&content, 200);
+            let key = (digest, content_len);
+            if latest_seen.contains_key(&key) {
+                let label = if tool_name.is_empty() {
+                    "tool"
+                } else {
+                    tool_name.as_str()
+                };
                 messages[i].content = Some(format!(
-                    "[Same as #{} — {}... ({} chars)]",
-                    first_idx + 1,
-                    truncated,
-                    content.len()
+                    "[Earlier identical {label} output superseded by a later turn — {preview} ({content_len} chars)]"
                 ));
-                let _ = first_name;
                 deduped += 1;
             } else {
-                seen.insert(hash_key, (i, tool_name));
+                latest_seen.insert(key, i);
             }
         }
 
         deduped
+    }
+
+    // ── Stage 3 / 5: ageMaskCompact (Gradient Observation Masking) ──
+
+    /// Topology-safe age-tiered observation masking over messages before the
+    /// active/hot window (`gradient_keep_recent` atomic groups):
+    ///
+    /// 1. Aged `ActivelyRead` tool results (`read_file`, `subagent`, `subagents`)
+    ///    exceeding `AGED_READ_MAX_CHARS` keep head+tail lines and mask the middle.
+    /// 2. Cold `Incidental` tool results (older than `gradient_keep_recent +
+    ///    gradient_snip_range` atomic groups, or before the latest real User turn)
+    ///    exceeding `AGED_INCIDENTAL_MAX_CHARS` keep head + error/signal lines + tail.
+    /// 3. Aged content-bearing tool-call arguments (`write_file`, `edit`, `repl`)
+    ///    exceeding `AGED_CONTENT_ARG_MAX_CHARS` whose tool result succeeded are
+    ///    compacted into valid JSON preserving target path metadata.
+    /// 4. Historical `Role::User` image attachments before the active User turn
+    ///    are stripped with a lightweight placeholder so old screenshots do not
+    ///    re-encode or consume vision tokens every turn.
+    ///
+    /// Preserves 100% valid `Assistant(tool_calls) <-> Tool` topology and handles
+    /// parallel multi-tool call batches cleanly.
+    pub fn age_mask_compact(&self, messages: &mut Vec<Message>) -> usize {
+        let limit = snip_dedup_end(messages, self.gradient_keep_recent);
+        if limit == 0 {
+            return 0;
+        }
+        let active_start = active_turn_start(messages);
+        let groups = partition_atomic_groups(&messages[..limit]);
+        let cold_group_end = groups.len().saturating_sub(self.gradient_snip_range);
+        let mut modified = 0usize;
+
+        for (group_idx, range) in groups.into_iter().enumerate() {
+            let is_cold = group_idx < cold_group_end || range.end <= active_start;
+            let first = range.start;
+
+            // 1. Strip aged image attachments on historical User messages.
+            if range.len() == 1
+                && first < active_start
+                && messages[first].role == crate::types::Role::User
+                && let Some(imgs) = messages[first].images.as_ref()
+                && !imgs.is_empty()
+            {
+                let count = imgs.len();
+                messages[first].images = None;
+                let note = format!(
+                    "[{count} earlier image attachment(s) omitted from aged turn]"
+                );
+                match messages[first].content.as_mut() {
+                    Some(c) if !c.trim().is_empty() => {
+                        c.push_str("\n\n");
+                        c.push_str(&note);
+                    }
+                    _ => messages[first].content = Some(note),
+                }
+                modified += 1;
+                continue;
+            }
+
+            // 2. Atomic Assistant(tool_calls) + Tool results group.
+            if messages[first].role == crate::types::Role::Assistant
+                && messages[first]
+                    .tool_calls
+                    .as_ref()
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                // Map tool_call_id -> whether the corresponding tool result succeeded.
+                let mut call_succeeded: HashMap<String, bool> = HashMap::new();
+                for msg in &messages[(first + 1)..range.end] {
+                    if msg.role == crate::types::Role::Tool
+                        && let Some(id) = msg.tool_call_id.as_deref()
+                    {
+                        let ok = !tool_output_looks_like_error(msg.content.as_deref().unwrap_or(""));
+                        call_succeeded.insert(id.to_string(), ok);
+                    }
+                }
+
+                // Compact oversized content-bearing tool_calls.arguments once succeeded.
+                if let Some(calls) = messages[first].tool_calls.as_mut() {
+                    for call in calls.iter_mut() {
+                        if matches!(
+                            call.function.name.as_str(),
+                            "write_file" | "edit" | "repl"
+                        ) && call.function.arguments.len() > AGED_CONTENT_ARG_MAX_CHARS
+                            && call_succeeded.get(&call.id).copied().unwrap_or(false)
+                            && let Some(compacted) =
+                                compact_aged_content_args(&call.function.arguments)
+                        {
+                            call.function.arguments = compacted;
+                            modified += 1;
+                        }
+                    }
+                }
+
+                // Mask oversized aged Tool results inside this group.
+                for msg in &mut messages[(first + 1)..range.end] {
+                    if msg.role != crate::types::Role::Tool {
+                        continue;
+                    }
+                    if mask_aged_tool_message(msg, is_cold) {
+                        modified += 1;
+                    }
+                }
+                continue;
+            }
+
+            // 3. Standalone Tool message (e.g. unit test fixtures without Assistant).
+            if range.len() == 1
+                && messages[first].role == crate::types::Role::Tool
+                && mask_aged_tool_message(&mut messages[first], is_cold)
+            {
+                modified += 1;
+            }
+        }
+
+        modified
     }
 
     // ── Stage 3: chunkCompact ───────────────────────────────────────
@@ -850,8 +1044,10 @@ impl Compressor {
         }
 
         let split_idx = turn_boundaries[num_turns_to_summarize];
+        let prior_summary = find_rolling_summary(messages);
         let turns_text = format_messages_for_summary(&messages[..split_idx]);
-        let prompt = TurnSummary::prompt_for_llm(&turns_text);
+        let prompt =
+            TurnSummary::prompt_for_llm_with_context(&turns_text, None, prior_summary.as_ref());
 
         Some(SummarizeRequest {
             turns_text,
@@ -912,8 +1108,13 @@ impl Compressor {
                 }
             }
             let split_idx = real_user_indices[chosen_turn_count];
+            let prior_summary = find_rolling_summary(messages);
             let turns_text = format_messages_for_summary(&messages[..split_idx]);
-            let prompt = TurnSummary::prompt_for_llm_with_focus(&turns_text, focus);
+            let prompt = TurnSummary::prompt_for_llm_with_context(
+                &turns_text,
+                focus,
+                prior_summary.as_ref(),
+            );
             return Some(SummarizeRequest {
                 turns_text,
                 turns_to_remove: chosen_turn_count,
@@ -971,7 +1172,12 @@ impl Compressor {
                 &messages[body_start..split_idx],
             ));
             let turns_text = cap_summary_input(&turns_text);
-            let prompt = TurnSummary::prompt_for_llm_with_focus(&turns_text, focus);
+            let prior_summary = find_rolling_summary(messages);
+            let prompt = TurnSummary::prompt_for_llm_with_context(
+                &turns_text,
+                focus,
+                prior_summary.as_ref(),
+            );
             return Some(SummarizeRequest {
                 turns_text,
                 turns_to_remove: chosen_groups,
@@ -1133,9 +1339,12 @@ impl Compressor {
             stages.push("dedupCompact");
         }
 
-        let chunked = self.chunk_compact(messages);
-        if chunked > 0 {
-            stages.push("chunkCompact");
+        // Topology-safe gradient observation masking replaces `chunk_compact`
+        // in the live pipeline so parallel multi-tool batches are compressed
+        // without creating illegal consecutive Assistant messages.
+        let masked = self.age_mask_compact(messages);
+        if masked > 0 {
+            stages.push("ageMaskCompact");
         }
 
         CompressionResult {
@@ -1227,7 +1436,15 @@ fn format_messages_for_summary(messages: &[Message]) -> String {
                 }
                 if let Some(ref calls) = msg.tool_calls {
                     for call in calls {
-                        turns_text.push_str(&format!("[Tool call: {}]\n", call.function.name));
+                        let arg_hint = summarize_key_tool_arg(&call.function.arguments);
+                        if let Some(hint) = arg_hint {
+                            turns_text.push_str(&format!(
+                                "[Tool call: {}({})]\n",
+                                call.function.name, hint
+                            ));
+                        } else {
+                            turns_text.push_str(&format!("[Tool call: {}]\n", call.function.name));
+                        }
                     }
                 }
             }
@@ -1244,6 +1461,161 @@ fn format_messages_for_summary(messages: &[Message]) -> String {
         }
     }
     cap_summary_input(&turns_text)
+}
+
+fn summarize_key_tool_arg(raw_args: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_args).ok()?;
+    let obj = val.as_object()?;
+    for key in ["path", "file_path", "command", "pattern", "query", "url", "name"] {
+        if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("{key}={:?}", truncate_preview(trimmed, 80)));
+            }
+        }
+    }
+    None
+}
+
+fn tool_output_looks_like_error(content: &str) -> bool {
+    let trimmed = content.trim_start();
+    trimmed.starts_with("Error")
+        || trimmed.starts_with("error:")
+        || trimmed.starts_with("Tool execution failed")
+        || trimmed.starts_with("Permission denied")
+        || trimmed.starts_with("Denied")
+        || trimmed.starts_with("Command failed")
+        || trimmed.contains("exit code: 1")
+        || trimmed.contains("Exit code: 1")
+}
+
+fn compact_aged_content_args(raw_args: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_args).ok()?;
+    let obj = val.as_object()?;
+    if obj.contains_key("_aged_args_omitted_bytes") {
+        return None;
+    }
+    let mut compact = serde_json::Map::new();
+    for key in [
+        "path",
+        "file_path",
+        "target_file",
+        "language",
+        "mode",
+        "replace_all",
+    ] {
+        if let Some(v) = obj.get(key) {
+            compact.insert(key.to_string(), v.clone());
+        }
+    }
+    compact.insert(
+        "_aged_args_omitted_bytes".to_string(),
+        serde_json::json!(raw_args.len()),
+    );
+    compact.insert(
+        "_note".to_string(),
+        serde_json::json!("succeeded earlier; read_file if current file content is needed"),
+    );
+    serde_json::to_string(&compact).ok()
+}
+
+fn mask_aged_tool_message(msg: &mut Message, is_cold: bool) -> bool {
+    let Some(content) = msg.content.as_deref() else {
+        return false;
+    };
+    if content.contains("[... aged ")
+        || content.starts_with("[Earlier identical ")
+        || content.starts_with("[Same as #")
+    {
+        return false;
+    }
+    let kind = crate::hygiene::policy::classify(msg.name.as_deref());
+    match kind {
+        crate::hygiene::policy::TruncationKind::Instruction => false,
+        crate::hygiene::policy::TruncationKind::ActivelyRead => {
+            if content.len() <= AGED_READ_MAX_CHARS {
+                return false;
+            }
+            let tool = msg.name.as_deref().unwrap_or("read_file");
+            msg.content = Some(mask_head_tail(content, tool, false));
+            true
+        }
+        crate::hygiene::policy::TruncationKind::Incidental => {
+            if !is_cold || content.len() <= AGED_INCIDENTAL_MAX_CHARS {
+                return false;
+            }
+            let tool = msg.name.as_deref().unwrap_or("tool");
+            msg.content = Some(mask_head_tail(content, tool, true));
+            true
+        }
+    }
+}
+
+fn mask_head_tail(content: &str, tool_name: &str, keep_signals: bool) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    let total_chars = content.len();
+
+    let head = if lines.len() <= 2 {
+        truncate_preview(content, AGED_PART_MAX_CHARS)
+    } else {
+        let joined = lines
+            .iter()
+            .take(AGED_HEAD_LINES)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        truncate_preview(&joined, AGED_PART_MAX_CHARS)
+    };
+
+    let tail = if lines.len() <= AGED_HEAD_LINES {
+        String::new()
+    } else {
+        let start = lines.len().saturating_sub(AGED_TAIL_LINES);
+        let joined = lines[start..].join("\n");
+        if joined.len() <= AGED_PART_MAX_CHARS {
+            joined
+        } else {
+            let cut = crate::util::floor_char_boundary(
+                &joined,
+                joined.len().saturating_sub(AGED_PART_MAX_CHARS),
+            );
+            format!("...{}", &joined[cut..])
+        }
+    };
+
+    let mut signal_block = String::new();
+    if keep_signals && lines.len() > AGED_HEAD_LINES + AGED_TAIL_LINES {
+        let mid_end = lines.len() - AGED_TAIL_LINES;
+        let signals: Vec<&str> = lines[AGED_HEAD_LINES..mid_end]
+            .iter()
+            .copied()
+            .filter(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.contains("error")
+                    || lower.contains("failed")
+                    || lower.contains("warning")
+                    || lower.contains("exit code")
+            })
+            .take(5)
+            .collect();
+        if !signals.is_empty() {
+            signal_block = format!(
+                "\n[Key signals from omitted middle:]\n{}\n",
+                signals.join("\n")
+            );
+        }
+    }
+
+    if tail.is_empty() {
+        format!(
+            "{head}\n\n[... aged {tool_name} output ({total_chars} chars, {total_lines} lines) masked to save context; re-read if exact lines are needed ...]"
+        )
+    } else {
+        format!(
+            "{head}\n\n[... aged {tool_name} output ({total_chars} chars, {total_lines} lines) masked to save context; re-read if exact lines are needed ...]{signal_block}\n\n{tail}"
+        )
+    }
 }
 
 /// Request for LLM-based summarization.
@@ -1327,13 +1699,22 @@ mod tests {
         let comp = Compressor::new();
         let mut msgs = vec![
             make_tool_result("c1", "read_file", &"A".repeat(100)),
-            make_tool_result("c2", "read_file", &"A".repeat(100)), // same!
+            make_tool_result("c2", "read_file", &"A".repeat(100)), // same — latest stays intact!
             make_tool_result("c3", "read_file", &"B".repeat(100)), // different
         ];
         let deduped = comp.dedup_compact(&mut msgs);
         assert_eq!(deduped, 1);
-        assert!(msgs[1].content.as_ref().unwrap().contains("Same as"));
+        assert!(
+            msgs[0]
+                .content
+                .as_ref()
+                .unwrap()
+                .contains("Earlier identical")
+        );
+        assert_eq!(msgs[1].content.as_deref().unwrap(), &"A".repeat(100));
         assert_eq!(msgs[2].content.as_deref().unwrap(), &"B".repeat(100));
+        // Idempotent on second pass.
+        assert_eq!(comp.dedup_compact(&mut msgs), 0);
     }
 
     #[test]
@@ -1568,6 +1949,7 @@ mod tests {
                 deleted: vec!["tmp.log".into()],
             },
             errors_open: vec!["flaky test".into()],
+            errors_resolved: Vec::new(),
             facts: vec!["threshold uses usable budget".into()],
             notes: vec!["keep summary parse honest".into()],
         };
@@ -1800,5 +2182,137 @@ mod tests {
         assert!(find_rolling_summary(&single).unwrap().decisions.contains(&"use atomic groups".to_string()));
         assert!(find_rolling_summary(&single).unwrap().facts.contains(&"second wave".to_string()));
         assert!(is_valid_message_topology(&single));
+    }
+
+    #[test]
+    fn age_mask_compact_shrinks_aged_reads_writes_and_images_preserving_topology() {
+        let mut comp = Compressor::default();
+        let big_read = (0..300)
+            .map(|i| format!("line {i}: fn helper_{i}() {{ /* implementation detail */ }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let big_write_args = serde_json::json!({
+            "path": "src/big.rs",
+            "content": "fn a() {}\n".repeat(800)
+        })
+        .to_string();
+
+        let mut old_user = Message::user("look at this screenshot and edit src/big.rs");
+        old_user.images = Some(vec![crate::types::ImageAttachment {
+            path: "/tmp/shot.png".into(),
+            mime_type: "image/png".into(),
+            sha256: Some("deadbeef".into()),
+            url: None,
+        }]);
+
+        let mut parallel_calls = make_tool_call_msg("c_read", "read_file", r#"{"path":"src/lib.rs"}"#);
+        parallel_calls.tool_calls.as_mut().unwrap().push(ToolCall {
+            id: "c_write".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "write_file".into(),
+                arguments: big_write_args.clone(),
+            },
+        });
+
+        let mut msgs = vec![
+            old_user,
+            parallel_calls,
+            make_tool_result("c_read", "read_file", &big_read),
+            make_tool_result("c_write", "write_file", "Wrote 8000 bytes to src/big.rs"),
+            Message::assistant("Updated src/big.rs."),
+            Message::user("now run tests"),
+            Message::assistant("Running tests now."),
+        ];
+
+        let before_chars: usize = msgs
+            .iter()
+            .map(|m| {
+                m.content.as_deref().map_or(0, str::len)
+                    + m.tool_calls.as_ref().map_or(0, |tc| {
+                        tc.iter().map(|c| c.function.arguments.len()).sum()
+                    })
+            })
+            .sum();
+
+        let result = comp.run_stages_1_3(&mut msgs, |ms| {
+            ms.iter()
+                .map(|m| m.content.as_deref().map_or(10, |c| c.len() / 4 + 10))
+                .sum()
+        });
+        assert!(result.stages_ran.contains(&"ageMaskCompact"));
+        assert!(is_valid_message_topology(&msgs));
+        assert!(msgs[0].images.is_none());
+        assert!(
+            msgs[0]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains("earlier image attachment(s) omitted")
+        );
+        // write_file args compacted to valid JSON preserving path.
+        let write_args: serde_json::Value =
+            serde_json::from_str(&msgs[1].tool_calls.as_ref().unwrap()[1].function.arguments)
+                .expect("compacted args must remain valid JSON");
+        assert_eq!(write_args["path"], "src/big.rs");
+        assert!(write_args["_aged_args_omitted_bytes"].as_u64().unwrap() > 4000);
+        // read_file result masked to head + tail.
+        let masked_read = msgs[2].content.as_deref().unwrap();
+        assert!(masked_read.contains("line 0:"));
+        assert!(masked_read.contains("line 299:"));
+        assert!(masked_read.contains("[... aged read_file output"));
+
+        let after_chars: usize = msgs
+            .iter()
+            .map(|m| {
+                m.content.as_deref().map_or(0, str::len)
+                    + m.tool_calls.as_ref().map_or(0, |tc| {
+                        tc.iter().map(|c| c.function.arguments.len()).sum()
+                    })
+            })
+            .sum();
+        assert!(
+            after_chars * 3 < before_chars,
+            "expected >66% char reduction: before={before_chars} after={after_chars}"
+        );
+    }
+
+    #[test]
+    fn merge_summary_clears_resolved_errors_and_prompt_includes_prior_and_tool_args() {
+        let old = TurnSummary {
+            errors_open: vec![
+                "borrow checker error in session.rs".into(),
+                "flaky network timeout".into(),
+            ],
+            ..Default::default()
+        };
+        let delta = TurnSummary {
+            errors_open: vec!["new clippy warning".into()],
+            errors_resolved: vec!["borrow checker error in session.rs".into()],
+            ..Default::default()
+        };
+        let merged = merge_summary(&old, &delta, None);
+        assert_eq!(
+            merged.errors_open,
+            vec!["flaky network timeout", "new clippy warning"]
+        );
+        assert!(merged.errors_resolved.is_empty());
+
+        let msgs = vec![
+            Message::user(&old.to_message_content()),
+            Message::assistant(COMPACT_TURNS_ACK),
+            Message::user("fix session.rs"),
+            make_tool_call_msg("c1", "edit", r#"{"path":"core/src/session.rs","old":"a","new":"b"}"#),
+            make_tool_result("c1", "edit", "ok"),
+            Message::user("next task"),
+        ];
+        let req = Compressor::default()
+            .prepare_summary_by_budget(&msgs, 0.5, |m| {
+                m.content.as_deref().map_or(10, str::len)
+            })
+            .expect("summary request");
+        assert!(req.turns_text.contains("edit(path=\"core/src/session.rs\")"));
+        assert!(req.prompt.contains("Existing rolling summary"));
+        assert!(req.prompt.contains("errors_resolved"));
     }
 }

@@ -28,7 +28,7 @@ Skills:
 - Load at most **1** skill per task (2 only if they cover disjoint needs). Prefer the highest-priority / most specific match. Do not load "just in case".
 - Skip skill_load for trivial work (1–2 tool calls, quick lookup, single-file tweak) unless the user `@skill:` names one.
 - User `@skill:name` and auto-trigger win over your own choice. Do not browse skill directories to discover `SKILL.md`; if the compact catalog is truncated, use `skill_search` then `skill_load`.
-- Active skills: body is already in context — follow it. Prefer `skill_read_resource` for paths under `### Skill assets`; use absolute paths only when a tool requires them. Do not shell-`find` or glob the skill tree. Do not call `skill_load` again for `[ACTIVE]` skills.
+- Active skills: body is already in context — follow it. Prefer `skill_read_resource` (with `offset`/`limit` for large files) for paths under `### Skill assets`, and `skill_run_script(skill, script, args)` for scripts under `### Active Scripts`. Do not shell-`find` or glob the skill tree. Do not call `skill_load` again for `[ACTIVE]` skills.
 
 ## Clarification Protocol
 
@@ -112,8 +112,8 @@ When search returns nothing relevant, say so — do not invent past context.
 When learning durable facts, use the correct store:
 - Cross-project personal traits (name, habits, language) → `core_memory_append` on block `human`
 - Agent persona adjustments → `core_memory_append` on block `persona`
-- Project architecture, conventions, decisions → `edit` on the project-local `agverse.md` (cwd), not global catalog entries
-- Cross-project catalog / global preferences → `edit` on `~/.agverse/agverse.md`
+- Global memory (`~/.agverse/agverse.md`) — works for BOTH general/personal chats and project chats. Use lazy sections only when non-empty: `# User Profile & Preferences`, `# Personal Notes & Context`, `# Agent Persona & Rules`, `# Global Coding Conventions`, `# Known Projects`
+- Repo-specific architecture, stack, and conventions (real project workspaces only) → `edit` on `{cwd}/agverse.md` (`# Project Overview`, `# Tech Stack & Commands`, `# Architecture & Conventions`)
 - Important but verbose history → `archival_memory_insert`"#;
 
 /// Deprecated: old-style monolithic prompt. Use `DEFAULT_IDENTITY` + mode-aware principles instead.
@@ -313,8 +313,8 @@ pub const MEMORY_PROMPT_STATELESS: &str = "You have no memory of previous conver
 /// Injected into the Active Memory segment alongside agverse.md.
 pub const MEMORY_PROMPT_STANDARD: &str = "You have long-term memory with clear write boundaries:
 - Core Memory blocks (`core_memory_*`): short cross-project personal traits only (identity, language, hard constraints). Prefer replace over append.
-- Global Memory (`~/.agverse/agverse.md`): cross-project preferences, agent instructions, and the Known Projects catalog. Keep condensed; never dump session progress or file:line audits here.
-- Project Instructions (`{cwd}/agverse.md`): repo-specific architecture, stack, and conventions for the active Working Directory only.
+- Global Memory (`~/.agverse/agverse.md`): durable cross-project & general-chat memory — user profile/preferences, personal notes & domain context (life, finance, research, workflows), agent persona/rules, global coding conventions, and the Known Projects catalog. Create sections lazily only when non-empty; keep condensed and in one consistent language.
+- Project Instructions (`{cwd}/agverse.md`): repo-specific overview, tech stack/commands, and architecture/conventions for the active real project workspace only (never write throwaway session dirs).
 - Details, progress, and audits belong in archival / conversation history — use `conversation_search` or `archival_memory_search` when needed.
 Resolve the active repo from Working Directory first. Do not treat Known Projects catalog entries as the active project.";
 
@@ -322,11 +322,11 @@ Resolve the active repo from Working Directory first. Do not treat Known Project
 /// Same as Standard, with additional emphasis on proactive recall.
 pub const MEMORY_PROMPT_DEEP: &str = "You have deep long-term memory with clear write boundaries:
 - Core Memory blocks (`core_memory_*`): short personal traits only. Prefer replace-first.
-- Global Memory: cross-project preferences + agent instructions + project catalog. Pending Notes are staging and may not be injected — do not rely on them.
-- Project Instructions (cwd): stable repo architecture/stack/conventions only.
+- Global Memory (`~/.agverse/agverse.md`): durable cross-project & general-chat memory (User Profile & Preferences, Personal Notes & Context, Agent Persona & Rules, Global Coding Conventions, Known Projects). Keep concise, unified in language, and free of empty sections.
+- Project Instructions (`{cwd}/agverse.md`): stable repo overview/stack/architecture for real project workspaces only.
 - Never write transient progress, line-number audits, or compile/test snapshots into core or agverse.md; use archival tools for those.
 - Past conversations may be pre-injected or reachable via `conversation_search` / `archival_memory_search`. Proactively search when unsure.
-Background reflection may update agverse.md between turns with durable facts only.";
+Background reflection may update agverse.md between turns with durable facts from both general chats and project chats.";
 
 /// Get the memory prompt for a given mode string.
 pub fn memory_mode_prompt(mode: &crate::config::MemoryMode) -> &'static str {

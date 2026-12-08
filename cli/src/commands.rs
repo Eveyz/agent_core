@@ -807,9 +807,18 @@ fn session_sync(state: &mut CliState, rest: &str) -> CommandOutcome {
             if id.is_empty() {
                 return CommandOutcome::err("Usage: /session delete <id>");
             }
-            match state.session_mgr.delete(id) {
-                Ok(true) => CommandOutcome::info(format!("Deleted session {id}.")),
-                Ok(false) => CommandOutcome::err("Session not found."),
+            match state.session_mgr.delete_returning_recall_ids(id) {
+                Ok((true, evicted_ids)) => {
+                    state.run_manager.todo_store().remove_session(id);
+                    state.run_manager.brain().clear_skill_session(id);
+                    if !evicted_ids.is_empty() {
+                        if let Some(mem) = state.run_manager.brain().memory() {
+                            mem.lock().evict_ids(&evicted_ids);
+                        }
+                    }
+                    CommandOutcome::info(format!("Deleted session {id}."))
+                }
+                Ok((false, _)) => CommandOutcome::err("Session not found."),
                 Err(e) => CommandOutcome::err(format!("{e}")),
             }
         }

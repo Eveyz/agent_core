@@ -11,6 +11,9 @@ export interface Project {
   updated_at: string;
 }
 
+export type SessionWorkspaceMode = 'direct' | 'isolated';
+export type SessionIsolationKind = 'none' | 'git_worktree' | 'cow_clone';
+
 export interface SessionMeta {
   id: string;
   title: string;
@@ -30,8 +33,40 @@ export interface SessionMeta {
   goal_completed?: boolean;
   pinned?: boolean;
   pinned_at?: string;
+  workspace_mode?: SessionWorkspaceMode | string;
+  isolation_kind?: SessionIsolationKind | string;
+  worktree_branch?: string;
+  base_commit?: string;
+  source_project_path?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface SessionArtifact {
+  id: string;
+  session_id: string;
+  prompt_id: string;
+  kind: 'plan' | 'walkthrough' | 'task' | 'media' | 'document' | 'file' | string;
+  name: string;
+  path: string;
+  relative_path: string;
+  source_tool: string;
+  size_bytes: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WorkspaceDiffEntry {
+  relative_path: string;
+  status: 'added' | 'modified' | 'deleted';
+  size_bytes: number;
+}
+
+export interface ApplyBackReport {
+  applied_count: number;
+  upserted_paths: string[];
+  deleted_paths: string[];
+  summary: string;
 }
 
 export interface FrontendMessage {
@@ -225,11 +260,21 @@ export const fetchProjectSessions = createAsyncThunk('project/fetchProjectSessio
 
 // ── Session thunks ───────────────────────────────────────────────────
 
+export type CreateSessionArg =
+  | string
+  | { projectId: string; workspaceMode?: SessionWorkspaceMode };
+
 export const createSession = createAsyncThunk(
   'project/createSession',
-  async (projectId: string, { rejectWithValue }) => {
+  async (arg: CreateSessionArg, { rejectWithValue }) => {
+    const projectId = typeof arg === 'string' ? arg : arg.projectId;
+    const workspaceMode = typeof arg === 'string' ? undefined : arg.workspaceMode;
     try {
-      const raw = await invoke<Record<string, unknown>>('create_session', { projectId });
+      const payload: Record<string, unknown> = { projectId };
+      if (workspaceMode) {
+        payload.workspaceMode = workspaceMode;
+      }
+      const raw = await invoke<Record<string, unknown>>('create_session', payload);
       return { projectId, session: normalizeSession(raw) };
     } catch (e) {
       return rejectWithValue(String(e));
@@ -307,9 +352,31 @@ function normalizeSession(raw: Record<string, unknown>): SessionMeta {
     goal_completed: Boolean(raw.goal_completed),
     pinned: Boolean(raw.pinned),
     pinned_at: (raw.pinned_at as string) ?? '',
+    workspace_mode: ((raw.workspace_mode as string) || 'direct') as SessionWorkspaceMode,
+    isolation_kind: ((raw.isolation_kind as string) || 'none') as SessionIsolationKind,
+    worktree_branch: (raw.worktree_branch as string) ?? '',
+    base_commit: (raw.base_commit as string) ?? '',
+    source_project_path: (raw.source_project_path as string) ?? '',
     created_at: (raw.created_at as string) ?? '',
     updated_at: (raw.updated_at as string) ?? '',
   };
+}
+
+/** Look up the currently active session's metadata from the loaded sidebar cache. */
+export function selectActiveSessionMeta(state: {
+  project: ProjectState;
+}): SessionMeta | undefined {
+  const { activeSessionId, activeProjectId, sessions } = state.project;
+  if (!activeSessionId) return undefined;
+  if (activeProjectId) {
+    const found = (sessions[activeProjectId] ?? []).find((s) => s.id === activeSessionId);
+    if (found) return found;
+  }
+  for (const list of Object.values(sessions)) {
+    const found = list.find((s) => s.id === activeSessionId);
+    if (found) return found;
+  }
+  return undefined;
 }
 
 // ── Slice ────────────────────────────────────────────────────────────

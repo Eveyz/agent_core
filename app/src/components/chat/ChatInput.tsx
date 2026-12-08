@@ -2,6 +2,8 @@ import { useState, useRef, useCallback, useEffect, useMemo, memo } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { RootState } from '../../store';
+import { selectActiveSessionMeta } from '../../features/project/projectSlice';
+import LayersIcon from 'lucide-react/dist/esm/icons/layers.mjs';
 import SendIcon from 'lucide-react/dist/esm/icons/send.mjs';
 import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
 import XIcon from 'lucide-react/dist/esm/icons/x.mjs';
@@ -97,6 +99,9 @@ export const ChatInput = memo(function ChatInput({
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
   const projects = useSelector((state: RootState) => state.project.projects);
   const activeProject = projects.find((p) => p.id === activeProjectId);
+  const activeSession = useSelector(selectActiveSessionMeta);
+  const effectiveWorkspacePath = activeSession?.cwd || activeProject?.path;
+  const isIsolatedSession = activeSession?.workspace_mode === 'isolated';
   const steerQueue = useSelector((state: RootState) => state.chat.steerQueue[state.project.activeSessionId ?? '']);
   const config = useSelector((state: RootState) => state.settings.config);
   const agents = useSelector((state: RootState) => state.agents.agents);
@@ -140,7 +145,7 @@ export const ChatInput = memo(function ChatInput({
     input,
     setInput,
     textareaRef,
-    activeProject?.path,
+    effectiveWorkspacePath,
     activeProjectId ?? undefined,
     activeProjectId === '__adhoc_chat__',
     agents,
@@ -182,7 +187,7 @@ export const ChatInput = memo(function ChatInput({
     setShowBranchDropdown,
     branchDropdownRef,
     handleSwitchBranch,
-  } = useGitBranch(activeProject?.path);
+  } = useGitBranch(effectiveWorkspacePath);
 
   useEffect(() => {
     if (activeSessionId || activeProjectId) {
@@ -587,7 +592,30 @@ export const ChatInput = memo(function ChatInput({
       {!disabled && (
       <div className="input-footer">
         <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          {!(activeProjectId === '__adhoc_chat__') && isGitRepo && (
+          {isIsolatedSession && (
+            <button
+              type="button"
+              className="isolated-workspace-pill"
+              onClick={() =>
+                window.dispatchEvent(
+                  new CustomEvent('open-right-sidebar', { detail: { tab: 'review' } }),
+                )
+              }
+              title={activeSession?.cwd || undefined}
+            >
+              {activeSession?.isolation_kind === 'git_worktree' ? (
+                <GitBranchIcon size={10} />
+              ) : (
+                <LayersIcon size={10} />
+              )}
+              <span>
+                {activeSession?.isolation_kind === 'git_worktree'
+                  ? `Worktree · ${activeSession.worktree_branch || 'isolated'}`
+                  : 'Isolated Snapshot'}
+              </span>
+            </button>
+          )}
+          {!(activeProjectId === '__adhoc_chat__') && isGitRepo && !isIsolatedSession && (
             <div ref={branchDropdownRef} style={{ position: 'relative' }}>
               <span
                 style={{

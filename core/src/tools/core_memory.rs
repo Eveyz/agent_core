@@ -46,6 +46,10 @@ impl Tool for CoreMemoryAppendTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let block_id = args["block_id"].as_str().context("missing 'block_id'")?;
         let content = args["content"].as_str().context("missing 'content'")?;
@@ -108,6 +112,10 @@ impl Tool for CoreMemoryReplaceTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let block_id = args["block_id"].as_str().context("missing 'block_id'")?;
         let old_content = args["old_content"]
@@ -167,6 +175,10 @@ impl Tool for CoreMemoryReadTool {
             },
             "required": ["block_id"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {

@@ -94,6 +94,14 @@ enum ModelTurnFailure {
     Failed(String),
 }
 
+/// Shared zero-copy snapshot of a Run's canonical full transcript and its
+/// precomputed O(1) prefix SHA-256 digest.
+#[derive(Clone, Default)]
+pub(crate) struct TranscriptSnapshot {
+    pub(crate) messages: Vec<Arc<Message>>,
+    pub(crate) prefix_sha256: String,
+}
+
 /// Error type for the run loop.
 pub enum RunError {
     Cancelled,
@@ -195,6 +203,12 @@ pub struct Run {
     /// `.agverse/rules/*.md`) so multi-turn tool loops don't hit disk every turn.
     cached_disk_instructions: Option<context::CachedDiskInstructions>,
 
+    /// Frozen Turn-0 Core Memory baseline kept in the Stable prefix so mid-Run
+    /// `core_memory_append` / `core_memory_replace` updates never invalidate the
+    /// provider KV-Cache (mid-Run deltas route to trailing `active_memory` until
+    /// the next compaction boundary resets this baseline).
+    baseline_core_memory: Option<String>,
+
     /// Per-Run cache of the latest `AutoInject` memory recall `(query, formatted_block)`
     /// so repeated tool turns under the same user message skip ONNX inference + SQLite search.
     cached_recall: Option<(String, String)>,
@@ -213,8 +227,8 @@ pub struct Run {
     /// Stores (fingerprint, rendered_catalog_string).
     tool_catalog_cache: Option<(String, String)>,
 
-    /// Names of script tools currently registered (for diff on deactivation).
-    registered_script_tools: Vec<String>,
+    /// Last persisted requested skill list for this Run's session (avoids redundant DB writes).
+    last_persisted_skills: Vec<String>,
 
     /// Path to the per-session context snapshot file for mid-turn persistence.
     /// Written after each assistant message to prevent data loss on disconnect.
@@ -237,7 +251,7 @@ pub struct Run {
     /// side-channel `/btw` queries. Always the uncompressed conversation —
     /// never the compactable model window. Refreshed at turn boundaries;
     /// read via `RunHandle::context_snapshot()`.
-    context_snapshot: Arc<RwLock<Vec<Message>>>,
+    context_snapshot: Arc<RwLock<TranscriptSnapshot>>,
 
     /// Shared context usage breakdown for the Context Usage popover.
     /// Tracks the live **model window** (`context`), which may be compacted.
@@ -247,15 +261,23 @@ pub struct Run {
     /// transcript so a later Run does not re-expand a compacted session.
     model_window_snapshot: Arc<RwLock<Vec<Message>>>,
 
-    /// Immutable (w.r.t. compaction) full conversation transcript.
-    /// Every real user/assistant/tool/(injected system) message is appended
-    /// here; `maybe_compact` only mutates `context.messages`. This is what
-    /// gets persisted to SQLite / crash snapshots so UI resume stays full.
-    full_transcript: Vec<Message>,
+    /// Immutable (w.r.t. compaction) full conversation transcript stored behind
+    /// `Arc<Message>` so snapshot publication and background writers copy only
+    /// refcounted pointers instead of megabytes of Strings.
+    full_transcript: Vec<Arc<Message>>,
+
+    /// O(1) rolling SHA-256 hasher over `full_transcript`, matching
+    /// `SessionManager::transcript_prefix_sha256` byte-for-byte.
+    transcript_hasher: crate::session::IncrementalTranscriptHasher,
 
     /// Images attached to the opening user turn (paste / file picker).
     /// Consumed when the Run starts and the user message is appended.
     pending_user_images: Vec<crate::types::ImageAttachment>,
+
+    /// Optional shared workspace lease manager (read-parallel for Ask/Plan,
+    /// write-exclusive for Build) preventing concurrent Direct chats on the
+    /// same project root from corrupting each other's files.
+    workspace_leases: Option<crate::channel::WorkspaceLeaseManager>,
 }
 
 impl Run {
@@ -273,7 +295,7 @@ impl Run {
         history: Vec<crate::types::Message>,
         model_history: Vec<crate::types::Message>,
         mode: AgentMode,
-        context_snapshot: Arc<RwLock<Vec<Message>>>,
+        context_snapshot: Arc<RwLock<TranscriptSnapshot>>,
         usage_snapshot: Arc<RwLock<ContextUsageSnapshot>>,
         model_window_snapshot: Arc<RwLock<Vec<Message>>>,
         initial_goal: Option<String>,
@@ -329,6 +351,8 @@ impl Run {
             ExtraToolContext {
                 approval_resolver: Some(approval_resolver.clone()),
                 run_event_emit: Some(run_event_emit.clone()),
+                supervisor: Some(supervisor.clone()),
+                cancel_token: Some(cancel_token.clone()),
             },
         );
         if let Some(ref manager) = skill_manager {
@@ -340,8 +364,16 @@ impl Run {
                 "skill_load",
                 "skill_deactivate",
                 "skill_reload",
+                "skill_run_script",
             ]);
             crate::tools::skill::register_skill_tools(&mut registry, manager.clone());
+            if mode == AgentMode::Build {
+                crate::tools::skill::register_skill_script_tool(
+                    &mut registry,
+                    manager.clone(),
+                    Some(supervisor.clone()),
+                );
+            }
         }
         // Replace the default ShellTool / ReplTool with supervised versions
         // (only present in Build mode — in other modes they were already removed)
@@ -422,7 +454,9 @@ impl Run {
         let hooks = brain.build_hooks();
 
         // Seed the canonical archive and compactable model window independently.
-        let full_transcript = history;
+        let full_transcript: Vec<Arc<Message>> = history.into_iter().map(Arc::new).collect();
+        let transcript_hasher =
+            crate::session::IncrementalTranscriptHasher::from_arc_messages(&full_transcript)?;
         let mut file_ledger = crate::runtime::FileLedger::new();
         file_ledger.seed_from_messages(&model_history);
         for msg in model_history {
@@ -443,9 +477,28 @@ impl Run {
             .as_ref()
             .map(|sid| crate::paths::session_messages_snapshot_path(sid));
 
+        // Restore persisted session-scoped active skills on resume (if not already loaded in memory).
+        let mut last_persisted_skills = Vec::new();
+        if let (Some(sid), Some(sm), Some(sess_mgr)) = (
+            session_id.as_deref(),
+            skill_manager.as_ref(),
+            session_manager.as_ref(),
+        ) {
+            if let Ok(persisted) = sess_mgr.get_active_skills(sid) {
+                if !persisted.is_empty() {
+                    let mut mgr = sm.lock();
+                    let _ = mgr.restore_session_skills(sid, &persisted);
+                    last_persisted_skills = mgr.requested_skill_names_for(Some(sid));
+                }
+            }
+        }
+
         // Seed shared snapshots so Context Usage / btw work before the first turn.
         // Persistence snapshot = full transcript; usage = live model window.
-        *context_snapshot.write() = full_transcript.clone();
+        *context_snapshot.write() = TranscriptSnapshot {
+            messages: full_transcript.clone(),
+            prefix_sha256: transcript_hasher.finalize_hex(),
+        };
         *usage_snapshot.write() = context.usage_snapshot();
         *model_window_snapshot.write() = context.raw_messages().to_vec();
 
@@ -486,7 +539,7 @@ impl Run {
             cache_metrics: CacheMetrics::default(),
             last_turn_end_time,
             tool_catalog_cache: None,
-            registered_script_tools: Vec::new(),
+            last_persisted_skills,
             session_snapshot_path,
             session_manager,
             session_snapshot_gen: Arc::new(AtomicU64::new(0)),
@@ -495,7 +548,9 @@ impl Run {
             usage_snapshot,
             model_window_snapshot,
             full_transcript,
+            transcript_hasher,
             pending_user_images: Vec::new(),
+            workspace_leases: None,
             goal: initial_goal,
             goal_completed: initial_goal_completed,
             goal_continue_nudges: 0,
@@ -503,6 +558,7 @@ impl Run {
             file_ledger,
             loop_guard: LoopGuard::new(),
             cached_disk_instructions: None,
+            baseline_core_memory: None,
             cached_recall: None,
         })
     }
@@ -520,6 +576,12 @@ impl Run {
     /// Attach images for the opening user turn (must be called before Start).
     pub fn set_pending_user_images(&mut self, images: Vec<crate::types::ImageAttachment>) {
         self.pending_user_images = images;
+    }
+
+    /// Attach a shared workspace lease manager for concurrency safety across
+    /// multiple Runs targeting the same working directory.
+    pub fn set_workspace_leases(&mut self, leases: crate::channel::WorkspaceLeaseManager) {
+        self.workspace_leases = Some(leases);
     }
 
     pub fn cancel_token(&self) -> CancellationToken {
@@ -541,7 +603,11 @@ impl Run {
         if msg.role == crate::types::Role::User {
             self.loop_guard = LoopGuard::new();
         }
-        self.full_transcript.push(msg.clone());
+        let shared = Arc::new(msg.clone());
+        if let Err(e) = self.transcript_hasher.push(&shared) {
+            tracing::warn!(error = %e, "incremental transcript hash update failed");
+        }
+        self.full_transcript.push(shared);
         self.context.add(msg);
     }
 
@@ -553,7 +619,10 @@ impl Run {
     /// Dynamic system segments are reconstructed per turn and must never be
     /// written back as conversation history.
     pub(crate) fn refresh_context_snapshot(&self) {
-        *self.context_snapshot.write() = self.full_transcript.clone();
+        *self.context_snapshot.write() = TranscriptSnapshot {
+            messages: self.full_transcript.clone(),
+            prefix_sha256: self.transcript_hasher.finalize_hex(),
+        };
         self.refresh_model_window_snapshot();
     }
 

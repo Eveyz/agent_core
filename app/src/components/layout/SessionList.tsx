@@ -6,6 +6,8 @@ import TrashIcon from "lucide-react/dist/esm/icons/trash.mjs";
 import MoreHorizontalIcon from "lucide-react/dist/esm/icons/more-horizontal.mjs";
 import PinIcon from "lucide-react/dist/esm/icons/pin.mjs";
 import PinOffIcon from "lucide-react/dist/esm/icons/pin-off.mjs";
+import GitBranchIcon from "lucide-react/dist/esm/icons/git-branch.mjs";
+import LayersIcon from "lucide-react/dist/esm/icons/layers.mjs";
 
 // ── Context menu hook ────────────────────────────────────────────────
 
@@ -86,12 +88,32 @@ function SessionRow({
 }: SessionRowProps) {
   const { t } = useTranslation();
   const isPinned = Boolean(session.pinned);
+  const isIsolated = session.workspace_mode === "isolated";
+  const isolationLabel =
+    session.isolation_kind === "git_worktree"
+      ? session.worktree_branch
+        ? `Worktree (${session.worktree_branch})`
+        : "Git Worktree"
+      : "Isolated Snapshot (CoW)";
 
   return (
     <div
       className={`session-row ${isActive ? "session-row-active" : ""}`}
       onClick={() => onSelect(session.id)}
     >
+      {isIsolated && (
+        <span
+          className="session-isolation-badge"
+          title={isolationLabel}
+          aria-label={isolationLabel}
+        >
+          {session.isolation_kind === "git_worktree" ? (
+            <GitBranchIcon size={11} />
+          ) : (
+            <LayersIcon size={11} />
+          )}
+        </span>
+      )}
       <span className="session-row-text">
         {session.title || t("sidebar.projectsSection.untitledSession")}
       </span>

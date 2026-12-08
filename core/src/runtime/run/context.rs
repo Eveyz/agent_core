@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::config::MemoryMode;
 use crate::context::ContextEngine as Context;
 use crate::memory::{
-    RECALL_HINT, RecallIntent, format_recall_results, intent_for_mode, route_recall_intent,
+    RECALL_HINT, RecallIntent, format_recall_results, intent_for_proactive, route_recall_intent,
 };
 use crate::types::{Message, Role};
 
@@ -47,11 +47,6 @@ impl Run {
     }
 
     pub(super) async fn refresh_context_segments(&mut self) {
-        // ── Sync skill script tools to the Run's ToolRegistry ──────
-        // Must run BEFORE tool catalog segment so new tools appear in the
-        // catalog on the same turn they are registered.
-        self.sync_skill_scripts();
-
         // Segment 3: ENVIRONMENT — use working_dir if set
         let cwd = self.working_dir.clone().or_else(|| {
             std::env::current_dir()
@@ -63,6 +58,8 @@ impl Run {
 
         // Segment 4: TOOL CATALOG — use cached definitions + precomputed token
         // estimate so we never re-serialize 50+ schemas to JSON every turn.
+        // Because `skill_run_script` is fixed-registered once at Run startup,
+        // loading/deactivating skills never invalidates this Stable segment.
         let (tool_defs, tool_defs_tokens) = self.registry.tool_definitions_with_tokens();
         self.context
             .set_tool_definitions_tokens_precomputed(tool_defs_tokens);
@@ -88,14 +85,19 @@ impl Run {
             }
 
             if mode != MemoryMode::Stateless {
-                // Core memory blocks (SQLite) — slow-changing; lives in frozen prefix so
-                // unmodified Core Memory stays KV-cached across turns.
+                // Core memory blocks (SQLite) — freeze Turn-0 baseline in the
+                // Stable prefix so mid-Run Core Memory edits never bust provider
+                // KV-Cache; route any mid-Run delta to trailing dynamic memory
+                // until a compaction boundary promotes the refreshed baseline.
                 if let Some(ref mem_arc) = self.brain.memory {
                     if let Some(guard) = mem_arc.try_lock_for(Duration::from_secs(1)) {
-                        let core = guard.core().to_nonempty_context_string();
-                        if !core.is_empty() {
-                            frozen_sections.push(("Core Memory".to_string(), core));
-                        }
+                        let current_core = guard.core().to_nonempty_context_string();
+                        route_core_memory_sections(
+                            &mut self.baseline_core_memory,
+                            &current_core,
+                            &mut frozen_sections,
+                            &mut dynamic_instructions,
+                        );
                     }
                 }
 
@@ -153,7 +155,10 @@ impl Run {
                     .and_then(|m| m.content.as_deref())
                     .map(str::to_string);
 
-                let intent = intent_for_mode(route_recall_intent(last_user.as_deref()), mode);
+                let intent = intent_for_proactive(
+                    route_recall_intent(last_user.as_deref()),
+                    self.brain.proactive_recall_enabled(),
+                );
                 self.apply_recall_intent(&mut mem_str, last_user.as_deref(), intent)
                     .await;
             }
@@ -182,6 +187,8 @@ impl Run {
                 }
             }
             self.context.set_loaded_skills(&skills_str);
+            drop(mgr);
+            self.persist_active_skills_if_changed();
         }
 
         // Segment 7: EXECUTION PLAN — runtime phase dashboard + todos (+ optional goal)
@@ -220,75 +227,25 @@ impl Run {
         }
     }
 
-    /// Register / unregister `skill.<name>.<script>` tools so they match the
-    /// currently active skills. Called once per turn from refresh_context_segments.
-    fn sync_skill_scripts(&mut self) {
-        use crate::tools::script::SkillScriptTool;
-
-        // Skill scripts are executable capabilities and must not bypass the
-        // Run mode's read-only restrictions.
-        if self.mode != crate::mode::AgentMode::Build {
-            if !self.registered_script_tools.is_empty() {
-                let names: Vec<&str> = self
-                    .registered_script_tools
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                self.registry.remove_all(&names);
-                self.registered_script_tools.clear();
-                self.tool_catalog_cache = None;
-            }
+    /// Persist the session's explicitly requested skill list whenever it changes
+    /// (via `@skill:`, auto-trigger, `skill_load`, or `skill_deactivate`).
+    pub(super) fn persist_active_skills_if_changed(&mut self) {
+        let (Some(sid), Some(sm), Some(sess_mgr)) = (
+            self.session_id.as_deref(),
+            self.skill_manager.as_ref(),
+            self.session_manager.as_ref(),
+        ) else {
+            return;
+        };
+        let current = sm.lock().requested_skill_names_for(Some(sid));
+        if current == self.last_persisted_skills {
             return;
         }
-
-        let mgr = match self.skill_manager.as_ref() {
-            Some(sm) => sm,
-            None => return,
-        };
-
-        let mgr = mgr.lock();
-        let sid = self.session_id.as_deref();
-        let active_scripts = mgr.get_active_scripts_for(sid);
-
-        // Build the set of tool names we *should* have registered.
-        let expected: std::collections::HashSet<String> = active_scripts
-            .iter()
-            .map(|(skill_name, script)| format!("skill.{}.{}", skill_name, script.name))
-            .collect();
-
-        let current: std::collections::HashSet<String> =
-            self.registered_script_tools.iter().cloned().collect();
-
-        // Register missing tools.
-        let mut changed = false;
-        for (skill_name, script) in &active_scripts {
-            let tool_name = format!("skill.{}.{}", skill_name, script.name);
-            if !current.contains(&tool_name) {
-                if let Some(source_dir) = mgr.source_dir_of(skill_name) {
-                    let tool = SkillScriptTool::new(skill_name, script, source_dir.to_path_buf())
-                        .with_supervisor(self.supervisor.clone());
-                    self.registry.register(Box::new(tool));
-                    self.registered_script_tools.push(tool_name);
-                    changed = true;
-                }
-            }
+        if let Err(err) = sess_mgr.set_active_skills(sid, &current) {
+            tracing::warn!(session_id = sid, error = %err, "failed to persist session active_skills");
+            return;
         }
-
-        // Unregister tools whose skills were deactivated.
-        let to_remove: Vec<String> = current.difference(&expected).cloned().collect();
-
-        if !to_remove.is_empty() {
-            let names: Vec<&str> = to_remove.iter().map(|s| s.as_str()).collect();
-            self.registry.remove_all(&names);
-            self.registered_script_tools
-                .retain(|n| expected.contains(n));
-            changed = true;
-        }
-
-        // Invalidate tool catalog cache so next turn rebuilds with new tools.
-        if changed {
-            self.tool_catalog_cache = None;
-        }
+        self.last_persisted_skills = current;
     }
 
     /// Apply memory-router recall intent to the active memory string.
@@ -486,6 +443,27 @@ fn partition_cwd_instructions(
     (frozen, dynamic)
 }
 
+/// Route Core Memory between the frozen Stable prefix (Turn-0 baseline) and
+/// trailing dynamic `<context_injection>` (mid-Run mutations) so Core Memory
+/// updates never invalidate provider KV-Cache mid-Run.
+fn route_core_memory_sections(
+    baseline_core_memory: &mut Option<String>,
+    current_core: &str,
+    frozen_sections: &mut Vec<(String, String)>,
+    dynamic_instructions: &mut Vec<(String, String)>,
+) {
+    let baseline = baseline_core_memory.get_or_insert_with(|| current_core.to_string());
+    if !baseline.is_empty() {
+        frozen_sections.push(("Core Memory".to_string(), baseline.clone()));
+    }
+    if current_core != baseline.as_str() && !current_core.is_empty() {
+        dynamic_instructions.push((
+            "Core Memory (updated mid-run)".to_string(),
+            current_core.to_string(),
+        ));
+    }
+}
+
 fn format_instruction_sections(sections: &[(String, String)]) -> String {
     if sections.is_empty() {
         return String::new();
@@ -550,5 +528,57 @@ mod tests {
         assert!(!frozen_str.contains("db migration rule"));
         assert!(dynamic_str.contains("db migration rule"));
         assert!(!dynamic_str.contains("react rule"));
+    }
+
+    #[test]
+    fn core_memory_mid_run_mutation_preserves_stable_prefix_fingerprint() {
+        let mut ctx = Context::new("identity", 32_000);
+        let mut baseline: Option<String> = None;
+
+        // Turn 0: capture initial Core Memory in frozen prefix.
+        let mut frozen_t0 = Vec::new();
+        let mut dynamic_t0 = Vec::new();
+        route_core_memory_sections(
+            &mut baseline,
+            "User prefers Rust.",
+            &mut frozen_t0,
+            &mut dynamic_t0,
+        );
+        ctx.set_project_instructions(&format_instruction_sections(&frozen_t0));
+        ctx.set_active_memory(&format_instruction_sections(&dynamic_t0));
+        let fp_t0 = ctx.stable_prefix_fingerprint();
+        assert!(dynamic_t0.is_empty());
+
+        // Turn 1: agent mutates Core Memory mid-Run — frozen prefix MUST stay byte-identical.
+        let mut frozen_t1 = Vec::new();
+        let mut dynamic_t1 = Vec::new();
+        route_core_memory_sections(
+            &mut baseline,
+            "User prefers Rust.\nAlways run cargo test.",
+            &mut frozen_t1,
+            &mut dynamic_t1,
+        );
+        ctx.set_project_instructions(&format_instruction_sections(&frozen_t1));
+        ctx.set_active_memory(&format_instruction_sections(&dynamic_t1));
+        let fp_t1 = ctx.stable_prefix_fingerprint();
+        assert_eq!(
+            fp_t0, fp_t1,
+            "mid-run Core Memory edit must not bust KV-Cache"
+        );
+        let dynamic_str = format_instruction_sections(&dynamic_t1);
+        assert!(dynamic_str.contains("Always run cargo test."));
+
+        // Compaction boundary resets baseline, promoting updated Core Memory into Stable prefix.
+        baseline = None;
+        let mut frozen_t2 = Vec::new();
+        let mut dynamic_t2 = Vec::new();
+        route_core_memory_sections(
+            &mut baseline,
+            "User prefers Rust.\nAlways run cargo test.",
+            &mut frozen_t2,
+            &mut dynamic_t2,
+        );
+        assert!(dynamic_t2.is_empty());
+        assert!(format_instruction_sections(&frozen_t2).contains("Always run cargo test."));
     }
 }

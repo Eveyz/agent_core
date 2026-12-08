@@ -403,6 +403,7 @@
       "newProject": "New Project",
       "existingProjectFolder": "Existing Project Folder",
       "newSession": "New session",
+      "newIsolatedSession": "New isolated session (Worktree / CoW)",
       "newChat": "New chat",
       "pin": "Pin",
       "unpin": "Unpin"

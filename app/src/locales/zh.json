@@ -403,6 +403,7 @@
       "newProject": "新建项目",
       "existingProjectFolder": "已有项目文件夹",
       "newSession": "新建会话",
+      "newIsolatedSession": "新建隔离会话（Worktree / 快照）",
       "newChat": "新建对话",
       "pin": "固定",
       "unpin": "取消固定"

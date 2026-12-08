@@ -120,7 +120,7 @@ impl ArchivalMemory {
         query_text: &str,
         top_k: usize,
     ) -> Result<Vec<ArchivalRecord>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
 
         // FTS5 pre-filter: collect candidate rowids
         let mut candidates = std::collections::HashSet::new();
@@ -197,7 +197,7 @@ impl ArchivalMemory {
     }
 
     pub fn search_by_keyword(&self, query: &str, top_k: usize) -> Result<Vec<ArchivalRecord>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
 
         // Try FTS5 first
         if let Some(fts_query) = build_fts_query(query) {

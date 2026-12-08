@@ -3,7 +3,12 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+
+/// Maximum time `Subagent` waits for OS child process reaping during clean exit.
+const CLEAN_EXIT_REAP_TIMEOUT: Duration = Duration::from_millis(500);
 
 use crate::agent_registry::memory::AgentMemoryStore;
 
@@ -191,6 +196,10 @@ pub struct Subagent {
     config: SubagentConfig,
     client: OpenAIClient,
     context: Context,
+    /// Canonical uncompacted conversation history (mirrors `Run::full_transcript`).
+    /// Stored as `Vec<Arc<Message>>` so transcript checkpointing, finalization,
+    /// and session persistence are O(1) / zero-deep-clone.
+    full_transcript: Vec<Arc<Message>>,
     registry: ToolRegistry,
     permission_policy: crate::permission::PermissionPolicy,
     hook_registry: Arc<parking_lot::Mutex<crate::hooks::HookRegistry>>,
@@ -203,13 +212,16 @@ pub struct Subagent {
     /// Prompt id for artifact redirects (inherited from parent Run when present).
     pub prompt_id: Option<String>,
     pub parent_run_id: Option<String>,
-    /// Optional cancel token — propagated from the parent Run so canceling the
-    /// parent also stops the subagent. When `None`, a new token is created.
+    /// Dedicated child cancellation token. When attached to a parent token via
+    /// `with_cancel_token`, this is `parent.child_token()` so parent cancel
+    /// cascades immediately while cancelling this subagent never cancels parent
+    /// or sibling subagents.
     pub cancel_token: Option<CancellationToken>,
-    /// Optional process supervisor — when set, the subagent's ShellTool is
-    /// replaced with a supervised version for process-group isolation.
+    /// Dedicated per-subagent `ProcessSupervisor` (linked as a child of the
+    /// parent Run's supervisor when attached via `with_supervisor`). Exiting
+    /// this subagent kills and reaps ONLY its own processes.
     pub supervisor: Option<Arc<Mutex<ProcessSupervisor>>>,
-    transcript: Option<Mutex<TranscriptRecorder>>,
+    transcript: Option<Arc<Mutex<TranscriptRecorder>>>,
     approval_resolver: Option<crate::runtime::ApprovalResolver>,
     /// When set, Nested emits `RunEvent::Subagent*` once to the parent Run
     /// instead of wrapping tool dialect as `AgentEvent` for later translation.
@@ -239,7 +251,8 @@ impl Subagent {
             .render();
         }
         let client = OpenAIClient::new(model_config.clone());
-        let context = Context::new(&config.system_prompt, config.max_context_tokens);
+        let context = Context::new(&config.system_prompt, config.max_context_tokens)
+            .with_fast_token_estimation();
 
         // Inherit the parent's permission posture (mode, sandbox paths,
         // blacklist, config rules, auto-allow level, persistent whitelist) so a
@@ -248,12 +261,17 @@ impl Subagent {
         let permission_policy = crate::permission::PermissionPolicy::with_builtin_defaults()
             .with_config(&permission_config);
 
-        let registry = Self::wire_working_dir(registry, &config);
+        // Always allocate an isolated supervisor for this subagent so shell/repl
+        // processes are deterministically killed & reaped on subagent exit.
+        let supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
+        let registry = Self::wire_tools(registry, &config, &supervisor);
 
         let id = uuid::Uuid::new_v4().to_string();
         let transcript = match config.transcript_root.as_ref() {
-            Some(root) => TranscriptRecorder::new_in(root, &id).ok().map(Mutex::new),
-            None => TranscriptRecorder::in_default_root(&id).map(Mutex::new),
+            Some(root) => TranscriptRecorder::new_in(root, &id)
+                .ok()
+                .map(|r| Arc::new(Mutex::new(r))),
+            None => TranscriptRecorder::in_default_root(&id).map(|r| Arc::new(Mutex::new(r))),
         };
         Self {
             id,
@@ -261,6 +279,7 @@ impl Subagent {
             config,
             client,
             context,
+            full_transcript: Vec::new(),
             registry,
             permission_policy,
             hook_registry: Arc::new(parking_lot::Mutex::new(crate::hooks::HookRegistry::new())),
@@ -269,26 +288,70 @@ impl Subagent {
             session_id: None,
             prompt_id: None,
             parent_run_id: None,
-            cancel_token: None,
-            supervisor: None,
+            cancel_token: Some(CancellationToken::new()),
+            supervisor: Some(supervisor),
             transcript,
             approval_resolver: None,
             run_event_sink: None,
         }
     }
 
-    /// Builder: attach a `ProcessSupervisor` (propagated from the parent Run)
-    /// so the subagent's shell commands are managed within the same process group.
-    pub fn with_supervisor(mut self, sv: Arc<Mutex<ProcessSupervisor>>) -> Self {
-        self.wire_supervisor_to_registry(&sv);
-        self.supervisor = Some(sv);
+    /// Builder: link this subagent to a parent `ProcessSupervisor`.
+    ///
+    /// Creates a dedicated child supervisor linked to `parent_sv` so:
+    /// - Parent `kill_all()` cascades immediately to this subagent's processes.
+    /// - Exiting or cancelling THIS subagent kills & reaps ONLY its own
+    ///   processes without disturbing the parent or sibling subagents.
+    pub fn with_supervisor(mut self, parent_sv: Arc<Mutex<ProcessSupervisor>>) -> Self {
+        let child_sv = ProcessSupervisor::spawn_child(&parent_sv);
+        self.wire_supervisor_to_registry(&child_sv);
+        self.supervisor = Some(child_sv);
         self
     }
 
-    /// Builder: attach a `CancellationToken` from the parent Run.
-    pub fn with_cancel_token(mut self, ct: CancellationToken) -> Self {
-        self.cancel_token = Some(ct);
+    /// Builder: attach an already-scoped child `ProcessSupervisor` directly
+    /// (avoids re-registering `ShellTool`/`ReplTool` when the caller pre-created
+    /// the child supervisor for skill scripts as well).
+    pub fn with_owned_supervisor(mut self, child_sv: Arc<Mutex<ProcessSupervisor>>) -> Self {
+        self.wire_supervisor_to_registry(&child_sv);
+        self.supervisor = Some(child_sv);
         self
+    }
+
+    /// Builder: attach a parent `CancellationToken`.
+    ///
+    /// Derives a child token (`ct.child_token()`) so parent cancellation
+    /// propagates immediately while cancelling this subagent in isolation never
+    /// cancels the parent or sibling subagents.
+    pub fn with_cancel_token(mut self, ct: CancellationToken) -> Self {
+        self.cancel_token = Some(ct.child_token());
+        self
+    }
+
+    /// Return this subagent's dedicated child cancellation token so callers can
+    /// trigger cooperative clean exit from outside.
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel_token
+            .clone()
+            .unwrap_or_else(CancellationToken::new)
+    }
+
+    /// Trigger cooperative cancellation of this subagent (and any descendants).
+    pub fn cancel(&self) {
+        if let Some(ref ct) = self.cancel_token {
+            ct.cancel();
+        }
+    }
+
+    /// Inspect this subagent's scoped process supervisor.
+    pub fn supervisor(&self) -> Option<&Arc<Mutex<ProcessSupervisor>>> {
+        self.supervisor.as_ref()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     pub fn with_approval_resolver(mut self, resolver: crate::runtime::ApprovalResolver) -> Self {
@@ -327,64 +390,101 @@ impl Subagent {
     pub fn with_history(mut self, messages: Vec<Message>) -> Self {
         for message in messages {
             if message.role != crate::types::Role::System {
+                let arc = Arc::new(message);
+                self.full_transcript.push(Arc::clone(&arc));
+                self.context.add((*arc).clone());
+            }
+        }
+        if let Some(ref recorder) = self.transcript {
+            recorder.lock().set_messages_arc(self.full_transcript.clone());
+        }
+        self
+    }
+
+    /// Dual-track seed: restore canonical `full_history` separately from a
+    /// previously compacted `model_window` so persisted sessions never re-expand
+    /// on resume AND never lose canonical history on compaction.
+    pub fn with_dual_history(
+        mut self,
+        full_history: Vec<Message>,
+        model_window: Vec<Message>,
+    ) -> Self {
+        for message in full_history {
+            if message.role != crate::types::Role::System {
+                self.full_transcript.push(Arc::new(message));
+            }
+        }
+        if let Some(ref recorder) = self.transcript {
+            recorder.lock().set_messages_arc(self.full_transcript.clone());
+        }
+        for message in model_window {
+            if message.role != crate::types::Role::System {
                 self.context.add(message);
             }
         }
         self
     }
 
+    fn append_conversation(&mut self, message: Message) {
+        let arc = Arc::new(message);
+        self.full_transcript.push(Arc::clone(&arc));
+        if let Some(ref recorder) = self.transcript {
+            recorder.lock().push_message(Arc::clone(&arc));
+        }
+        self.context.add((*arc).clone());
+    }
+
     pub fn approval_resolver(&self) -> Option<&crate::runtime::ApprovalResolver> {
         self.approval_resolver.as_ref()
     }
 
+    /// Replace the ShellTool / ReplTool in the registry with supervised versions
+    /// bound to this subagent's working directory.
+    fn wire_tools(
+        mut registry: ToolRegistry,
+        config: &SubagentConfig,
+        supervisor: &Arc<Mutex<ProcessSupervisor>>,
+    ) -> ToolRegistry {
+        let working_dir = config
+            .working_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        if registry.has("shell") {
+            registry.register(Box::new(crate::tools::shell::ShellTool::with_supervisor(
+                supervisor.clone(),
+                working_dir.clone(),
+            )));
+        }
+        if registry.has("repl") {
+            registry.register(Box::new(crate::tools::repl::ReplTool::with_supervisor(
+                supervisor.clone(),
+                working_dir,
+            )));
+        }
+        registry
+    }
+
     /// Replace the ShellTool / ReplTool in the registry with supervised versions.
     fn wire_supervisor_to_registry(&mut self, supervisor: &Arc<Mutex<ProcessSupervisor>>) {
+        let working_dir = self
+            .config
+            .working_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
         if self.registry.has("shell") {
-            let working_dir = self
-                .config
-                .working_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string());
             self.registry
                 .register(Box::new(crate::tools::shell::ShellTool::with_supervisor(
                     supervisor.clone(),
-                    working_dir,
+                    working_dir.clone(),
                 )));
         }
         if self.registry.has("repl") {
-            let working_dir = self
-                .config
-                .working_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().to_string());
             self.registry
                 .register(Box::new(crate::tools::repl::ReplTool::with_supervisor(
                     supervisor.clone(),
                     working_dir,
                 )));
         }
-    }
-
-    /// Replace the ShellTool / ReplTool in `registry` with ones whose
-    /// `default_working_dir` is set to the subagent's `working_dir`, if any.
-    /// This is how the subagent's shell/repl commands execute in the intended
-    /// directory WITHOUT touching the process-global CWD (which would race
-    /// with concurrent subagents on the same tokio runtime).
-    fn wire_working_dir(mut registry: ToolRegistry, config: &SubagentConfig) -> ToolRegistry {
-        if let Some(ref wd) = config.working_dir {
-            let wd_str = wd.to_string_lossy().to_string();
-            if registry.has("shell") {
-                registry.register(Box::new(
-                    crate::tools::shell::ShellTool::with_default_working_dir(Some(wd_str.clone())),
-                ));
-            }
-            if registry.has("repl") {
-                registry.register(Box::new(
-                    crate::tools::repl::ReplTool::with_default_working_dir(Some(wd_str)),
-                ));
-            }
-        }
-        registry
     }
 
     /// Construct a subagent with an optional per-agent memory store.
@@ -417,17 +517,68 @@ impl Subagent {
         event_sender: Option<EventSender>,
     ) -> Result<SubagentResult> {
         let result = self.run_inner(task, event_sender).await;
-        let outcome = match &result {
+        let outcome = self.classify_transcript_outcome(&result);
+        let persist_output = match &result {
+            Ok(res) if !self.is_cancelled() => Some(res.output.clone()),
+            _ => None,
+        };
+        self.clean_exit_async(outcome, task, persist_output.as_deref())
+            .await;
+        result
+    }
+
+    fn classify_transcript_outcome(&self, result: &Result<SubagentResult>) -> TranscriptOutcome {
+        if self.is_cancelled() {
+            return TranscriptOutcome::Cancelled;
+        }
+        match result {
             Ok(result) if result.success => TranscriptOutcome::Succeeded,
             Ok(_) => TranscriptOutcome::Failed,
-            Err(error) if error.to_string().contains("cancel") => TranscriptOutcome::Cancelled,
-            Err(_) => TranscriptOutcome::Failed,
-        };
-        if let Err(error) = self.finalize_transcript(outcome) {
-            tracing::warn!(subagent_id = %self.id, error = %error,
-                "Failed to finalize subagent transcript");
+            Err(error) => {
+                let lowered = error.to_string().to_ascii_lowercase();
+                if lowered.contains("cancel") || lowered.contains("abort") {
+                    TranscriptOutcome::Cancelled
+                } else {
+                    TranscriptOutcome::Failed
+                }
+            }
         }
-        result
+    }
+
+    /// Unified clean-exit barrier run on every termination path (success, error,
+    /// LoopGuard break, max iterations, or cancellation):
+    /// 1. Kills and reaps ONLY this subagent's scoped `ProcessSupervisor` tree
+    ///    (zero zombies, zero orphan shell/repl/script processes, parent/siblings untouched).
+    /// 2. Finalizes recovery transcript off the Tokio worker thread (zero deep clones).
+    /// 3. Persists per-agent memory in one batched embedding + single SQLite tx
+    ///    concurrently with transcript finalization & process reaping.
+    async fn clean_exit_async(
+        &mut self,
+        outcome: TranscriptOutcome,
+        task: &str,
+        persist_output: Option<&str>,
+    ) {
+        let reap_fut = async {
+            if let Some(ref sv) = self.supervisor {
+                ProcessSupervisor::kill_all_and_reap(sv, CLEAN_EXIT_REAP_TIMEOUT).await;
+            }
+        };
+        let transcript_fut = async {
+            if let Err(error) = self.finalize_transcript_async(outcome).await {
+                tracing::warn!(
+                    subagent_id = %self.id,
+                    error = %error,
+                    "Failed to finalize subagent transcript"
+                );
+            }
+        };
+        let memory_fut = async {
+            if let Some(output) = persist_output {
+                self.persist_memory(task, output).await;
+            }
+        };
+
+        tokio::join!(reap_fut, transcript_fut, memory_fut);
     }
 
     async fn run_inner(
@@ -442,12 +593,18 @@ impl Subagent {
         // `default_working_dir` (set in Subagent::new). File-based tools
         // (edit/read_file/write_file/grep) take absolute paths anyway.
 
-        // PLAN-0009: inject relevant memories before the task is added.
-        self.inject_memory(task);
+        if self.is_cancelled() {
+            anyhow::bail!("subagent cancelled");
+        }
 
-        self.context
-            .add(Message::user_with_model(task, &self.client.model.model_id));
-        self.checkpoint_transcript(None);
+        // PLAN-0009: inject relevant memories off the async worker thread before adding task.
+        self.inject_memory(task).await;
+
+        if self.is_cancelled() {
+            anyhow::bail!("subagent cancelled");
+        }
+
+        self.append_conversation(Message::user_with_model(task, &self.client.model.model_id));
 
         emit_nested(
             &self.run_event_sink,
@@ -459,14 +616,19 @@ impl Subagent {
             },
         );
 
-        // RAII guard: if run_with_sender returns Err(?) early (e.g. stream
+        // Track actual iterations completed so the RAII guard reports accurate
+        // progress even on early cancellation, error, or panic.
+        let iterations_completed = Arc::new(AtomicUsize::new(0));
+
+        // RAII guard: if run_inner returns Err(?) early (e.g. cancel / stream
         // error) or panics, Drop emits SubagentEnd{success:false} so the
-        // frontend never sees an orphaned spinner. On success paths we call
+        // frontend never sees an orphaned spinner. On normal paths we call
         // guard.complete() before the explicit SubagentEnd emit.
         let sa_id = self.id.clone();
         let sa_role = self.role_name.clone();
         let guard_tx = event_sender.clone();
         let guard_sink = self.run_event_sink.clone();
+        let guard_iters = Arc::clone(&iterations_completed);
         let mut guard = EventGuard::new(move || {
             emit_nested(
                 &guard_sink,
@@ -475,18 +637,30 @@ impl Subagent {
                     subagent_id: sa_id.clone(),
                     role_name: sa_role.clone(),
                     success: false,
-                    iterations_used: 0,
+                    iterations_used: guard_iters.load(Ordering::Relaxed),
                 },
             );
         });
+
+        // Resolve canonical tool definitions & BPE token overhead ONCE per subagent
+        // (zero per-turn Vec<ToolDefinition> clones; hits global static cache).
+        let (tools_arc, tool_tokens) = self.registry.tool_definitions_with_tokens();
+        self.context
+            .set_tool_definitions_tokens_precomputed(tool_tokens);
 
         let mut all_text = String::new();
         let mut last_text = String::new();
         let mut tool_call_count = 0;
         let mut loop_guard = LoopGuard::new();
+        let policy = LoopPolicy::nested();
+        let working_dir_str = self
+            .config
+            .working_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
 
         for iteration in 0..self.config.max_iterations {
-            if self.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
+            if self.is_cancelled() {
                 anyhow::bail!("subagent cancelled");
             }
             emit_nested(
@@ -498,7 +672,6 @@ impl Subagent {
                 },
             );
 
-            let policy = LoopPolicy::nested();
             apply_compact_with_output_budget(
                 policy,
                 &mut self.context,
@@ -519,7 +692,6 @@ impl Subagent {
                     cache_key: Some(format!("subagent:{}", self.id)),
                 }
             };
-            let tools = self.registry.tool_definitions();
             let subagent_id = self.id.clone();
             let sink = self.run_event_sink.clone();
             let sender = event_sender.clone();
@@ -534,13 +706,14 @@ impl Subagent {
                     },
                 );
             };
+            // O(partial_len) mid-stream checkpoint: updates ONLY the streaming
+            // partial text in TranscriptRecorder — never clones history or
+            // overwrites canonical full_transcript with a compacted window.
             let on_partial = {
                 let recorder = self.transcript.as_ref();
-                let snapshot = self.context.raw_messages().to_vec();
                 move |partial: &StreamPartial| {
                     if let Some(rec) = recorder {
-                        rec.lock()
-                            .checkpoint(&snapshot, Some(&partial.recoverable_text()));
+                        rec.lock().update_partial_owned(partial.recoverable_text());
                     }
                 }
             };
@@ -548,7 +721,7 @@ impl Subagent {
                 client: &self.client,
                 policy,
                 messages: base_messages,
-                tools: &tools,
+                tools: &tools_arc,
                 cache_hint: Some(cache_hint),
                 required_tool: None,
                 lifetime_cancel: self.cancel_token.clone(),
@@ -563,7 +736,16 @@ impl Subagent {
             })
             .await?;
 
+            iterations_completed.store(iteration + 1, Ordering::Relaxed);
             self.context.record_turn_timestamp();
+            if collected.cache_usage.total() > 0 {
+                self.context
+                    .calibrate_from_provider_usage(collected.cache_usage.total());
+            }
+
+            if self.is_cancelled() {
+                anyhow::bail!("subagent cancelled");
+            }
 
             let mut text = collected.text;
             let mut thinking = collected.thinking;
@@ -583,15 +765,15 @@ impl Subagent {
                 );
             }
 
-            last_text = text.clone();
             if !all_text.is_empty() && !text.is_empty() {
                 all_text.push_str("\n\n");
             }
             all_text.push_str(&text);
+            last_text = text;
             tool_call_count += tool_calls.len();
 
             if tool_calls.is_empty() {
-                self.record_final_response(&text, &thinking, reasoning_blob);
+                self.record_final_response(&last_text, &thinking, reasoning_blob);
                 guard.complete();
                 emit_nested(
                     &self.run_event_sink,
@@ -604,19 +786,18 @@ impl Subagent {
                     },
                 );
 
-                self.persist_memory(task, &all_text);
                 return Ok(SubagentResult {
                     subagent_id: self.id.clone(),
                     role_name: self.role_name.clone(),
                     output: all_text,
-                    last_text: last_text.clone(),
+                    last_text,
                     iterations_used: iteration + 1,
                     success: true,
                 });
             }
 
-            if !text.is_empty() || !tool_calls.is_empty() {
-                let content = crate::hygiene::wrap_thinking(&thinking, &text);
+            if !last_text.is_empty() || !tool_calls.is_empty() {
+                let content = crate::hygiene::wrap_thinking(&thinking, &last_text);
                 let mut msg = Message::assistant_with_tools(&content, tool_calls.clone());
                 let mut reasoning = reasoning_blob;
                 if !thinking.trim().is_empty() && reasoning.text.is_none() {
@@ -625,8 +806,7 @@ impl Subagent {
                 if !reasoning.is_empty() {
                     msg = msg.with_reasoning(reasoning);
                 }
-                self.context.add(msg);
-                self.checkpoint_transcript(None);
+                self.append_conversation(msg);
             }
 
             // Execute tools, emitting SubagentToolStart/SubagentToolEnd events
@@ -634,23 +814,20 @@ impl Subagent {
                 let cancel = self
                     .cancel_token
                     .clone()
-                    .unwrap_or_else(|| tokio_util::sync::CancellationToken::new());
+                    .unwrap_or_else(CancellationToken::new);
                 let mut orchestrator = crate::runtime::tool_orchestrator::ToolOrchestrator::new(
                     &self.registry,
                     &mut self.permission_policy,
                     self.hook_registry.clone(),
-                    crate::runtime::LoopPolicy::nested().tool_mode,
+                    policy.tool_mode,
                     cancel,
-                    None,
+                    self.cancel_token.clone(),
                     self.approval_resolver.clone(),
                     None,
                     self.session_id.clone(),
                     self.prompt_id.clone(),
                     self.parent_run_id.clone().or_else(|| Some(self.id.clone())),
-                    self.config
-                        .working_dir
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string()),
+                    working_dir_str.clone(),
                 );
 
                 let sender_clone = event_sender.clone();
@@ -702,15 +879,13 @@ impl Subagent {
                     .await
             };
 
-            // The orchestrator emits SubagentToolStart during execution, but —
-            // like the top-level agent — the caller is responsible for emitting
-            // the matching SubagentToolEnd once results are in. Without this,
-            // the UI tool block never flips out of its "active" (spinning)
-            // state. (executor::execute_tools does not emit ToolExecutionEnd
-            // itself; it is emitted by the caller, mirroring agent/mod.rs.)
+            // Emit matching SubagentToolEnd for every tool in the batch so UI
+            // spinners always settle — even when cancelled mid-tool.
+            let cancelled_during_tools = self.is_cancelled();
             let mut batch_action = LoopAction::Continue;
             for (call, result) in tool_calls.iter().zip(&results) {
-                let is_error = crate::runtime::execution::tool_result_is_error(result);
+                let is_error =
+                    cancelled_during_tools || crate::runtime::execution::tool_result_is_error(result);
                 emit_nested(
                     &self.run_event_sink,
                     event_sender.as_ref(),
@@ -722,18 +897,38 @@ impl Subagent {
                         is_error,
                     },
                 );
-                let spill_path = crate::paths::tool_spill_path(None, &call.id);
-                let stored = crate::hygiene::prepare_tool_result_for_storage(
+                if cancelled_during_tools {
+                    continue;
+                }
+                let spill_path =
+                    crate::paths::tool_spill_path(self.session_id.as_deref(), &call.id);
+                let stored = if crate::hygiene::policy::should_spill_at_ingest(
                     Some(call.function.name.as_str()),
                     result,
-                    &spill_path,
-                );
-                self.context.add(Message::tool(
+                ) {
+                    let tool_name = call.function.name.clone();
+                    let raw = result.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::hygiene::prepare_tool_result_for_storage(
+                            Some(tool_name.as_str()),
+                            &raw,
+                            &spill_path,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| result.clone())
+                } else {
+                    crate::hygiene::policy::truncate_content(
+                        Some(call.function.name.as_str()),
+                        result,
+                    )
+                    .unwrap_or_else(|| result.clone())
+                };
+                self.append_conversation(Message::tool(
                     call.id.clone(),
                     stored,
                     Some(call.function.name.clone()),
                 ));
-                self.checkpoint_transcript(None);
 
                 let next_action = loop_guard.record(
                     &call.function.name,
@@ -752,6 +947,10 @@ impl Subagent {
                 };
             }
 
+            if cancelled_during_tools {
+                anyhow::bail!("subagent cancelled");
+            }
+
             match batch_action {
                 LoopAction::Continue => {}
                 LoopAction::Warn(nudge) => {
@@ -761,7 +960,6 @@ impl Subagent {
                         "Subagent LoopGuard warning triggered"
                     );
                     self.context.add(Message::system(&nudge));
-                    self.checkpoint_transcript(None);
                 }
                 LoopAction::Break(reason) => {
                     tracing::error!(
@@ -781,7 +979,6 @@ impl Subagent {
                             iterations_used: iteration + 1,
                         },
                     );
-                    self.persist_memory(task, &all_text);
                     return Ok(SubagentResult {
                         subagent_id: self.id.clone(),
                         role_name: self.role_name.clone(),
@@ -807,18 +1004,18 @@ impl Subagent {
         );
 
         let truncated_output = if all_text.len() > 1000 {
+            let cut = crate::util::floor_char_boundary(&all_text, 1000);
             format!(
                 "{}... [truncated, total {} chars]",
-                &all_text[..1000],
+                &all_text[..cut],
                 all_text.len()
             )
         } else if all_text.is_empty() {
             "(no output produced)".to_string()
         } else {
-            all_text.clone()
+            all_text
         };
 
-        self.persist_memory(task, &all_text);
         Ok(SubagentResult {
             subagent_id: self.id.clone(),
             role_name: self.role_name.clone(),
@@ -838,7 +1035,7 @@ impl Subagent {
                 tool_call_count,
                 truncated_output,
             ),
-            last_text: last_text.clone(),
+            last_text,
             iterations_used: self.config.max_iterations,
             success: false,
         })
@@ -858,16 +1055,23 @@ impl Subagent {
         if !reasoning.is_empty() {
             message = message.with_reasoning(reasoning);
         }
-        self.context.add(message);
+        self.append_conversation(message);
     }
 
     /// Inject relevant memories from the per-agent store into the context's
-    /// active-memory segment (appended to any existing content).
-    fn inject_memory(&mut self, task: &str) {
-        let (Some(store), Some(identity)) = (&self.memory_store, &self.memory_identity) else {
+    /// active-memory segment (offloaded to `spawn_blocking` so SQLite/ONNX
+    /// never blocks Tokio async worker threads).
+    async fn inject_memory(&mut self, task: &str) {
+        let (Some(store), Some(identity)) = (self.memory_store.clone(), self.memory_identity.clone())
+        else {
             return;
         };
-        let injection = store.build_context_injection(identity.memory_key(), task, 2000);
+        let query = task.to_string();
+        let injection = tokio::task::spawn_blocking(move || {
+            store.build_context_injection(identity.memory_key(), &query, 2000)
+        })
+        .await
+        .unwrap_or_default();
         if injection.is_empty() {
             return;
         }
@@ -886,49 +1090,41 @@ impl Subagent {
     }
 
     /// Persist the conversation turn (user task + assistant output) to the
-    /// per-agent memory store. Errors are logged and swallowed.
-    fn persist_memory(&self, task: &str, output: &str) {
-        let (Some(store), Some(identity)) = (&self.memory_store, &self.memory_identity) else {
+    /// per-agent memory store off Tokio async worker threads using a single
+    /// batched embedding call and single SQLite transaction.
+    async fn persist_memory(&self, task: &str, output: &str) {
+        let (Some(store), Some(identity)) = (self.memory_store.clone(), self.memory_identity.clone())
+        else {
             return;
         };
-        if let Err(e) = store.store(
-            identity.memory_key(),
-            identity.agent_id(),
-            "user",
-            task,
-            "conversation",
-        ) {
-            tracing::warn!("failed to persist agent memory (user): {e}");
-        }
-        if !output.is_empty() {
-            if let Err(e) = store.store(
+        let task = task.to_string();
+        let output = output.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = store.store_pair(
                 identity.memory_key(),
                 identity.agent_id(),
-                "assistant",
-                output,
+                &task,
+                &output,
                 "conversation",
             ) {
-                tracing::warn!("failed to persist agent memory (assistant): {e}");
+                tracing::warn!("failed to persist agent memory pair: {e}");
             }
-        }
+        })
+        .await;
     }
 
-    fn checkpoint_transcript(&self, partial_assistant: Option<&str>) {
-        if let Some(recorder) = &self.transcript {
-            recorder
-                .lock()
-                .checkpoint(self.context.raw_messages(), partial_assistant);
-        }
-    }
-
-    fn finalize_transcript(&self, outcome: TranscriptOutcome) -> Result<std::path::PathBuf> {
+    async fn finalize_transcript_async(
+        &self,
+        outcome: TranscriptOutcome,
+    ) -> Result<std::path::PathBuf> {
         let recorder = self
             .transcript
-            .as_ref()
+            .clone()
             .context("subagent transcript recorder is unavailable")?;
-        recorder
-            .lock()
-            .finalize(self.context.raw_messages(), outcome)
+        // Shallow Arc refcount copy only (recorder already tracks incremental pushes).
+        tokio::task::spawn_blocking(move || recorder.lock().finalize_recorded(outcome))
+            .await
+            .context("finalize subagent transcript task failed")?
     }
 
     pub fn transcript_path(&self) -> Option<std::path::PathBuf> {
@@ -948,15 +1144,52 @@ impl Subagent {
         &self.id
     }
 
-    /// Consume the subagent and return its conversation messages.
-    /// Useful for saving the subagent's session.
-    pub fn into_messages(self) -> Vec<Message> {
+    /// Consume the subagent and return its canonical (uncompacted) conversation
+    /// messages as zero-clone `Arc<Message>` handles.
+    pub fn into_arc_messages(mut self) -> Vec<Arc<Message>> {
+        std::mem::take(&mut self.full_transcript)
+    }
+
+    /// Consume the subagent and return its canonical (uncompacted) conversation messages.
+    pub fn into_messages(mut self) -> Vec<Message> {
+        let arcs = std::mem::take(&mut self.full_transcript);
+        // Drop the transcript recorder handle first so unique Arcs unwrap without cloning.
+        self.transcript = None;
+        arcs.into_iter()
+            .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|shared| (*shared).clone()))
+            .collect()
+    }
+
+    /// Get the subagent's live model-window messages (may be compacted).
+    pub fn messages(&self) -> Vec<Message> {
         self.context.raw_messages().to_vec()
     }
 
-    /// Get a reference to the subagent's context messages (non-consuming).
-    pub fn messages(&self) -> Vec<Message> {
-        self.context.raw_messages().to_vec()
+    /// Borrow the subagent's canonical uncompacted transcript messages with zero clones.
+    pub fn full_arc_messages(&self) -> &[Arc<Message>] {
+        &self.full_transcript
+    }
+
+    /// Get the subagent's canonical uncompacted transcript messages.
+    pub fn full_messages(&self) -> Vec<Message> {
+        self.full_transcript
+            .iter()
+            .map(|arc| (**arc).clone())
+            .collect()
+    }
+}
+
+impl Drop for Subagent {
+    fn drop(&mut self) {
+        // RAII safety net: even if a Subagent future is forcibly aborted/dropped
+        // before `clean_exit_async`, cancel its child token and kill its scoped
+        // process supervisor immediately (without touching parent/siblings).
+        if let Some(ref ct) = self.cancel_token {
+            ct.cancel();
+        }
+        if let Some(ref sv) = self.supervisor {
+            sv.lock().kill_all();
+        }
     }
 }
 
@@ -1001,6 +1234,43 @@ mod identity_tests {
         let final_message = subagent.messages().pop().expect("final assistant message");
         assert_eq!(final_message.role, Role::Assistant);
         assert_eq!(final_message.content.as_deref(), Some("final answer"));
+        assert_eq!(subagent.full_messages().len(), 1);
+    }
+
+    #[test]
+    fn subagent_dual_track_preserves_full_transcript_across_context_compaction() {
+        let mut cfg = SubagentConfig::default();
+        cfg.max_context_tokens = 2_000;
+        let mut subagent = Subagent::new(
+            "reviewer",
+            cfg,
+            &ModelConfig::default(),
+            ToolRegistry::new(),
+            PermissionConfig::default(),
+        )
+        .with_history(vec![
+            crate::types::Message::user("first turn"),
+            crate::types::Message::assistant(&"a".repeat(2_000)),
+            crate::types::Message::user("second turn"),
+            crate::types::Message::assistant(&"b".repeat(2_000)),
+            crate::types::Message::user("third turn"),
+            crate::types::Message::assistant("ok"),
+        ]);
+
+        assert_eq!(subagent.full_messages().len(), 6);
+        assert_eq!(subagent.messages().len(), 6);
+
+        // Compact the model window — full_messages() must remain untouched.
+        subagent.context.chunked_drop_to_target(400, 1);
+        assert!(
+            subagent.messages().len() < subagent.full_messages().len(),
+            "model window should shrink on compaction"
+        );
+        assert_eq!(
+            subagent.full_messages().len(),
+            6,
+            "canonical full_transcript must not lose messages when model window compacts"
+        );
     }
 
     #[test]
@@ -1240,6 +1510,244 @@ mod identity_tests {
                         .is_some_and(|c| c.contains("Loop guard warning")))
         );
 
+        mock.shutdown().await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn subagent_clean_exit_kills_shell_grandchild_and_records_cancelled_transcript() {
+        use crate::eval::mock_llm::{MockScript, MockStep, MockToolCall, start_mock_server};
+        use crate::permission::PermissionMode;
+        use crate::runtime::supervisor::ProcessSupervisor;
+        use crate::subagent::transcript::{TranscriptOutcome, TranscriptRecorder};
+        use crate::types::AgentEvent;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let cmd = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+
+        let mock = start_mock_server(MockScript {
+            steps: vec![
+                MockStep::ToolCalls {
+                    tools: vec![MockToolCall {
+                        name: "shell".into(),
+                        arguments: serde_json::json!({ "command": cmd, "timeout_secs": 30 }),
+                    }],
+                    cache_hit: 0,
+                    cache_miss: 0,
+                },
+                MockStep::Text {
+                    text: "should not reach".into(),
+                    cache_hit: 0,
+                    cache_miss: 0,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+        let parent_supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
+        let parent_proc = parent_supervisor
+            .lock()
+            .spawn_shell("sleep 30", ".")
+            .unwrap();
+        let parent_cancel = CancellationToken::new();
+
+        let registry = ToolRegistry::from_names(&["shell".to_string()]);
+        let model = ModelConfig {
+            base_url: mock.base_url.clone(),
+            api_key: "sk-test".into(),
+            model_id: "mock".into(),
+            ..ModelConfig::default()
+        };
+        let config = SubagentConfig {
+            transcript_root: Some(dir.path().to_path_buf()),
+            working_dir: Some(dir.path().to_path_buf()),
+            max_iterations: 5,
+            ..SubagentConfig::default()
+        };
+        let mut perm = PermissionConfig::default();
+        perm.mode = PermissionMode::Yolo;
+
+        let mut subagent = Subagent::new("worker", config, &model, registry, perm)
+            .with_supervisor(parent_supervisor.clone())
+            .with_cancel_token(parent_cancel.clone());
+        let child_cancel = subagent.cancel_token();
+        let child_supervisor = subagent.supervisor().unwrap().clone();
+        let transcript_file = subagent.transcript_file().unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let pid_file_wait = pid_file.clone();
+        let cancel_trigger = tokio::spawn(async move {
+            for _ in 0..100 {
+                if let Ok(s) = std::fs::read_to_string(&pid_file_wait)
+                    && let Ok(pid) = s.trim().parse::<libc::pid_t>()
+                {
+                    child_cancel.cancel();
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("grandchild pid file was never created");
+        });
+
+        let started = std::time::Instant::now();
+        let run_res = subagent.run_with_sender("run long shell", Some(tx)).await;
+        let elapsed = started.elapsed();
+        let grandchild_pid = cancel_trigger.await.unwrap();
+
+        assert!(run_res.is_err(), "cancelled subagent should return Err");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "clean exit took too long: {elapsed:?}"
+        );
+        // Cancelling ONLY this subagent must NOT cancel the parent token or kill parent processes.
+        assert!(!parent_cancel.is_cancelled());
+        assert_eq!(child_supervisor.lock().active_tree_count(), 0);
+        assert!(
+            parent_supervisor
+                .lock()
+                .get_child(&parent_proc)
+                .is_some_and(|c| !c.try_is_exited()),
+            "parent process must stay alive when only child subagent exits"
+        );
+
+        // Grandchild process must be dead.
+        let mut dead = false;
+        for _ in 0..20 {
+            if unsafe { libc::kill(grandchild_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(dead, "grandchild pid {grandchild_pid} must be terminated on clean exit");
+
+        // Transcript must be cleanly persisted as Cancelled (not Failed or Aborted).
+        let doc = TranscriptRecorder::read(&transcript_file).expect("transcript exists");
+        assert_eq!(doc.outcome, TranscriptOutcome::Cancelled);
+
+        // Events must include paired SubagentToolEnd + SubagentEnd(success=false, iterations=1).
+        let mut saw_tool_end = false;
+        let mut saw_end = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentEvent::SubagentToolEnd { is_error, .. } => {
+                    assert!(is_error);
+                    saw_tool_end = true;
+                }
+                AgentEvent::SubagentEnd {
+                    success,
+                    iterations_used,
+                    ..
+                } => {
+                    assert!(!success);
+                    assert_eq!(iterations_used, 1);
+                    saw_end = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_tool_end, "must emit SubagentToolEnd on mid-tool cancel");
+        assert!(saw_end, "must emit SubagentEnd on clean exit");
+
+        ProcessSupervisor::kill_all_and_reap(
+            &parent_supervisor,
+            std::time::Duration::from_millis(500),
+        )
+        .await;
+        mock.shutdown().await;
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn subagent_clean_exit_kills_repl_on_normal_completion() {
+        use crate::eval::mock_llm::{MockScript, MockStep, MockToolCall, start_mock_server};
+        use crate::permission::PermissionMode;
+        use crate::runtime::supervisor::ProcessSupervisor;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        // Skip cleanly if python3 is unavailable in this test environment.
+        let has_py = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_py {
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("repl.pid");
+        let code = format!(
+            "import os\nwith open({:?}, 'w') as f: f.write(str(os.getpid()))\nprint('ok')",
+            pid_file.to_string_lossy()
+        );
+        let mock = start_mock_server(MockScript {
+            steps: vec![
+                MockStep::ToolCalls {
+                    tools: vec![MockToolCall {
+                        name: "repl".into(),
+                        arguments: serde_json::json!({
+                            "language": "python",
+                            "code": code
+                        }),
+                    }],
+                    cache_hit: 0,
+                    cache_miss: 0,
+                },
+                MockStep::Text {
+                    text: "done".into(),
+                    cache_hit: 0,
+                    cache_miss: 0,
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+        let parent_supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
+        let registry = ToolRegistry::from_names(&["repl".to_string()]);
+        let model = ModelConfig {
+            base_url: mock.base_url.clone(),
+            api_key: "sk-test".into(),
+            model_id: "mock".into(),
+            ..ModelConfig::default()
+        };
+        let config = SubagentConfig {
+            transcript_root: Some(dir.path().to_path_buf()),
+            working_dir: Some(dir.path().to_path_buf()),
+            max_iterations: 4,
+            ..SubagentConfig::default()
+        };
+        let mut perm = PermissionConfig::default();
+        perm.mode = PermissionMode::Yolo;
+
+        let mut subagent = Subagent::new("repl-worker", config, &model, registry, perm)
+            .with_supervisor(parent_supervisor.clone());
+        let res = subagent.run("record python pid").await.unwrap();
+        assert!(res.success);
+        assert_eq!(res.last_text, "done");
+
+        // Even BEFORE `subagent` is dropped, clean_exit_async has already killed & reaped its REPL!
+        assert_eq!(parent_supervisor.lock().active_tree_count(), 0);
+        let repl_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..20 {
+            if unsafe { libc::kill(repl_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(dead, "subagent REPL process {repl_pid} must not leak after clean exit");
         mock.shutdown().await;
     }
 }

@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 pub struct ExtraToolContext {
     pub approval_resolver: Option<crate::runtime::ApprovalResolver>,
     pub run_event_emit: Option<crate::runtime::event::RunEventEmit>,
+    pub supervisor: Option<Arc<Mutex<crate::runtime::supervisor::ProcessSupervisor>>>,
+    pub cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// The reusable "brain" shared by all Runs.
@@ -49,8 +51,12 @@ pub struct Brain {
     pub(crate) config: Config,
     /// Shared memory manager (if memory is enabled).
     pub(crate) memory: Option<Arc<Mutex<MemoryManager>>>,
-    /// Background reflection daemon (Deep mode only, if reflection_model is set).
+    /// Background reflection daemon (when memory & reflection are enabled).
     pub(crate) reflection_daemon: Option<Arc<ReflectionDaemon>>,
+    /// Effective model key resolved for reflection (explicit override or default_model).
+    reflection_effective_model: Option<String>,
+    /// Non-empty configuration diagnostic if reflection is enabled but its model is missing.
+    reflection_config_error: Option<String>,
     /// Shared skill manager (if skills are enabled).
     pub(crate) skill_manager: Option<Arc<Mutex<SkillManager>>>,
     /// Workspace-scoped managers prevent same-named project skills from
@@ -87,6 +93,8 @@ pub struct Brain {
     /// Per-session timestamp of the most recent completed model turn, shared across
     /// Runs so cross-Run idle gaps accurately trigger `CacheStatus::IdleExpired`.
     session_last_turn_at: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Guard preventing overlapping Brain-owned background memory maintenance sweeps.
+    maintenance_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Brain {
@@ -96,8 +104,10 @@ impl Brain {
         if let Some(ref mm) = memory {
             Self::spawn_memory_index_build(&config, mm);
         }
-        let reflection_daemon = Self::build_reflection_daemon(&config, &memory);
+        let (reflection_daemon, reflection_effective_model, reflection_config_error) =
+            Self::build_reflection_daemon(&config, &memory);
         if reflection_daemon.is_none()
+            && config.memory.is_some()
             && let Some(memory) = &memory
         {
             let _ = crate::memory::reflection::disable_reflection(memory.lock().storage());
@@ -120,12 +130,19 @@ impl Brain {
         crate::tools::ask_user::register_ask_user_tool(&mut base_tool_registry);
         if let Some(ref sm) = skill_manager {
             crate::tools::skill::register_skill_tools(&mut base_tool_registry, sm.clone());
+            crate::tools::skill::register_skill_script_tool(
+                &mut base_tool_registry,
+                sm.clone(),
+                None,
+            );
         }
 
         Ok(Self {
             config,
             memory,
             reflection_daemon,
+            reflection_effective_model,
+            reflection_config_error,
             skill_manager,
             workspace_skill_managers: Arc::new(Mutex::new(HashMap::new())),
             todo_lists,
@@ -139,6 +156,7 @@ impl Brain {
             max_tokens_override: None,
             tool_execution_mode: ToolExecutionMode::Parallel,
             session_last_turn_at: Arc::new(Mutex::new(HashMap::new())),
+            maintenance_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -233,8 +251,7 @@ impl Brain {
         let Some(mem_config) = config.memory.as_ref() else {
             return;
         };
-        if crate::config::MemoryMode::from_str(&mem_config.mode) != crate::config::MemoryMode::Deep
-        {
+        if mem_config.resolved_mode() == crate::config::MemoryMode::Stateless {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -251,56 +268,187 @@ impl Brain {
         let storage = memory.lock().storage();
         handle.spawn_blocking(move || {
             let bm25 = if build_bm25 {
-                MemoryManager::build_bm25_from(&storage).ok()
+                MemoryManager::build_bm25_with_ids_from(&storage).ok()
             } else {
                 None
             };
             let hnsw = if build_hnsw {
-                MemoryManager::build_hnsw_from(&storage).ok()
+                MemoryManager::build_hnsw_with_ids_from(&storage).ok()
             } else {
                 None
             };
             let mut guard = mm.lock();
-            if let Some(index) = bm25
+            let mut seeded_ids: Option<Vec<String>> = None;
+            if let Some((index, ids)) = bm25
                 && guard.bm25().is_none()
             {
                 guard.set_bm25(index);
+                seeded_ids = Some(ids);
             }
-            if let Some(index) = hnsw
+            if let Some((index, ids)) = hnsw
                 && guard.hnsw().is_none()
             {
                 guard.set_hnsw(index);
+                if seeded_ids.is_none() {
+                    seeded_ids = Some(ids);
+                }
+            }
+            if let Some(ids) = seeded_ids {
+                guard.seed_insertion_order(ids);
             }
         });
     }
 
+    /// Schedule detached Brain-owned background memory maintenance (deduplication
+    /// consolidation, cold-memory pruning, archival promotion, and SQLite maintenance).
+    ///
+    /// Runs independently of any single `Run`'s `JoinSet` so `Run::cleanup_on_exit`
+    /// never aborts maintenance before it starts. Overlapping triggers are coalesced
+    /// via `maintenance_in_flight`.
+    pub(crate) fn schedule_memory_maintenance(&self, run_consolidate: bool, run_lifecycle: bool) {
+        use std::sync::atomic::Ordering;
+        let consolidation_allowed = self
+            .config
+            .memory
+            .as_ref()
+            .map(|m| m.consolidation_enabled)
+            .unwrap_or(true);
+        let run_consolidate = run_consolidate && consolidation_allowed;
+        if (!run_consolidate && !run_lifecycle)
+            || self.memory_mode() == crate::config::MemoryMode::Stateless
+        {
+            return;
+        }
+        let Some(mem) = self.memory.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .maintenance_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let in_flight = self.maintenance_in_flight.clone();
+        handle.spawn_blocking(move || {
+            struct ClearGuard(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ClearGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ClearGuard(in_flight);
+
+            if run_consolidate {
+                let consolidator = { mem.lock().consolidator_clone() };
+                match consolidator.consolidate() {
+                    Ok(report) => {
+                        if !report.deduped_recall_ids.is_empty() {
+                            mem.lock().evict_ids(&report.deduped_recall_ids);
+                        }
+                        if report.deduped_recall > 0 || report.deduped_archival > 0 {
+                            tracing::info!(
+                                deduped_recall = report.deduped_recall,
+                                deduped_archival = report.deduped_archival,
+                                "memory consolidated"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "memory consolidation failed");
+                    }
+                }
+            }
+
+            if run_lifecycle {
+                let result = { mem.lock().run_lifecycle() };
+                match result {
+                    Ok(report) => {
+                        if report.pruned > 0 || report.promoted > 0 {
+                            tracing::info!(
+                                pruned = report.pruned,
+                                promoted = report.promoted,
+                                "memory lifecycle completed"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "memory lifecycle failed");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Build the background reflection daemon when configured.
+    ///
+    /// Returns `(daemon, effective_model_key, config_error)` so misconfigured or
+    /// stale `reflection_model` keys surface loudly instead of silently disabling
+    /// reflection.
     fn build_reflection_daemon(
         config: &Config,
         memory: &Option<Arc<Mutex<MemoryManager>>>,
-    ) -> Option<Arc<ReflectionDaemon>> {
-        let mem_config = config.memory.as_ref()?;
-        let mode = crate::config::MemoryMode::from_str(&mem_config.mode);
-        if mode != crate::config::MemoryMode::Deep {
-            return None;
+    ) -> (Option<Arc<ReflectionDaemon>>, Option<String>, Option<String>) {
+        let Some(mem_config) = config.memory.as_ref() else {
+            return (None, None, None);
+        };
+        if !mem_config.reflection_enabled() {
+            return (None, None, None);
         }
 
-        let reflection = mem_config.reflection.as_ref()?;
-        let model_key = reflection.reflection_model.as_ref()?;
-        let model_config = config.get_model(model_key)?;
-        let memory = memory.clone()?;
+        let Some(memory) = memory.clone() else {
+            return (
+                None,
+                None,
+                Some("Memory database is not initialized; reflection cannot start.".to_string()),
+            );
+        };
+
+        let (effective_key, model_config) =
+            if let Some(model_key) = mem_config.configured_reflection_model() {
+                match config.get_model(model_key) {
+                    Some(mc) => (model_key.to_string(), mc.clone()),
+                    None => {
+                        let msg = format!(
+                            "Configured reflection model '{}' was not found in providers. Pick an active model or switch to Default Model.",
+                            model_key
+                        );
+                        tracing::warn!("{msg}");
+                        return (None, Some(model_key.to_string()), Some(msg));
+                    }
+                }
+            } else {
+                match config.default_model() {
+                    Ok(mc) => (config.default_model.clone(), mc.clone()),
+                    Err(e) => {
+                        let msg = format!(
+                            "Reflection fallback to default_model failed: {e}"
+                        );
+                        tracing::warn!("{msg}");
+                        return (None, None, Some(msg));
+                    }
+                }
+            };
 
         let client = OpenAIClient::new(model_config.clone());
-        let trigger_count = reflection.trigger_message_count;
+        let trigger_count = mem_config
+            .reflection
+            .as_ref()
+            .map(|r| r.trigger_message_count)
+            .unwrap_or(20);
 
         tracing::info!(
             "reflection daemon enabled: model={}, trigger={} messages",
-            model_key,
+            effective_key,
             trigger_count
         );
 
         let claim_lease_seconds = model_config.request_timeout_secs.saturating_add(300);
         let daemon = ReflectionDaemon::spawn(client, memory, trigger_count, claim_lease_seconds);
-        Some(Arc::new(daemon))
+        (Some(Arc::new(daemon)), Some(effective_key), None)
     }
 
     fn build_skill_manager(_config: &Config) -> Result<Option<Arc<Mutex<SkillManager>>>> {
@@ -339,10 +487,20 @@ impl Brain {
         if let Some(manager) = cache.get(&key) {
             return Ok(Some(manager.clone()));
         }
+        const MAX_WORKSPACE_SKILL_MANAGERS: usize = 32;
         let mut manager = SkillManager::with_global_defaults();
         manager.add_workspace_root(&key);
         manager.scan()?;
         let manager = Arc::new(Mutex::new(manager));
+        if cache.len() >= MAX_WORKSPACE_SKILL_MANAGERS {
+            // First drop deleted worktrees / temporary workspaces.
+            cache.retain(|path, _| path.exists());
+            if cache.len() >= MAX_WORKSPACE_SKILL_MANAGERS {
+                if let Some(evict_key) = cache.keys().next().cloned() {
+                    cache.remove(&evict_key);
+                }
+            }
+        }
         cache.insert(key, manager.clone());
         Ok(Some(manager))
     }
@@ -410,16 +568,38 @@ impl Brain {
         &self.current_model_name
     }
 
-    /// Update the brain's configuration in memory.
+    /// Update the brain's configuration in memory, hot-reloading memory mode,
+    /// indexes, and the background reflection daemon without requiring restart.
     pub fn update_config(&mut self, config: Config) {
-        self.reflection_daemon = Self::build_reflection_daemon(&config, &self.memory);
-        if let Some(ref daemon) = self.reflection_daemon {
-            daemon.start();
-        } else if let Some(memory) = &self.memory {
-            let _ = crate::memory::reflection::disable_reflection(memory.lock().storage());
-        }
-        if let Some(ref mm) = self.memory {
-            Self::spawn_memory_index_build(&config, mm);
+        let new_mode = config
+            .memory
+            .as_ref()
+            .map(|m| m.resolved_mode())
+            .unwrap_or_default();
+        if new_mode == crate::config::MemoryMode::Stateless {
+            if let Some(memory) = &self.memory {
+                let _ = crate::memory::reflection::disable_reflection(memory.lock().storage());
+            }
+            self.reflection_daemon = None;
+            self.reflection_effective_model = None;
+            self.reflection_config_error = None;
+            self.memory = None;
+        } else {
+            if self.memory.is_none() {
+                self.memory = Self::build_memory(&config);
+            }
+            let (daemon, eff_model, cfg_err) = Self::build_reflection_daemon(&config, &self.memory);
+            self.reflection_daemon = daemon;
+            self.reflection_effective_model = eff_model;
+            self.reflection_config_error = cfg_err;
+            if let Some(ref daemon) = self.reflection_daemon {
+                daemon.start();
+            } else if let Some(memory) = &self.memory {
+                let _ = crate::memory::reflection::disable_reflection(memory.lock().storage());
+            }
+            if let Some(ref mm) = self.memory {
+                Self::spawn_memory_index_build(&config, mm);
+            }
         }
         self.reflector = Self::build_reflector(&config);
         self.config = config;
@@ -580,6 +760,7 @@ impl Brain {
 
         if let Some(ref sm) = self.skill_manager {
             crate::tools::skill::register_skill_tools(&mut registry, sm.clone());
+            crate::tools::skill::register_skill_script_tool(&mut registry, sm.clone(), None);
         }
 
         // Apply extra tool registration callbacks (e.g. MCP tools).
@@ -795,6 +976,28 @@ impl Brain {
         self.reflection_daemon.clone()
     }
 
+    pub fn reflection_configured_enabled(&self) -> bool {
+        self.config
+            .memory
+            .as_ref()
+            .is_some_and(|m| m.reflection_enabled())
+    }
+
+    pub fn reflection_effective_model(&self) -> Option<&str> {
+        self.reflection_effective_model.as_deref()
+    }
+
+    pub fn reflection_config_error(&self) -> Option<&str> {
+        self.reflection_config_error.as_deref()
+    }
+
+    pub fn proactive_recall_enabled(&self) -> bool {
+        self.config
+            .memory
+            .as_ref()
+            .is_some_and(|m| m.proactive_recall_enabled())
+    }
+
     pub fn tool_execution_mode(&self) -> ToolExecutionMode {
         self.tool_execution_mode
     }
@@ -811,6 +1014,10 @@ mod tests {
     fn test_config() -> Config {
         let toml = r#"
 default_model = "test/default"
+
+[memory]
+mode = "stateless"
+embedding_enabled = false
 
 [providers.test]
 name = "test"
@@ -993,8 +1200,59 @@ default = { model_id = "mock" }
             ExtraToolContext {
                 approval_resolver: Some(resolver),
                 run_event_emit: None,
+                ..Default::default()
             },
         );
         assert!(seen.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn reflection_reports_missing_model_and_hot_reloads_from_stateless() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mem.db").to_string_lossy().into_owned();
+
+        // 1. Start in Stateless mode -> memory is None
+        let mut cfg = test_config();
+        cfg.memory = Some(crate::config::MemoryConfig {
+            db_path: db_path.clone(),
+            mode: "stateless".into(),
+            embedding_enabled: false,
+            ..crate::config::MemoryConfig::default()
+        });
+        let mut brain = Brain::from_config(cfg.clone()).unwrap();
+        assert!(brain.memory().is_none());
+        assert!(!brain.has_reflection_daemon());
+
+        // 2. Switch live to Standard + Reflection with a dead/removed model key -> surfaces config_error!
+        cfg.memory = Some(crate::config::MemoryConfig {
+            db_path: db_path.clone(),
+            mode: "standard".into(),
+            proactive_recall: Some(false),
+            embedding_enabled: false,
+            reflection: Some(crate::config::ReflectionConfig {
+                enabled: Some(true),
+                trigger_message_count: 20,
+                reflection_model: Some("removed-provider/ghost-model".into()),
+            }),
+            ..crate::config::MemoryConfig::default()
+        });
+        brain.update_config(cfg.clone());
+        assert!(brain.memory().is_some(), "hot reload from Stateless must initialize memory");
+        assert!(!brain.proactive_recall_enabled());
+        assert!(brain.reflection_configured_enabled());
+        assert!(!brain.has_reflection_daemon());
+        assert!(
+            brain
+                .reflection_config_error()
+                .is_some_and(|e| e.contains("removed-provider/ghost-model")),
+            "missing reflection_model must surface explicit diagnostic error"
+        );
+
+        // 3. Clear reflection_model -> falls back to default_model and starts live!
+        cfg.memory.as_mut().unwrap().reflection.as_mut().unwrap().reflection_model = None;
+        brain.update_config(cfg);
+        assert!(brain.has_reflection_daemon());
+        assert!(brain.reflection_config_error().is_none());
+        assert_eq!(brain.reflection_effective_model(), Some("test/default"));
     }
 }

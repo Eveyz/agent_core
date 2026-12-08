@@ -19,6 +19,11 @@ use super::{Channel, ChannelEntry, ChannelEntryType, ChannelRun, RECENT_ENTRY_LI
 
 const ROLLING_SUMMARY_MAX_LINES: usize = 16;
 const ROLLING_SUMMARY_LINE_CHARS: usize = 140;
+/// Soft character budget for raw timeline entries kept verbatim in a channel
+/// speaker's prompt history (~6k tokens). Entries exceeding this budget roll
+/// into the deterministic `summary` block rather than flooding the context.
+const RECENT_TIMELINE_MAX_CHARS: usize = 24_000;
+const MIN_RECENT_TIMELINE_ENTRIES: usize = 2;
 
 /// Entries a run may see: history through its UserPost, plus later posts from
 /// already-completed earlier runs, plus this run's own posts. Later queued
@@ -134,7 +139,26 @@ impl AgentTurnContext {
         let skip_request = self.timeline.iter().rposition(|entry| {
             entry.entry_type == ChannelEntryType::UserPost && entry.text() == self.request
         });
-        let mut messages = Vec::new();
+        let mut messages: Vec<Message> = Vec::new();
+        let push_user_block = |msgs: &mut Vec<Message>, block: String| {
+            // Coalesce consecutive non-self channel entries into a single
+            // `Role::User` turn so strict alternating-role providers never see
+            // runs of consecutive `role: "user"` messages.
+            if let Some(last) = msgs.last_mut()
+                && last.role == crate::types::Role::User
+                && last.images.is_none()
+            {
+                match last.content.as_mut() {
+                    Some(existing) if !existing.is_empty() => {
+                        existing.push_str("\n\n---\n\n");
+                        existing.push_str(&block);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            msgs.push(Message::user(&block));
+        };
         for (index, entry) in self.timeline.iter().enumerate() {
             if skip_request == Some(index) {
                 // The runner still appends `request` as the current user turn.
@@ -143,14 +167,15 @@ impl AgentTurnContext {
             if entry.entry_type == ChannelEntryType::AgentPost && entry.author == self.agent_id {
                 messages.push(Message::assistant(&entry.text()));
             } else if let Some(block) = render_entry(entry, &self.channel.member_names) {
-                messages.push(Message::user(&block));
+                push_user_block(&mut messages, block);
             }
         }
         if let Some(delegation) = &self.delegation {
             let lead_name = self.display_name(&self.channel.current_lead);
-            messages.push(Message::user(&format!(
-                "Delegation from {lead_name}:\n{delegation}"
-            )));
+            push_user_block(
+                &mut messages,
+                format!("Delegation from {lead_name}:\n{delegation}"),
+            );
         }
         messages
     }
@@ -317,7 +342,25 @@ pub fn project_enriched(
         entries.to_vec()
     };
 
-    let split_idx = relevant.len().saturating_sub(RECENT_ENTRY_LIMIT);
+    let count_split = relevant.len().saturating_sub(RECENT_ENTRY_LIMIT);
+    // Also enforce a character budget on recent raw entries (while always
+    // keeping at least `MIN_RECENT_TIMELINE_ENTRIES`) so huge multi-KB channel
+    // posts automatically roll into `summary` instead of bloating speaker prompts.
+    let mut budget_split = relevant.len();
+    let mut kept_chars = 0usize;
+    let mut kept_count = 0usize;
+    for idx in (count_split..relevant.len()).rev() {
+        let entry_chars = relevant[idx].text().len().saturating_add(48);
+        if kept_count >= MIN_RECENT_TIMELINE_ENTRIES
+            && kept_chars.saturating_add(entry_chars) > RECENT_TIMELINE_MAX_CHARS
+        {
+            break;
+        }
+        kept_chars = kept_chars.saturating_add(entry_chars);
+        kept_count += 1;
+        budget_split = idx;
+    }
+    let split_idx = count_split.max(budget_split);
     let summary = if split_idx > 0 {
         summarize_older_entries(&relevant[..split_idx], &member_names)
     } else {

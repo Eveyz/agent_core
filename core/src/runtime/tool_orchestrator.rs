@@ -33,6 +33,7 @@ pub struct ToolOrchestrator<'a> {
     prompt_id: Option<String>,
     run_id: Option<String>,
     working_dir: Option<String>,
+    agent_mode: crate::mode::AgentMode,
 }
 
 impl<'a> ToolOrchestrator<'a> {
@@ -64,7 +65,16 @@ impl<'a> ToolOrchestrator<'a> {
             prompt_id,
             run_id,
             working_dir,
+            agent_mode: crate::mode::AgentMode::Build,
         }
+    }
+
+    /// Attach the Run's [`AgentMode`](crate::mode::AgentMode) so hard mode
+    /// invariants (such as Plan mode's planning-artifact-only write rule) are
+    /// enforced programmatically in preflight.
+    pub fn with_agent_mode(mut self, mode: crate::mode::AgentMode) -> Self {
+        self.agent_mode = mode;
+        self
     }
 
     fn cancellation_message(&self) -> &'static str {
@@ -122,6 +132,30 @@ impl<'a> ToolOrchestrator<'a> {
         for (i, call) in calls.iter().enumerate() {
             let tool_preflight_t0 = Instant::now();
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or_default();
+
+            // Hard Plan/Ask mode write guard: even if the LLM ignores prompt
+            // instructions in Plan mode, never allow `write_file` outside the
+            // bare planning artifact whitelist (`plan.md`, `implementation_plan.md`,
+            // `walkthrough.md`, `task.md`).
+            if self.agent_mode != crate::mode::AgentMode::Build
+                && matches!(call.function.name.as_str(), "write_file" | "write_to_file")
+            {
+                let target_path = args
+                    .get("path")
+                    .or_else(|| args.get("file_path"))
+                    .or_else(|| args.get("TargetFile"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !self.agent_mode.allows_write_path(target_path) {
+                    results[i] = Some(format!(
+                        "Permission denied: {:?} mode only permits writing bare planning artifacts \
+                         (plan.md, implementation_plan.md, walkthrough.md, task.md). \
+                         Refused to write '{}'. Switch to Build mode to modify workspace files.",
+                        self.agent_mode, target_path
+                    ));
+                    continue;
+                }
+            }
 
             // Permission check — layered: Deny → Ask(with approval) → Allow
             // Extract command/path/host for fine-grained matching; these are
@@ -461,11 +495,19 @@ impl<'a> ToolOrchestrator<'a> {
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
 
         // Seed: launch every node with indegree 0.
+        let mut active_grace: Option<std::time::Duration> = None;
         for (node_idx, node) in nodes.iter().enumerate() {
             if self.cancel_token.is_cancelled() {
                 results[node.idx] = Some(self.cancellation_message().to_string());
                 indegree[node_idx] = usize::MAX; // mark so we never launch
             } else if indegree[node_idx] == 0 {
+                if let Some(g) = self
+                    .registry
+                    .get(&node.tool_name)
+                    .and_then(|t| t.cancel_grace_period())
+                {
+                    active_grace = Some(active_grace.map_or(g, |cur| cur.max(g)));
+                }
                 in_flight.push(self.run_node(node_idx, node, on_event));
             }
         }
@@ -477,8 +519,19 @@ impl<'a> ToolOrchestrator<'a> {
             let (done_node_idx, output) = tokio::select! {
                 Some((idx, res)) = in_flight.next() => (idx, res),
                 _ = self.cancel_token.cancelled() => {
-                    // On cancel, stop launching; remaining in-flight will be
-                    // drained/aborted below.
+                    // Stop launching dependents. If any in-flight tool supports
+                    // cooperative clean exit (e.g. subagent / subagents / task_execute),
+                    // give in-flight futures a bounded grace window to drain
+                    // child JoinSets, reap OS processes, flush transcripts/SQLite,
+                    // and emit terminal events before hard-dropping them.
+                    if let Some(grace) = active_grace {
+                        let _ = tokio::time::timeout(grace, async {
+                            while let Some((idx, res)) = in_flight.next().await {
+                                results[nodes[idx].idx] = Some(res);
+                            }
+                        })
+                        .await;
+                    }
                     break;
                 }
             };
@@ -490,6 +543,13 @@ impl<'a> ToolOrchestrator<'a> {
                     indegree[dep] -= 1;
                 }
                 if indegree[dep] == 0 && !self.cancel_token.is_cancelled() {
+                    if let Some(g) = self
+                        .registry
+                        .get(&nodes[dep].tool_name)
+                        .and_then(|t| t.cancel_grace_period())
+                    {
+                        active_grace = Some(active_grace.map_or(g, |cur| cur.max(g)));
+                    }
                     in_flight.push(self.run_node(dep, &nodes[dep], on_event));
                 }
             }
@@ -610,16 +670,34 @@ impl<'a> ToolOrchestrator<'a> {
         F: Fn(AgentEvent, &str) + Send + Sync,
     {
         let cancel = self.cancel_token.clone();
-        let out = tokio::select! {
-            biased;
-            _ = self.cancel_token.cancelled() => self.cancellation_message().to_string(),
-            res = self.execute_single_tool(
+        let has_grace = self
+            .registry
+            .get(&node.tool_name)
+            .and_then(|t| t.cancel_grace_period())
+            .is_some();
+        let out = if has_grace {
+            // Cooperative-cancel tools handle `cancel_token` inside `execute_single_tool`
+            // with a bounded clean-exit grace period.
+            self.execute_single_tool(
                 &node.tool_name,
                 &node.tool_call_id,
                 node.args.clone(),
                 cancel,
                 on_event,
-            ) => res,
+            )
+            .await
+        } else {
+            tokio::select! {
+                biased;
+                _ = self.cancel_token.cancelled() => self.cancellation_message().to_string(),
+                res = self.execute_single_tool(
+                    &node.tool_name,
+                    &node.tool_call_id,
+                    node.args.clone(),
+                    cancel,
+                    on_event,
+                ) => res,
+            }
         };
         (node_idx, out)
     }
@@ -701,10 +779,18 @@ impl<'a> ToolOrchestrator<'a> {
         // write_file, webfetch, tavily_search, MCP, memory, todo): skip
         // allocating an unbounded mpsc channel, boxed closure, and join! loop.
         let result = if !tool.supports_streaming() {
+            let mut exec_fut = Box::pin(tool.execute(modified_args));
             tokio::select! {
-                res = tool.execute(modified_args) => res,
+                res = &mut exec_fut => res,
                 _ = cancel_token.cancelled() => {
-                    Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
+                    if let Some(grace) = tool.cancel_grace_period() {
+                        match tokio::time::timeout(grace, &mut exec_fut).await {
+                            Ok(res) => res,
+                            Err(_) => Err(anyhow::anyhow!("Tool execution was cancelled by the user.")),
+                        }
+                    } else {
+                        Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
+                    }
                 }
             }
         } else {
@@ -728,17 +814,28 @@ impl<'a> ToolOrchestrator<'a> {
 
             // Forward tool-internal events to the main event stream in real
             // time so the TUI can render them as they happen.
-            let tool_fut = tool.execute_with_stream(modified_args, Some(on_update), Some(event_tx));
-            let drain_fut = async {
-                while let Some(event) = event_rx.recv().await {
-                    on_event(event, tool_call_id);
-                }
-            };
+            let res = {
+                let tool_fut =
+                    tool.execute_with_stream(modified_args, Some(on_update), Some(event_tx));
+                let drain_fut = async {
+                    while let Some(event) = event_rx.recv().await {
+                        on_event(event, tool_call_id);
+                    }
+                };
 
-            let res = tokio::select! {
-                res = async { tokio::join!(tool_fut, drain_fut) } => res.0,
-                _ = cancel_token.cancelled() => {
-                    Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
+                let mut combined = Box::pin(async { tokio::join!(tool_fut, drain_fut) });
+                tokio::select! {
+                    res = &mut combined => res.0,
+                    _ = cancel_token.cancelled() => {
+                        if let Some(grace) = tool.cancel_grace_period() {
+                            match tokio::time::timeout(grace, &mut combined).await {
+                                Ok((tool_res, ())) => tool_res,
+                                Err(_) => Err(anyhow::anyhow!("Tool execution was cancelled by the user.")),
+                            }
+                        } else {
+                            Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
+                        }
+                    }
                 }
             };
 
@@ -1091,5 +1188,76 @@ mod empty_success_tests {
         let results = orchestrator.execute_tools(&calls, &|_, _| {}).await;
 
         assert_eq!(results, vec!["Aborted".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn plan_mode_blocks_non_artifact_write_file_and_allows_plan_md() {
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(crate::tools::write_file::WriteFileTool));
+
+        let sid = format!("plan-guard-test-{}", uuid::Uuid::new_v4());
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let mut policy = PermissionPolicy::with_builtin_defaults().with_mode(PermissionMode::Yolo);
+        let mut orchestrator = ToolOrchestrator::new(
+            &registry,
+            &mut policy,
+            Arc::new(Mutex::new(HookRegistry::new())),
+            ToolExecutionMode::Sequential,
+            CancellationToken::new(),
+            None,
+            None,
+            None,
+            Some(sid.clone()),
+            Some("p1".into()),
+            None,
+            Some(workspace.path().to_string_lossy().to_string()),
+        )
+        .with_agent_mode(crate::mode::AgentMode::Plan);
+
+        let calls = vec![
+            ToolCall {
+                id: "call-blocked".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": "src/main.rs",
+                        "content": "fn main() {}"
+                    })
+                    .to_string(),
+                },
+            },
+            ToolCall {
+                id: "call-allowed".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": "plan.md",
+                        "content": "# Plan\n"
+                    })
+                    .to_string(),
+                },
+            },
+        ];
+
+        let results = orchestrator.execute_tools(&calls, &|_, _| {}).await;
+        assert!(
+            results[0].contains("Permission denied") && results[0].contains("Plan mode"),
+            "expected Plan mode denial, got: {}",
+            results[0]
+        );
+        assert!(
+            !workspace.path().join("src/main.rs").exists(),
+            "blocked source file must not be written"
+        );
+        assert!(
+            results[1].contains("Successfully wrote"),
+            "expected plan.md write to succeed, got: {}",
+            results[1]
+        );
+        let expected_artifact = crate::paths::session_artifacts_dir(&sid).join("plan.md");
+        assert!(expected_artifact.is_file());
+        let _ = std::fs::remove_dir_all(crate::paths::session_dir(&sid));
     }
 }

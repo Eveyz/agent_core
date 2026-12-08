@@ -1,7 +1,9 @@
 import { useState, useMemo, useEffect, useCallback, type MouseEvent } from 'react';
 import { useSelector } from 'react-redux';
+import { invoke } from '@tauri-apps/api/core';
 import { RootState } from '../../store';
 import { selectActiveSessionEntries } from '../../features/chat/selectors';
+import type { SessionArtifact } from '../../features/project/projectSlice';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import { viewSubagent } from '../../features/chat/chatSlice';
 import type { SubagentEntry, TodoItem } from '../../features/chat/types';
@@ -281,11 +283,41 @@ export function OverviewTab() {
     return Array.from(files.entries()).map(([path, name]) => ({ path, name }));
   }, [entries]);
 
-  // Extract artifacts (only system documentation, media, or files in the chats folder)
+  const [backendArtifacts, setBackendArtifacts] = useState<SessionArtifact[]>([]);
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      setBackendArtifacts([]);
+      return;
+    }
+    let cancelled = false;
+    void invoke<SessionArtifact[]>('list_session_artifacts', { sessionId: activeSessionId })
+      .then((list) => {
+        if (!cancelled) setBackendArtifacts(Array.isArray(list) ? list : []);
+      })
+      .catch(() => {
+        if (!cancelled) setBackendArtifacts([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId, entries.length]);
+
+  // Merge backend-indexed + disk-discovered session artifacts with in-flight
+  // tool writes so both planning docs and shell-created deliverables appear.
   const artifacts = useMemo(() => {
-    const files = new Map<string, string>();
-    const systemDocs = ['PLAN.md', 'plan.md', 'implementation_plan.md', 'walkthrough.md', 'task.md'];
+    const byKey = new Map<string, { path: string; name: string; kind: string }>();
+    const systemDocs = ['plan.md', 'implementation_plan.md', 'walkthrough.md', 'task.md'];
     const mediaExts = ['png', 'jpg', 'jpeg', 'webp', 'gif'];
+
+    for (const item of backendArtifacts) {
+      const nameLower = item.name.toLowerCase();
+      const dedupeKey = systemDocs.includes(nameLower) ? `sys:${nameLower}` : item.path;
+      if (!byKey.has(dedupeKey)) {
+        byKey.set(dedupeKey, { path: item.path, name: item.name, kind: item.kind });
+      }
+    }
+
     const getParsedArgs = (rawArgs: unknown) => {
       if (typeof rawArgs === 'string') {
         try {
@@ -310,21 +342,62 @@ export function OverviewTab() {
           const path = args?.TargetFile || args?.file_path || args?.path;
           if (path) {
             const filename = basename(path);
+            const nameLower = filename.toLowerCase();
             const ext = filename.split('.').pop()?.toLowerCase() || '';
-            const isSysDoc = systemDocs.includes(filename);
+            const isSysDoc = systemDocs.includes(nameLower);
             const isMedia = mediaExts.includes(ext);
             const isUnderSessionsDir =
               path.includes('.agverse/sessions/') || path.includes('.agverse\\sessions\\');
 
-            if ((isSysDoc || isMedia || isUnderSessionsDir) && !files.has(path)) {
-              files.set(path, filename);
+            if (isSysDoc || isMedia || isUnderSessionsDir) {
+              const dedupeKey = isSysDoc ? `sys:${nameLower}` : path;
+              if (!byKey.has(dedupeKey)) {
+                const kind =
+                  nameLower === 'plan.md' || nameLower === 'implementation_plan.md'
+                    ? 'plan'
+                    : nameLower === 'walkthrough.md'
+                      ? 'walkthrough'
+                      : nameLower === 'task.md'
+                        ? 'task'
+                        : isMedia
+                          ? 'media'
+                          : 'file';
+                byKey.set(dedupeKey, { path, name: filename, kind });
+              }
             }
           }
         }
       }
     }
-    return Array.from(files.entries()).map(([path, name]) => ({ path, name }));
-  }, [entries]);
+    return Array.from(byKey.values());
+  }, [backendArtifacts, entries]);
+
+  const handleOpenModifiedFile = useCallback((filePath: string) => {
+    window.dispatchEvent(
+      new CustomEvent('open-right-sidebar', {
+        detail: { tab: 'review', filePath },
+      }),
+    );
+  }, []);
+
+  const handleOpenArtifact = useCallback((file: { path: string; name: string; kind: string }) => {
+    const lower = file.name.toLowerCase();
+    if (file.kind === 'plan' || lower === 'plan.md' || lower === 'implementation_plan.md') {
+      window.dispatchEvent(new CustomEvent('open-right-sidebar', { detail: { tab: 'plan' } }));
+      return;
+    }
+    if (file.kind === 'walkthrough' || lower === 'walkthrough.md') {
+      window.dispatchEvent(
+        new CustomEvent('open-right-sidebar', { detail: { tab: 'walkthrough' } }),
+      );
+      return;
+    }
+    window.dispatchEvent(
+      new CustomEvent('open-right-sidebar', {
+        detail: { tab: 'artifact', artifactPath: file.path, artifactName: file.name },
+      }),
+    );
+  }, []);
 
   const getArtifactDetails = (name: string) => {
     const nameLower = name.toLowerCase();
@@ -569,11 +642,17 @@ export function OverviewTab() {
                   ) : (
                     <>
                       {visibleFiles.map((file) => (
-                        <div key={file.path} className="overview-file-row" title={file.path}>
+                        <button
+                          key={file.path}
+                          type="button"
+                          className="overview-file-row overview-file-row-clickable"
+                          title={file.path}
+                          onClick={() => handleOpenModifiedFile(file.path)}
+                        >
                           <span className="overview-file-icon">{getFileIcon(file.name)}</span>
                           <span className="overview-file-name">{file.name}</span>
                           <span className="overview-file-path">{file.path}</span>
-                        </div>
+                        </button>
                       ))}
                       {modifiedFiles.length > 6 && (
                         <div
@@ -735,17 +814,18 @@ export function OverviewTab() {
                     artifacts.map((file) => {
                       const details = getArtifactDetails(file.name);
                       return (
-                        <div
+                        <button
                           key={file.path}
-                          className="overview-file-row"
+                          type="button"
+                          className="overview-file-row overview-file-row-clickable"
                           title={file.path}
-                          style={{ cursor: 'pointer' }}
+                          onClick={() => handleOpenArtifact(file)}
                         >
                           <span className="overview-file-icon">{details.icon}</span>
                           <span className="overview-file-name" style={{ color: 'var(--text-main)' }}>
                             {details.displayName}
                           </span>
-                        </div>
+                        </button>
                       );
                     })
                   )}

@@ -113,9 +113,9 @@ impl ProjectManager {
     // ── CRUD ────────────────────────────────────────────────────────
 
     fn find_by_path(&self, path: &str) -> Result<Option<Project>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let sql = format!("{PROJECT_SELECT} WHERE path = ?1 AND id != '__adhoc_chat__'");
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
         match stmt.query_row([path], row_to_project) {
             Ok(p) => Ok(Some(p)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -181,9 +181,9 @@ impl ProjectManager {
 
     /// List all projects, newest first.
     pub fn list(&self) -> Result<Vec<Project>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let sql = format!("{PROJECT_SELECT} ORDER BY updated_at DESC");
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
         let rows = stmt.query_map([], row_to_project)?;
         let mut projects = Vec::new();
         for row in rows {
@@ -194,9 +194,9 @@ impl ProjectManager {
 
     /// Get a single project by ID.
     pub fn get(&self, project_id: &str) -> Result<Option<Project>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let sql = format!("{PROJECT_SELECT} WHERE id = ?1");
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
         match stmt.query_row(rusqlite::params![project_id], row_to_project) {
             Ok(p) => Ok(Some(p)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -233,21 +233,26 @@ impl ProjectManager {
         Ok(changed > 0)
     }
 
-    /// Delete a project and optionally its sessions.
+    /// Delete a project and cascade-delete all of its sessions (including
+    /// child sessions, `recall_memory`, `session_model_windows`, and on-disk
+    /// `~/.agverse/sessions/<id>/` directories).
     pub fn delete(&self, project_id: &str) -> Result<bool> {
         if project_id == "__adhoc_chat__" {
             return Ok(false);
         }
+        let session_ids: Vec<String> = {
+            let db = self.storage.read_conn();
+            let mut stmt = db.prepare_cached("SELECT id FROM sessions WHERE project_id = ?1")?;
+            let rows = stmt.query_map(rusqlite::params![project_id], |row| row.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !session_ids.is_empty() {
+            let sm = crate::session::SessionManager::new(self.storage.clone());
+            for sid in session_ids {
+                let _ = sm.delete(&sid)?;
+            }
+        }
         let db = self.storage.conn();
-        // Delete associated sessions first
-        db.execute(
-            "DELETE FROM session_messages WHERE session_id IN (SELECT id FROM sessions WHERE project_id = ?1)",
-            rusqlite::params![project_id],
-        )?;
-        db.execute(
-            "DELETE FROM sessions WHERE project_id = ?1",
-            rusqlite::params![project_id],
-        )?;
         let changed = db.execute(
             "DELETE FROM projects WHERE id = ?1",
             rusqlite::params![project_id],
@@ -261,14 +266,14 @@ impl ProjectManager {
     /// Only lists ordinary main chats. Child subagent transcripts and durable
     /// agent-contact conversations have dedicated navigation surfaces.
     pub fn list_sessions(&self, project_id: &str) -> Result<Vec<crate::session::SessionMeta>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let sql = format!(
             "{} WHERE project_id = ?1 AND archived = 0 \
              AND COALESCE(session_type, 'main') = 'main' \
              ORDER BY updated_at DESC LIMIT 100",
             crate::session::META_SELECT
         );
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
         let rows = stmt.query_map(rusqlite::params![project_id], |row| {
             crate::session::row_to_meta(row)
         })?;

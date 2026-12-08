@@ -82,6 +82,7 @@ simple 1–2 step tasks; use it only for complex multi-step work."
                 "sed",
                 "shell",
                 "repl",
+                "skill_run_script",
                 "git_commit",
                 "todo_write",
                 "todo_update",
@@ -95,6 +96,7 @@ simple 1–2 step tasks; use it only for complex multi-step work."
                 "sed",
                 "shell",
                 "repl",
+                "skill_run_script",
                 "git_commit",
                 "todo_write",
                 "todo_update",
@@ -113,6 +115,22 @@ simple 1–2 step tasks; use it only for complex multi-step work."
     /// Whether this mode may create/update planning markdown artifacts.
     pub fn allows_plan_artifacts(&self) -> bool {
         matches!(self, Self::Plan | Self::Build)
+    }
+
+    /// Hard path-level write guard enforced by the runtime orchestrator.
+    ///
+    /// - `Build`: any path allowed (subject to PermissionPolicy / sandbox).
+    /// - `Plan`: ONLY bare planning artifact filenames (`plan.md`,
+    ///   `implementation_plan.md`, `walkthrough.md`, `task.md`), which always
+    ///   redirect to `~/.agverse/sessions/<sid>/artifacts/` and never overwrite
+    ///   project source files.
+    /// - `Ask`: no writes permitted.
+    pub fn allows_write_path(&self, path: &str) -> bool {
+        match self {
+            Self::Build => true,
+            Self::Plan => crate::paths::is_planning_artifact_filename(path),
+            Self::Ask => false,
+        }
     }
 }
 
@@ -172,5 +190,23 @@ mod tests {
         // Mentions the ban explicitly is ok; must not instruct to *use* todo_write.
         assert!(!text.contains("Use todo_write"));
         assert!(!text.contains("create plans (todo_write)"));
+    }
+
+    #[test]
+    fn plan_mode_enforces_write_path_whitelist() {
+        assert!(AgentMode::Plan.allows_write_path("plan.md"));
+        assert!(AgentMode::Plan.allows_write_path("implementation_plan.md"));
+        assert!(AgentMode::Plan.allows_write_path("walkthrough.md"));
+        assert!(AgentMode::Plan.allows_write_path("task.md"));
+        assert!(AgentMode::Plan.allows_write_path("PLAN.md"));
+
+        assert!(!AgentMode::Plan.allows_write_path("src/main.rs"));
+        assert!(!AgentMode::Plan.allows_write_path("./plan.md"));
+        assert!(!AgentMode::Plan.allows_write_path("docs/plan.md"));
+        assert!(!AgentMode::Plan.allows_write_path("/tmp/plan.md"));
+        assert!(!AgentMode::Plan.allows_write_path("../plan.md"));
+
+        assert!(!AgentMode::Ask.allows_write_path("plan.md"));
+        assert!(AgentMode::Build.allows_write_path("src/main.rs"));
     }
 }

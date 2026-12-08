@@ -21,7 +21,8 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use uuid::Uuid;
@@ -220,24 +221,58 @@ impl Drop for SupervisedChildGuard {
     }
 }
 
-/// Manages all child processes for a single Run.
+/// Manages all child processes for a single Run or Subagent.
 ///
-/// Each Run owns one of these. When the Run is cancelled or dropped,
-/// `kill_all()` ensures no child processes survive.
+/// Supports hierarchical child supervisors (e.g. Run → Subagent → Grand-Subagent):
+/// - Exiting a subagent kills and reaps ONLY that subagent's own processes
+///   without disturbing the parent Run or sibling subagents.
+/// - Cancelling or dropping the parent cascades `kill_all()` to every active
+///   descendant supervisor automatically (via `Weak` links, so dead children
+///   never leak memory).
 pub struct ProcessSupervisor {
     children: HashMap<String, SupervisedChild>,
+    child_supervisors: Vec<Weak<parking_lot::Mutex<ProcessSupervisor>>>,
 }
 
 impl ProcessSupervisor {
     pub fn new() -> Self {
         Self {
             children: HashMap::new(),
+            child_supervisors: Vec::new(),
         }
     }
 
-    /// Number of currently tracked (alive) child processes.
+    /// Create a dedicated child `ProcessSupervisor` linked to `parent`.
+    ///
+    /// Lock ordering invariant: always parent -> child (never child -> parent).
+    pub fn spawn_child(
+        parent: &Arc<parking_lot::Mutex<ProcessSupervisor>>,
+    ) -> Arc<parking_lot::Mutex<ProcessSupervisor>> {
+        let child = Arc::new(parking_lot::Mutex::new(ProcessSupervisor::new()));
+        let mut guard = parent.lock();
+        guard
+            .child_supervisors
+            .retain(|weak| weak.strong_count() > 0);
+        guard.child_supervisors.push(Arc::downgrade(&child));
+        child
+    }
+
+    /// Number of currently tracked (alive) direct child processes.
     pub fn active_count(&self) -> usize {
         self.children.len()
+    }
+
+    /// Total number of tracked child processes across this supervisor and all
+    /// live descendant supervisors.
+    pub fn active_tree_count(&self) -> usize {
+        let direct = self.children.len();
+        let nested: usize = self
+            .child_supervisors
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|child| child.lock().active_tree_count())
+            .sum();
+        direct + nested
     }
 
     /// Spawn a platform shell command under supervision.
@@ -343,22 +378,125 @@ impl ProcessSupervisor {
         Ok(())
     }
 
-    /// Kill all tracked child processes. Called on cancel / drop.
+    /// Kill all tracked child processes and cascade to live descendant
+    /// supervisors. Called on cancel / drop.
     pub fn kill_all(&mut self) {
-        if self.children.is_empty() {
-            return;
-        }
-        let count = self.children.len();
-        tracing::info!(count, "killing all supervised processes");
+        if !self.children.is_empty() {
+            let count = self.children.len();
+            tracing::info!(count, "killing all supervised processes");
 
-        let ids: Vec<String> = self.children.keys().cloned().collect();
-        for id in ids {
-            if let Some(mut sc) = self.children.remove(&id) {
-                if let Err(e) = self.kill_child(&mut sc, "kill_all") {
-                    tracing::warn!(child_id = %id, error = %e, "failed to kill child");
+            let ids: Vec<String> = self.children.keys().cloned().collect();
+            for id in ids {
+                if let Some(mut sc) = self.children.remove(&id) {
+                    if let Err(e) = self.kill_child(&mut sc, "kill_all") {
+                        tracing::warn!(child_id = %id, error = %e, "failed to kill child");
+                    }
                 }
             }
         }
+
+        // Cascade to live descendant supervisors (parent -> child lock order).
+        let live_children: Vec<Arc<parking_lot::Mutex<ProcessSupervisor>>> = self
+            .child_supervisors
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        self.child_supervisors
+            .retain(|weak| weak.strong_count() > 0);
+        for child_sup in live_children {
+            child_sup.lock().kill_all();
+        }
+    }
+
+    /// Clean-exit shutdown: SIGKILL every direct process group AND descendant
+    /// supervisor, then asynchronously reap every child process up to
+    /// `reap_timeout` so zero zombie PIDs and zero detached reaper tasks
+    /// outlive the exiting subagent or Run.
+    pub fn kill_all_and_reap(
+        sup: &Arc<parking_lot::Mutex<ProcessSupervisor>>,
+        reap_timeout: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let (direct_children, nested_supervisors) = {
+                let mut guard = sup.lock();
+                let direct: Vec<SupervisedChild> = guard.children.drain().map(|(_, v)| v).collect();
+                let nested: Vec<Arc<parking_lot::Mutex<ProcessSupervisor>>> = guard
+                    .child_supervisors
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect();
+                guard
+                    .child_supervisors
+                    .retain(|weak| weak.strong_count() > 0);
+                (direct, nested)
+            };
+
+            // 1. Send immediate SIGKILL to all direct process groups first.
+            let mut reap_targets = Vec::with_capacity(direct_children.len());
+            for sc in direct_children {
+                #[cfg(unix)]
+                if let Some(pgid) = sc.pgid {
+                    // SAFETY: each child was spawned with `process_group(0)` so pgid == pid.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+                // Fast synchronous reap attempt if already exited.
+                let mut needs_async_wait = false;
+                match sc.child.try_lock() {
+                    Ok(mut guard) => {
+                        if let Some(ref mut child) = *guard {
+                            let _ = child.start_kill();
+                            match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    let code = status.code().unwrap_or(-1);
+                                    *guard = None;
+                                    let _ = sc.exit_tx.send(Some(code));
+                                }
+                                Ok(None) => needs_async_wait = true,
+                                Err(_) => {
+                                    *guard = None;
+                                    let _ = sc.exit_tx.send(Some(-1));
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => needs_async_wait = true,
+                }
+                if needs_async_wait {
+                    reap_targets.push((sc.child, sc.exit_tx));
+                }
+            }
+
+            // 2. Reap remaining direct children concurrently with a bounded deadline.
+            if !reap_targets.is_empty() {
+                let reap_all = futures::future::join_all(reap_targets.into_iter().map(
+                    |(child_arc, exit_tx)| async move {
+                        let mut guard = child_arc.lock().await;
+                        if let Some(ref mut child) = *guard {
+                            let _ = child.start_kill();
+                            let code = match child.wait().await {
+                                Ok(status) => status.code().unwrap_or(-1),
+                                Err(_) => -1,
+                            };
+                            *guard = None;
+                            let _ = exit_tx.send(Some(code));
+                        }
+                    },
+                ));
+                let _ = tokio::time::timeout(reap_timeout, reap_all).await;
+            }
+
+            // 3. Recurse into all live descendant supervisors concurrently.
+            if !nested_supervisors.is_empty() {
+                futures::future::join_all(
+                    nested_supervisors
+                        .iter()
+                        .map(|child_sup| Self::kill_all_and_reap(child_sup, reap_timeout)),
+                )
+                .await;
+            }
+        })
     }
 
     /// Kill a single child: SIGKILL the process group, kill direct child, and
@@ -469,8 +607,8 @@ impl Default for ProcessSupervisor {
 impl Drop for ProcessSupervisor {
     fn drop(&mut self) {
         // RAII safety net: even if cancel_and_cleanup wasn't called,
-        // dropping the supervisor kills everything.
-        if !self.children.is_empty() {
+        // dropping the supervisor kills everything (and descendants).
+        if !self.children.is_empty() || !self.child_supervisors.is_empty() {
             self.kill_all();
         }
     }
@@ -545,5 +683,81 @@ mod tests {
     fn truncate_label_works() {
         assert_eq!(truncate_label("short", 10), "short");
         assert_eq!(truncate_label("a very long command line", 10), "a very lon");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn child_supervisor_isolation_and_parent_cascade_and_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_a_file = dir.path().join("child_a.pid");
+        let pid_b_file = dir.path().join("child_b.pid");
+
+        let parent = Arc::new(parking_lot::Mutex::new(ProcessSupervisor::new()));
+        let child_a = ProcessSupervisor::spawn_child(&parent);
+        let child_b = ProcessSupervisor::spawn_child(&parent);
+
+        let parent_id = parent.lock().spawn_shell("sleep 30", ".").unwrap();
+        let cmd_a = format!("sleep 30 & echo $! > {}; wait", pid_a_file.display());
+        let cmd_b = format!("sleep 30 & echo $! > {}; wait", pid_b_file.display());
+        let _id_a = child_a.lock().spawn_shell(&cmd_a, ".").unwrap();
+        let _id_b = child_b.lock().spawn_shell(&cmd_b, ".").unwrap();
+
+        let wait_pid = |path: std::path::PathBuf| async move {
+            for _ in 0..80 {
+                if let Ok(s) = std::fs::read_to_string(&path)
+                    && let Ok(p) = s.trim().parse::<libc::pid_t>()
+                {
+                    return p;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("timed out waiting for grandchild pid at {}", path.display());
+        };
+        let pid_a = wait_pid(pid_a_file).await;
+        let pid_b = wait_pid(pid_b_file).await;
+
+        assert_eq!(parent.lock().active_tree_count(), 3);
+
+        // Exiting child_a kills & reaps ONLY child_a's process tree; parent and child_b stay alive.
+        ProcessSupervisor::kill_all_and_reap(&child_a, Duration::from_millis(500)).await;
+        assert_eq!(child_a.lock().active_count(), 0);
+        assert_eq!(parent.lock().active_tree_count(), 2);
+
+        let mut a_dead = false;
+        for _ in 0..20 {
+            if unsafe { libc::kill(pid_a, 0) } != 0 {
+                a_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(a_dead, "child_a grandchild {pid_a} should be dead");
+        assert_eq!(
+            unsafe { libc::kill(pid_b, 0) },
+            0,
+            "sibling child_b grandchild {pid_b} must remain alive"
+        );
+        assert!(
+            parent
+                .lock()
+                .get_child(&parent_id)
+                .is_some_and(|c| !c.try_is_exited()),
+            "parent process must remain alive"
+        );
+
+        // Parent kill_all_and_reap cascades to child_b too.
+        ProcessSupervisor::kill_all_and_reap(&parent, Duration::from_millis(500)).await;
+        assert_eq!(parent.lock().active_tree_count(), 0);
+        assert_eq!(child_b.lock().active_count(), 0);
+
+        let mut b_dead = false;
+        for _ in 0..20 {
+            if unsafe { libc::kill(pid_b, 0) } != 0 {
+                b_dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(b_dead, "child_b grandchild {pid_b} should be killed by parent cascade");
     }
 }

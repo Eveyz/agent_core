@@ -1,10 +1,11 @@
 use crate::types::Message;
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::io::Write;
+use serde::{Deserialize, Serialize, Serializer};
+use std::io::{BufWriter, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,15 +31,49 @@ pub struct TranscriptScope {
     pub parent_run_id: Option<String>,
 }
 
+/// Zero-copy serialization view over `Arc<Message>` slices with an optional
+/// trailing partial assistant message (avoids cloning `Vec<Message>` on persist).
+struct TranscriptMessagesRef<'a> {
+    messages: &'a [Arc<Message>],
+    trailing_partial: Option<Message>,
+}
+
+impl Serialize for TranscriptMessagesRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        use serde::ser::SerializeSeq;
+        let extra = usize::from(self.trailing_partial.is_some());
+        let mut seq = serializer.serialize_seq(Some(self.messages.len() + extra))?;
+        for msg in self.messages {
+            seq.serialize_element(msg.as_ref())?;
+        }
+        if let Some(ref partial) = self.trailing_partial {
+            seq.serialize_element(partial)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct TranscriptDocumentRef<'a> {
+    runtime_id: &'a str,
+    scope: &'a TranscriptScope,
+    outcome: TranscriptOutcome,
+    messages: TranscriptMessagesRef<'a>,
+}
+
 /// Owns the durable recovery record for exactly one runtime subagent.
 ///
-/// A checkpoint is cheap and in-memory. Terminal paths call `finalize`; if a
-/// future is aborted or unwinds first, `Drop` synchronously materializes the
-/// latest checkpoint with an `aborted` outcome.
+/// Checkpointing is O(1) via incremental `Arc<Message>` pushes and partial-text
+/// updates without deep-cloning conversation history. Terminal paths call
+/// `finalize_recorded` / `finalize`; if a future is aborted or unwinds first,
+/// `Drop` synchronously materializes the latest checkpoint with an `aborted` outcome.
 pub struct TranscriptRecorder {
     runtime_id: String,
     path: PathBuf,
-    messages: Vec<Message>,
+    messages: Vec<Arc<Message>>,
     partial_assistant: Option<String>,
     finalized: bool,
     persisted: bool,
@@ -102,19 +137,46 @@ impl TranscriptRecorder {
         self.persisted.then_some(self.path.as_path())
     }
 
-    pub fn checkpoint(&mut self, messages: &[Message], partial_assistant: Option<&str>) {
-        self.messages = messages.to_vec();
-        self.partial_assistant = partial_assistant
-            .filter(|text| !text.trim().is_empty())
-            .map(ToOwned::to_owned);
+    /// O(1) incremental append of a committed canonical message.
+    pub fn push_message(&mut self, message: Arc<Message>) {
+        self.messages.push(message);
+        self.partial_assistant = None;
     }
 
-    pub fn finalize(
-        &mut self,
-        messages: &[Message],
-        outcome: TranscriptOutcome,
-    ) -> Result<PathBuf> {
-        self.messages = messages.to_vec();
+    /// Replace recorded canonical messages with shared `Arc` handles (used on history restore).
+    pub fn set_messages_arc(&mut self, messages: Vec<Arc<Message>>) {
+        self.messages = messages;
+        self.partial_assistant = None;
+    }
+
+    /// O(partial_len) mid-stream checkpoint: updates only the streaming partial text
+    /// without cloning or touching the committed message history.
+    pub fn update_partial(&mut self, partial_assistant: Option<&str>) {
+        match partial_assistant.filter(|text| !text.trim().is_empty()) {
+            Some(text) => match &mut self.partial_assistant {
+                Some(buf) => buf.clone_from(&text.to_string()),
+                None => self.partial_assistant = Some(text.to_string()),
+            },
+            None => self.partial_assistant = None,
+        }
+    }
+
+    /// Update partial assistant text from an already-owned String (zero extra allocation).
+    pub fn update_partial_owned(&mut self, partial_assistant: String) {
+        if partial_assistant.trim().is_empty() {
+            self.partial_assistant = None;
+        } else {
+            self.partial_assistant = Some(partial_assistant);
+        }
+    }
+
+    pub fn checkpoint(&mut self, messages: &[Message], partial_assistant: Option<&str>) {
+        self.messages = messages.iter().cloned().map(Arc::new).collect();
+        self.update_partial(partial_assistant);
+    }
+
+    /// Finalize and persist using already-recorded `Arc<Message>` history (zero deep clones).
+    pub fn finalize_recorded(&mut self, outcome: TranscriptOutcome) -> Result<PathBuf> {
         if matches!(outcome, TranscriptOutcome::Succeeded) {
             self.partial_assistant = None;
         }
@@ -122,6 +184,25 @@ impl TranscriptRecorder {
         self.finalized = true;
         self.persisted = true;
         Ok(self.path.clone())
+    }
+
+    /// Finalize with an explicit `Arc<Message>` slice (shallow refcount copy only).
+    pub fn finalize_arc(
+        &mut self,
+        messages: &[Arc<Message>],
+        outcome: TranscriptOutcome,
+    ) -> Result<PathBuf> {
+        self.messages = messages.to_vec();
+        self.finalize_recorded(outcome)
+    }
+
+    pub fn finalize(
+        &mut self,
+        messages: &[Message],
+        outcome: TranscriptOutcome,
+    ) -> Result<PathBuf> {
+        self.messages = messages.iter().cloned().map(Arc::new).collect();
+        self.finalize_recorded(outcome)
     }
 
     pub fn read(path: &Path) -> Result<TranscriptDocument> {
@@ -152,15 +233,18 @@ impl TranscriptRecorder {
     }
 
     fn persist(&self, outcome: TranscriptOutcome) -> Result<()> {
-        let mut messages = self.messages.clone();
-        if let Some(partial) = &self.partial_assistant {
-            messages.push(Message::assistant(partial));
-        }
-        let document = TranscriptDocument {
-            runtime_id: self.runtime_id.clone(),
-            scope: self.scope.clone(),
+        let trailing_partial = self
+            .partial_assistant
+            .as_deref()
+            .map(Message::assistant);
+        let document = TranscriptDocumentRef {
+            runtime_id: &self.runtime_id,
+            scope: &self.scope,
             outcome,
-            messages,
+            messages: TranscriptMessagesRef {
+                messages: &self.messages,
+                trailing_partial,
+            },
         };
         let parent = self
             .path
@@ -172,19 +256,21 @@ impl TranscriptRecorder {
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("secure transcript directory {}", parent.display()))?;
         let temporary = parent.join(format!(".{}.{}.tmp", self.runtime_id, uuid::Uuid::new_v4()));
-        let bytes = serde_json::to_vec_pretty(&document)?;
         let publish = (|| -> Result<()> {
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
             options.mode(0o600);
-            let mut file = options
+            let file = options
                 .open(&temporary)
                 .with_context(|| format!("create transcript checkpoint {}", temporary.display()))?;
-            file.write_all(&bytes)
+            let mut writer = BufWriter::with_capacity(32 * 1024, file);
+            serde_json::to_writer(&mut writer, &document)
                 .with_context(|| format!("write transcript checkpoint {}", temporary.display()))?;
-            file.sync_all()
-                .with_context(|| format!("sync transcript checkpoint {}", temporary.display()))?;
+            writer
+                .flush()
+                .with_context(|| format!("flush transcript checkpoint {}", temporary.display()))?;
+            drop(writer);
             std::fs::rename(&temporary, &self.path)
                 .with_context(|| format!("publish transcript {}", self.path.display()))?;
             Ok(())

@@ -137,6 +137,10 @@ impl Tool for TodoWriteTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let items = parse_todo_items(&args)?;
         let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -184,6 +188,10 @@ impl Tool for TodoReadTool {
 
     fn parameters_schema(&self) -> Value {
         serde_json::json!({"type": "object", "properties": {}, "required": []})
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, _args: Value) -> Result<String> {
@@ -244,6 +252,10 @@ impl Tool for TodoUpdateTool {
             },
             "required": ["id", "status"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {

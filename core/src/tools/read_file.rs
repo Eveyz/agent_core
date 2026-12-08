@@ -98,6 +98,10 @@ leading `N\\t` prefix before using a line as `old_string` for `edit`."
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let path = args["path"]
             .as_str()
@@ -181,7 +185,7 @@ leading `N\\t` prefix before using a line as `old_string` for `edit`."
         let prompt_id = args.get("_prompt_id").and_then(|v| v.as_str());
         let working_dir = args.get("_working_dir").and_then(|v| v.as_str());
         let resolved_path =
-            crate::paths::resolve_tool_path(&path, session_id, prompt_id, working_dir);
+            crate::paths::resolve_tool_path_for_read(&path, session_id, prompt_id, working_dir);
         let resolved_path_str = resolved_path.to_string_lossy().to_string();
 
         // Consolidate stat + open + buffered streaming + formatting into a single

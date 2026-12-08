@@ -46,6 +46,7 @@ export interface ProviderConfig {
 }
 
 export interface ReflectionConfig {
+  enabled?: boolean;
   trigger_message_count?: number;
   reflection_model?: string;
 }
@@ -58,6 +59,7 @@ export interface MemoryConfig {
   consolidation_enabled: boolean;
   embedding_enabled?: boolean;
   mode?: string;
+  proactive_recall?: boolean;
   reflection?: ReflectionConfig;
 }
 
@@ -186,14 +188,17 @@ function normalizeProvider(raw: Record<string, unknown>): ProviderConfig {
 function normalizeMemory(raw: Record<string, unknown>): MemoryConfig {
   const reflection = (raw.reflection as Record<string, unknown>) ?? {};
   return {
-    db_path: (raw.db_path as string) ?? '~/.agent_core/memory.db',
+    db_path: (raw.db_path as string) ?? '~/.agverse/memory.db',
     embedding_model: (raw.embedding_model as string) ?? 'BAAI/bge-small-en-v1.5',
     max_core_blocks: (raw.max_core_blocks as number) ?? 5,
     default_block_max_chars: (raw.default_block_max_chars as number) ?? 2000,
     consolidation_enabled: (raw.consolidation_enabled as boolean) ?? true,
-    embedding_enabled: (raw.embedding_enabled as boolean) ?? false,
+    embedding_enabled: (raw.embedding_enabled as boolean) ?? true,
     mode: (raw.mode as string) ?? 'standard',
+    proactive_recall:
+      typeof raw.proactive_recall === 'boolean' ? raw.proactive_recall : undefined,
     reflection: {
+      enabled: typeof reflection.enabled === 'boolean' ? reflection.enabled : undefined,
       trigger_message_count: (reflection.trigger_message_count as number) ?? 20,
       reflection_model: (reflection.reflection_model as string) ?? undefined,
     },

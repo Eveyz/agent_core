@@ -7,6 +7,10 @@ fn build_test_config() -> Config {
     let toml = r#"
 default_model = "test/default"
 
+[memory]
+mode = "stateless"
+embedding_enabled = false
+
 [providers.test]
 name = "test"
 base_url = "http://127.0.0.1:1"

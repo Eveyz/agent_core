@@ -7,7 +7,11 @@
 use crate::config::ApiMode;
 use crate::types::{ImageAttachment, Message, ReasoningState, Role, ToolDefinition};
 use base64::Engine;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::UNIX_EPOCH;
 
 /// Build the JSON body for the resolved API mode.
 pub fn build_provider_body(
@@ -181,6 +185,11 @@ fn build_chat_completions_body_with_base_url(
     supports_images: bool,
 ) -> Value {
     let emit_reasoning_content = should_emit_reasoning_content(base_url, model_id);
+    let normalize_non_leading_system = requires_leading_only_system(base_url, model_id);
+    let first_non_system = messages.iter().position(|m| m.role != Role::System);
+    let has_non_leading_system = normalize_non_leading_system
+        && first_non_system
+            .is_some_and(|first| messages[first..].iter().any(|m| m.role == Role::System));
     let last_user_idx = messages.iter().rposition(|m| m.role == Role::User);
     let has_images = supports_images && messages.iter().any(message_has_images);
     let has_active_reasoning_tools = emit_reasoning_content
@@ -212,24 +221,53 @@ fn build_chat_completions_body_with_base_url(
         || has_active_reasoning_tools
         || has_non_wire_fields
         || has_historical_thinking
+        || has_non_leading_system
     {
-        Value::Array(
-            messages
-                .iter()
-                .enumerate()
-                .map(|(idx, msg)| {
-                    let include_reasoning = emit_reasoning_content
-                        && last_user_idx.is_some_and(|u| idx > u);
-                    let strip_historical_think = last_user_idx.is_some_and(|u| idx < u);
-                    chat_completions_message_value(
-                        msg,
-                        has_images,
-                        include_reasoning,
-                        strip_historical_think,
-                    )
-                })
-                .collect(),
-        )
+        let mut out: Vec<Value> = Vec::with_capacity(messages.len());
+        for (idx, msg) in messages.iter().enumerate() {
+            if has_non_leading_system
+                && msg.role == Role::System
+                && first_non_system.is_some_and(|first| idx > first)
+            {
+                let text = msg.content.as_deref().unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(prev) = out.last_mut()
+                    && prev.get("role").and_then(Value::as_str) == Some("user")
+                {
+                    match prev.get_mut("content") {
+                        Some(Value::String(existing)) => {
+                            if !existing.is_empty() {
+                                existing.push_str("\n\n");
+                            }
+                            existing.push_str(text);
+                            continue;
+                        }
+                        Some(Value::Array(parts)) => {
+                            parts.push(json!({ "type": "text", "text": text }));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(json!({
+                    "role": "user",
+                    "content": text,
+                }));
+                continue;
+            }
+            let include_reasoning =
+                emit_reasoning_content && last_user_idx.is_some_and(|u| idx > u);
+            let strip_historical_think = last_user_idx.is_some_and(|u| idx < u);
+            out.push(chat_completions_message_value(
+                msg,
+                has_images,
+                include_reasoning,
+                strip_historical_think,
+            ));
+        }
+        Value::Array(out)
     } else {
         // Message.reasoning / images are skip_serializing — content already has <think> tags.
         json!(messages)
@@ -270,6 +308,28 @@ fn should_emit_reasoning_content(base_url: Option<&str>, model_id: &str) -> bool
         return false;
     }
     true
+}
+
+/// Providers / chat templates that reject non-leading `role: "system"` messages
+/// in Chat Completions payloads (e.g. Google Gemini OpenAI-compat, Mistral,
+/// Gemma, Groq, Together, Fireworks, HuggingFace). OpenRouter is excluded
+/// because its translation layer handles trailing system prompts natively and
+/// prompt-cache breakpoint placement depends on keeping them distinct.
+fn requires_leading_only_system(base_url: Option<&str>, model_id: &str) -> bool {
+    let url = base_url.unwrap_or("").to_ascii_lowercase();
+    if url.contains("openrouter.ai") {
+        return false;
+    }
+    let model = model_id.to_ascii_lowercase();
+    url.contains("generativelanguage.googleapis.com")
+        || url.contains("api.mistral.ai")
+        || url.contains("api.groq.com")
+        || url.contains("api.together.xyz")
+        || url.contains("api.fireworks.ai")
+        || url.contains("huggingface.co")
+        || model.starts_with("mistral")
+        || model.starts_with("gemma")
+        || (base_url.is_none() && model.starts_with("gemini-"))
 }
 
 fn active_reasoning_text(msg: &Message) -> Option<String> {
@@ -431,15 +491,130 @@ fn user_content_anthropic(msg: &Message, include_images: bool) -> Value {
     }
 }
 
-fn image_base64_parts(image: &ImageAttachment) -> Option<(String, String)> {
+const IMAGE_BASE64_CACHE_MAX_ENTRIES: usize = 32;
+const IMAGE_BASE64_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone)]
+struct CachedEncodedImage {
+    /// Complete `data:<mime>;base64,<b64>` string so OpenAI/Responses reuse it
+    /// directly and Anthropic slices `&data_url[base64_offset..]` with zero
+    /// duplicate storage.
+    data_url: Arc<str>,
+    base64_offset: usize,
+    mime_type: String,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ImageBase64Cache {
+    entries: HashMap<String, CachedEncodedImage>,
+    total_bytes: usize,
+    tick: u64,
+}
+
+impl ImageBase64Cache {
+    fn get(&mut self, key: &str) -> Option<CachedEncodedImage> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        Some(entry.clone())
+    }
+
+    fn insert(&mut self, key: String, entry: CachedEncodedImage) {
+        let size = entry.data_url.len();
+        if size > IMAGE_BASE64_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.data_url.len());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= IMAGE_BASE64_CACHE_MAX_ENTRIES
+                || self.total_bytes.saturating_add(size) > IMAGE_BASE64_CACHE_MAX_BYTES)
+        {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.data_url.len());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let mut entry = entry;
+        entry.last_used = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.entries.insert(key, entry);
+    }
+}
+
+static IMAGE_BASE64_CACHE: OnceLock<Mutex<ImageBase64Cache>> = OnceLock::new();
+
+fn image_cache_key(image: &ImageAttachment) -> Option<String> {
+    if let Some(sha) = image.sha256.as_deref().filter(|s| !s.is_empty()) {
+        return Some(format!("sha256:{}:{}", image.mime_type, sha));
+    }
+    let meta = std::fs::metadata(&image.path).ok()?;
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(format!(
+        "path:{}|{}|{}|{}",
+        image.mime_type,
+        image.path,
+        meta.len(),
+        mtime_nanos
+    ))
+}
+
+fn load_cached_image(image: &ImageAttachment) -> Option<CachedEncodedImage> {
+    let cache = IMAGE_BASE64_CACHE.get_or_init(|| Mutex::new(ImageBase64Cache::default()));
+    let key = image_cache_key(image);
+    if let Some(ref k) = key
+        && let Some(hit) = cache.lock().get(k)
+    {
+        return Some(hit);
+    }
+
     let bytes = std::fs::read(&image.path).ok()?;
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some((image.mime_type.clone(), data))
+    let encoded_len = bytes.len().div_ceil(3) * 4;
+    let prefix = format!("data:{};base64,", image.mime_type);
+    let base64_offset = prefix.len();
+    let mut data_url = String::with_capacity(base64_offset + encoded_len);
+    data_url.push_str(&prefix);
+    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut data_url);
+
+    let entry = CachedEncodedImage {
+        data_url: Arc::from(data_url),
+        base64_offset,
+        mime_type: image.mime_type.clone(),
+        last_used: 0,
+    };
+    if let Some(k) = key {
+        cache.lock().insert(k, entry.clone());
+    }
+    Some(entry)
+}
+
+fn image_base64_parts(image: &ImageAttachment) -> Option<(String, String)> {
+    let entry = load_cached_image(image)?;
+    Some((
+        entry.mime_type,
+        entry.data_url[entry.base64_offset..].to_string(),
+    ))
 }
 
 fn image_data_url(image: &ImageAttachment) -> Option<String> {
-    let (mime, data) = image_base64_parts(image)?;
-    Some(format!("data:{mime};base64,{data}"))
+    let entry = load_cached_image(image)?;
+    Some(entry.data_url.to_string())
 }
 
 /// OpenAI Responses API: flatten history into `input` items, round-tripping
@@ -1324,5 +1499,104 @@ mod tests {
         assert!(body_t2["messages"][2].get("reasoning_content").is_none());
         // Historical final assistant message also strips <think> tags on Turn 2.
         assert_eq!(body_t2["messages"][4]["content"], "Done checking.");
+    }
+
+    #[test]
+    fn strict_chat_completions_normalizes_trailing_system_injection() {
+        let msgs = vec![
+            Message::system("Leading static prompt"),
+            Message::user("Hello Gemini"),
+            Message::system("<context_injection>\nCurrent Time: 12:00\n</context_injection>"),
+        ];
+
+        // Gemini OpenAI-compat endpoint rejects non-leading system messages:
+        // trailing injection must coalesce into the preceding user message.
+        let gemini_body = build_chat_completions_body_with_base_url(
+            Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "gemini-2.5-pro",
+            &msgs,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        let gemini_msgs = gemini_body["messages"].as_array().unwrap();
+        assert_eq!(gemini_msgs.len(), 2);
+        assert_eq!(gemini_msgs[0]["role"], "system");
+        assert_eq!(gemini_msgs[1]["role"], "user");
+        let combined = gemini_msgs[1]["content"].as_str().unwrap();
+        assert!(combined.contains("Hello Gemini"));
+        assert!(combined.contains("<context_injection>"));
+
+        // After a tool result, trailing system becomes a standalone user message.
+        let after_tool = vec![
+            Message::system("Leading static prompt"),
+            Message::user("Check file"),
+            Message::assistant_with_tools(
+                "",
+                vec![ToolCall {
+                    id: "tc_1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall {
+                        name: "read_file".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ),
+            Message::tool("tc_1".into(), "ok".into(), Some("read_file".into())),
+            Message::system("<context_injection>\ntrailing\n</context_injection>"),
+        ];
+        let mistral_body = build_chat_completions_body_with_base_url(
+            Some("https://api.mistral.ai/v1"),
+            "mistral-large-latest",
+            &after_tool,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        let mistral_msgs = mistral_body["messages"].as_array().unwrap();
+        assert_eq!(mistral_msgs.len(), 5);
+        assert_eq!(mistral_msgs[0]["role"], "system");
+        assert_eq!(mistral_msgs[4]["role"], "user");
+        assert!(
+            mistral_msgs[4]["content"]
+                .as_str()
+                .unwrap()
+                .contains("<context_injection>")
+        );
+    }
+
+    #[test]
+    fn image_base64_cache_hits_without_rereading_disk_when_sha256_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.png");
+        let raw_bytes = vec![0x89u8, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6];
+        std::fs::write(&path, &raw_bytes).unwrap();
+
+        let img = ImageAttachment {
+            path: path.to_string_lossy().to_string(),
+            mime_type: "image/png".to_string(),
+            sha256: Some("unit_test_image_cache_sha256_v1".to_string()),
+            url: None,
+        };
+
+        let first_url = image_data_url(&img).expect("initial encode should succeed");
+        assert!(first_url.starts_with("data:image/png;base64,"));
+
+        // Delete backing file to prove second lookup is served straight from RAM cache.
+        std::fs::remove_file(&path).unwrap();
+
+        let second_url = image_data_url(&img).expect("cached lookup should succeed");
+        assert_eq!(first_url, second_url);
+
+        let (mime, b64) = image_base64_parts(&img).expect("cached parts should succeed");
+        assert_eq!(mime, "image/png");
+        assert_eq!(
+            first_url,
+            format!("data:{mime};base64,{b64}")
+        );
     }
 }

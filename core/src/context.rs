@@ -324,6 +324,13 @@ pub struct ContextEngine {
     token_calibration_ratio: f64,
     /// Cached sum of `message_token_count` across `self.messages` for O(1) usage & budget checks.
     cached_conversation_tokens: usize,
+    /// Cached assembled frozen system prompt + its BPE token count. Invalidated on Stable segment mutation.
+    cached_system_prompt: parking_lot::Mutex<Option<(std::sync::Arc<str>, usize)>>,
+    /// Cached assembled dynamic context injection + its BPE token count. Invalidated on Dynamic segment mutation.
+    cached_context_injection: parking_lot::Mutex<Option<(std::sync::Arc<str>, usize)>>,
+    /// When true (nested subagents), use SIMD-friendly byte-level token estimation
+    /// instead of per-message tiktoken BPE (calibrated by provider usage feedback).
+    fast_token_estimation: bool,
 }
 
 impl ContextEngine {
@@ -343,9 +350,40 @@ impl ContextEngine {
             tool_definitions_fingerprint: None,
             token_calibration_ratio: 1.0,
             cached_conversation_tokens: 0,
+            cached_system_prompt: parking_lot::Mutex::new(None),
+            cached_context_injection: parking_lot::Mutex::new(None),
+            fast_token_estimation: false,
         };
         engine.init_segments(system_prompt);
         engine
+    }
+
+    /// Enable fast byte-level token estimation (used by nested `Subagent`s to
+    /// eliminate per-message tiktoken BPE CPU overhead on large tool outputs).
+    pub fn with_fast_token_estimation(mut self) -> Self {
+        self.fast_token_estimation = true;
+        self.invalidate_system_cache();
+        self.invalidate_injection_cache();
+        self.recompute_conversation_tokens();
+        self
+    }
+
+    #[inline]
+    fn count_text(&self, text: &str) -> usize {
+        if self.fast_token_estimation {
+            fast_token_count(text)
+        } else {
+            rough_token_count(text)
+        }
+    }
+
+    #[inline]
+    fn count_message(&self, msg: &Message) -> usize {
+        if self.fast_token_estimation {
+            fast_message_token_count(msg)
+        } else {
+            message_token_count(msg)
+        }
     }
 
     /// Initialize the 9 standard segments.
@@ -455,7 +493,7 @@ impl ContextEngine {
             "skill_catalog",
             "Skill Catalog",
             8,
-            1_000,
+            2_000,
             RefreshPolicy::PerTurn,
             Stability::Dynamic,
         );
@@ -463,19 +501,35 @@ impl ContextEngine {
             .insert("skill_catalog".to_string(), skill_catalog);
     }
 
+    fn invalidate_system_cache(&self) {
+        *self.cached_system_prompt.lock() = None;
+    }
+
+    fn invalidate_injection_cache(&self) {
+        *self.cached_context_injection.lock() = None;
+    }
+
     // ── Segment setters ─────────────────────────────────────────────
 
     /// Set the IDENTITY segment (who the agent is).
     pub fn set_identity(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("identity") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
+            self.invalidate_system_cache();
         }
     }
 
     /// Set the PRINCIPLES segment (rules, permissions, conventions).
     pub fn set_principles(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("principles") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
+            self.invalidate_system_cache();
         }
     }
 
@@ -487,6 +541,7 @@ impl ContextEngine {
                 return;
             }
             seg.set_content(text);
+            self.invalidate_system_cache();
         }
     }
 
@@ -494,7 +549,11 @@ impl ContextEngine {
     /// Called each turn.
     pub fn set_environment(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("environment") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
+            self.invalidate_injection_cache();
         }
     }
 
@@ -502,14 +561,16 @@ impl ContextEngine {
     /// Called when tools are registered/unregistered.
     /// No-op if the content hasn't changed (avoids unnecessary cache invalidation).
     pub fn set_tool_catalog(&mut self, text: &str) {
+        let new_max_tokens = self.compressor.max_tool_catalog_tokens;
         if let Some(seg) = self.segments.get_mut("tool_catalog") {
-            if seg.content == text {
+            if seg.content == text && seg.max_tokens == new_max_tokens {
                 return;
             }
             // Apply the tool catalog token budget: large catalogs get
             // truncated via the segment's existing assemble() logic.
-            seg.max_tokens = self.compressor.max_tool_catalog_tokens;
+            seg.max_tokens = new_max_tokens;
             seg.set_content(text);
+            self.invalidate_system_cache();
         }
     }
 
@@ -517,7 +578,11 @@ impl ContextEngine {
     /// Called each turn with core memory + recall results.
     pub fn set_active_memory(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("active_memory") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
+            self.invalidate_injection_cache();
         }
     }
 
@@ -525,13 +590,21 @@ impl ContextEngine {
     /// Called when skills are loaded/unloaded.
     pub fn set_loaded_skills(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("loaded_skills") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
+            self.invalidate_injection_cache();
         }
     }
 
     pub fn set_skill_catalog(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("skill_catalog") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
+            self.invalidate_injection_cache();
         }
     }
 
@@ -539,14 +612,24 @@ impl ContextEngine {
     /// Called each turn.
     pub fn set_execution_plan(&mut self, text: &str) {
         if let Some(seg) = self.segments.get_mut("execution_plan") {
+            if seg.content == text {
+                return;
+            }
             seg.set_content(text);
+            self.invalidate_injection_cache();
         }
     }
 
     /// Mark a segment as needing refresh on next assembly.
     pub fn invalidate_segment(&mut self, name: &str) {
         if let Some(seg) = self.segments.get_mut(name) {
+            let is_stable = seg.stability == Stability::Stable;
             seg.mark_dirty();
+            if is_stable {
+                self.invalidate_system_cache();
+            } else {
+                self.invalidate_injection_cache();
+            }
         }
     }
 
@@ -557,9 +640,47 @@ impl ContextEngine {
 
     // ── System prompt assembly ──────────────────────────────────────
 
+    /// Cached `(assembled_system_prompt, token_count)` for O(1) per-turn assembly and budget checks.
+    fn system_prompt_cached(&self) -> (std::sync::Arc<str>, usize) {
+        let mut guard = self.cached_system_prompt.lock();
+        if let Some(ref cached) = *guard {
+            return (std::sync::Arc::clone(&cached.0), cached.1);
+        }
+        let assembled = self.assemble_system_prompt_uncached();
+        let tokens = if assembled.is_empty() {
+            0
+        } else {
+            self.count_text(&assembled)
+        };
+        let arc: std::sync::Arc<str> = std::sync::Arc::from(assembled);
+        *guard = Some((std::sync::Arc::clone(&arc), tokens));
+        (arc, tokens)
+    }
+
+    /// Cached `(assembled_context_injection, token_count)` for O(1) per-turn assembly and budget checks.
+    fn context_injection_cached(&self) -> (std::sync::Arc<str>, usize) {
+        let mut guard = self.cached_context_injection.lock();
+        if let Some(ref cached) = *guard {
+            return (std::sync::Arc::clone(&cached.0), cached.1);
+        }
+        let assembled = self.assemble_context_injection_uncached();
+        let tokens = if assembled.is_empty() {
+            0
+        } else {
+            self.count_text(&assembled)
+        };
+        let arc: std::sync::Arc<str> = std::sync::Arc::from(assembled);
+        *guard = Some((std::sync::Arc::clone(&arc), tokens));
+        (arc, tokens)
+    }
+
     /// Assemble the **frozen** system prompt from Stable segments only.
     /// This content never changes within a session, enabling prompt cache hits.
     pub fn assemble_system_prompt(&self) -> String {
+        self.system_prompt_cached().0.to_string()
+    }
+
+    fn assemble_system_prompt_uncached(&self) -> String {
         let mut segments: Vec<&ContextSegment> = self.segments.values().collect();
         segments.sort_by_key(|s| s.priority);
 
@@ -577,7 +698,23 @@ impl ContextEngine {
                     "identity" | "principles" | "project_instructions"
                 )
             })
-            .map(|seg| seg.token_estimate())
+            .map(|seg| {
+                if self.fast_token_estimation {
+                    if !seg.enabled || seg.content.is_empty() {
+                        0
+                    } else {
+                        let c = fast_token_count(&seg.content);
+                        let body = if seg.max_tokens == 0 {
+                            c
+                        } else {
+                            c.min(seg.max_tokens)
+                        };
+                        body + 16
+                    }
+                } else {
+                    seg.token_estimate()
+                }
+            })
             .sum();
         let prefix_budget = self
             .system_prefix_budget
@@ -597,7 +734,7 @@ impl ContextEngine {
                 continue;
             }
 
-            let seg_tokens = rough_token_count(&text);
+            let seg_tokens = self.count_text(&text);
 
             let remaining = prefix_budget.saturating_sub(used_tokens);
             if remaining == 0 {
@@ -634,6 +771,10 @@ impl ContextEngine {
     /// This content changes every turn and is appended as a trailing System
     /// message, preserving the cacheable system + conversation prefix.
     pub fn assemble_context_injection(&self) -> String {
+        self.context_injection_cached().0.to_string()
+    }
+
+    fn assemble_context_injection_uncached(&self) -> String {
         let mut segments: Vec<&ContextSegment> = self.segments.values().collect();
         segments.sort_by_key(|s| s.priority);
 
@@ -659,7 +800,7 @@ impl ContextEngine {
             if text.is_empty() {
                 continue;
             }
-            let text_tokens = rough_token_count(&text);
+            let text_tokens = self.count_text(&text);
             if text_tokens > remaining {
                 let content =
                     truncate_segment_content(&seg.name, &seg.content, remaining.saturating_sub(8));
@@ -688,7 +829,7 @@ impl ContextEngine {
     /// Number of tokens in the exact stable system prefix sent to the provider.
     /// Useful for KV cache management in local models.
     pub fn stable_prefix_token_count(&self) -> usize {
-        rough_token_count(&self.assemble_system_prompt())
+        self.system_prompt_cached().1
     }
 
     /// Compute a fingerprint (hash) of the stable prefix segments.
@@ -699,7 +840,8 @@ impl ContextEngine {
     pub fn stable_prefix_fingerprint(&self) -> String {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.assemble_system_prompt().hash(&mut hasher);
+        let (prompt, _) = self.system_prompt_cached();
+        prompt.hash(&mut hasher);
         format!("{:016x}", hasher.finish())
     }
 
@@ -717,8 +859,7 @@ impl ContextEngine {
     /// This tells the inference engine which parts of the prompt are
     /// stable and can be cached across turns (llama.cpp `llama_kv_cache_seq_rm`).
     pub fn cache_hint(&self) -> CacheHint {
-        let system_prompt = self.assemble_system_prompt();
-        let system_tokens = rough_token_count(&system_prompt);
+        let (_, system_tokens) = self.system_prompt_cached();
         let stable_tokens = system_tokens;
 
         let strategy = if stable_tokens == 0 {
@@ -733,7 +874,7 @@ impl ContextEngine {
         // (everything before the per-turn context injection). This is the
         // prefix that remains byte-stable across turns and can be reused
         // by a KV cache engine.
-        let injection_tokens = rough_token_count(&self.assemble_context_injection());
+        let (_, injection_tokens) = self.context_injection_cached();
         let uncalibrated =
             system_tokens + injection_tokens + self.tool_definitions_tokens + self.cached_conversation_tokens;
         let current_tokens = if (self.token_calibration_ratio - 1.0).abs() < f64::EPSILON {
@@ -805,15 +946,18 @@ impl ContextEngine {
     }
 
     pub fn set_system_prefix_budget(&mut self, budget: usize) {
-        self.system_prefix_budget = budget;
+        if self.system_prefix_budget != budget {
+            self.system_prefix_budget = budget;
+            self.invalidate_system_cache();
+        }
     }
 
     fn recompute_conversation_tokens(&mut self) {
-        self.cached_conversation_tokens = self.messages.iter().map(message_token_count).sum();
+        self.cached_conversation_tokens = self.messages.iter().map(|m| self.count_message(m)).sum();
     }
 
     pub fn add(&mut self, msg: Message) {
-        self.cached_conversation_tokens += message_token_count(&msg);
+        self.cached_conversation_tokens += self.count_message(&msg);
         self.messages.push(msg);
     }
 
@@ -863,7 +1007,7 @@ impl ContextEngine {
     /// Tool result.
     pub fn messages(&self) -> Vec<Message> {
         let mut result = Vec::with_capacity(self.messages.len() + 2);
-        let system_content = self.assemble_system_prompt();
+        let (system_content, _) = self.system_prompt_cached();
         if !system_content.is_empty() {
             result.push(Message::system(&system_content));
         }
@@ -872,7 +1016,7 @@ impl ContextEngine {
         result.extend(self.messages.iter().cloned());
 
         // Append dynamic context injection as a separate trusted system message.
-        let injection = self.assemble_context_injection();
+        let (injection, _) = self.context_injection_cached();
         if !injection.is_empty() {
             result.push(Message::system(&injection));
         }
@@ -928,8 +1072,8 @@ impl ContextEngine {
     }
 
     fn uncalibrated_token_count(&self) -> usize {
-        let system_tokens = rough_token_count(&self.assemble_system_prompt());
-        let injection_tokens = rough_token_count(&self.assemble_context_injection());
+        let (_, system_tokens) = self.system_prompt_cached();
+        let (_, injection_tokens) = self.context_injection_cached();
         system_tokens
             + injection_tokens
             + self.tool_definitions_tokens
@@ -1013,18 +1157,35 @@ impl ContextEngine {
     /// Stage 1-3 engages at the exact same threshold as `maybe_compact`.
     pub fn trim_to_fit_with_budget(&mut self, usable_budget: usize) -> CompressionResult {
         let tokens_before = self.current_token_count();
+        let threshold = (usable_budget as f64 * self.compressor.auto_compact_threshold) as usize;
+        // O(1) fast path: when cached tokens are within threshold, skip full-history
+        // BPE tokenization and recomputation completely.
+        if tokens_before <= threshold {
+            return CompressionResult {
+                stages_ran: vec![],
+                tokens_before,
+                tokens_after: tokens_before,
+                messages_before: self.messages.len(),
+                messages_after: self.messages.len(),
+            };
+        }
 
-        let system_tokens = rough_token_count(&self.assemble_system_prompt());
-        let injection_tokens = rough_token_count(&self.assemble_context_injection());
+        let (_, system_tokens) = self.system_prompt_cached();
+        let (_, injection_tokens) = self.context_injection_cached();
         let fixed_tokens = system_tokens + injection_tokens + self.tool_definitions_tokens;
         let ratio = self.token_calibration_ratio;
+        let fast = self.fast_token_estimation;
 
         let result = self.compressor.run_pipeline(
             &mut self.messages,
             |msgs| {
                 let mut total = fixed_tokens;
                 for msg in msgs {
-                    total += message_token_count(msg);
+                    total += if fast {
+                        fast_message_token_count(msg)
+                    } else {
+                        message_token_count(msg)
+                    };
                 }
                 if (ratio - 1.0).abs() < f64::EPSILON {
                     total
@@ -1034,12 +1195,19 @@ impl ContextEngine {
             },
             usable_budget,
         );
-        self.recompute_conversation_tokens();
+        if !result.stages_ran.is_empty() {
+            self.recompute_conversation_tokens();
+        }
+        let tokens_after = if result.stages_ran.is_empty() {
+            tokens_before
+        } else {
+            self.current_token_count()
+        };
 
         CompressionResult {
             stages_ran: result.stages_ran,
             tokens_before,
-            tokens_after: self.current_token_count(),
+            tokens_after,
             messages_before: result.messages_before,
             messages_after: self.messages.len(),
         }
@@ -1633,13 +1801,69 @@ fn shared_bpe() -> Option<&'static tiktoken_rs::CoreBPE> {
 pub fn rough_token_count(text: &str) -> usize {
     match shared_bpe() {
         Some(b) => b.encode_with_special_tokens(text).len(),
-        None => {
-            let chars = text.chars().count();
-            let ascii_count = text.chars().filter(|c| c.is_ascii()).count();
-            let non_ascii = chars - ascii_count;
-            (ascii_count / 4) + (non_ascii / 2)
+        None => fast_token_count(text),
+    }
+}
+
+/// Ultra-fast SIMD-friendly UTF-8 byte-level token estimate (~10 GB/s vs ~70 MB/s for BPE).
+/// Slightly conservative (~3.5 ASCII bytes/token, 1 token per non-ASCII scalar) so nested
+/// subagent compaction triggers safely without per-message BPE CPU stalls; provider usage
+/// feedback (`calibrate_from_provider_usage`) refines the ratio automatically.
+#[inline]
+pub fn fast_token_count(text: &str) -> usize {
+    let mut ascii = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for &b in text.as_bytes() {
+        if b < 0x80 {
+            ascii += 1;
+        } else if (b & 0xC0) != 0x80 {
+            non_ascii_chars += 1;
         }
     }
+    ((ascii * 2) + 6) / 7 + non_ascii_chars
+}
+
+fn fast_message_token_count(msg: &Message) -> usize {
+    let mut count = 4;
+
+    if let Some(ref content) = msg.content {
+        count += fast_token_count(content);
+    }
+
+    if let Some(ref tool_calls) = msg.tool_calls {
+        for tc in tool_calls {
+            count += fast_token_count(&tc.function.name);
+            count += fast_token_count(&tc.function.arguments);
+            count += 10;
+        }
+    }
+
+    if let Some(ref name) = msg.name {
+        count += fast_token_count(name);
+    }
+
+    if let Some(ref images) = msg.images {
+        count += images.len() * 1_000;
+    }
+
+    if let Some(ref reasoning) = msg.reasoning {
+        if let Some(ref text) = reasoning.text {
+            let already_in_content = msg.content.as_deref().is_some_and(|c| {
+                c.contains("<think>") || (!text.is_empty() && c.contains(text.as_str()))
+            });
+            if !already_in_content {
+                count += fast_token_count(text);
+            }
+        }
+        if let Some(ref blob) = reasoning.encrypted_content {
+            count += fast_token_count(blob);
+        }
+        if let Some(ref sig) = reasoning.signature {
+            count += fast_token_count(sig);
+        }
+    }
+
+    count
 }
 
 fn message_token_count(msg: &Message) -> usize {

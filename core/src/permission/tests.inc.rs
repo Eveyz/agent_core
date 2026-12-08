@@ -25,6 +25,10 @@ mod tests {
             DangerLevel::System
         );
         assert_eq!(
+            policy.danger_level_for("skill_run_script", "{}", None),
+            DangerLevel::System
+        );
+        assert_eq!(
             policy.danger_level_for("skill_read_resource", "{}", None),
             DangerLevel::ReadOnly
         );
@@ -32,6 +36,11 @@ mod tests {
         assert!(
             policy
                 .check("skill_reporting_export", "{}", None, None, None)
+                .needs_approval()
+        );
+        assert!(
+            policy
+                .check("skill_run_script", "{}", None, None, None)
                 .needs_approval()
         );
     }

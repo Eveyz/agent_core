@@ -64,14 +64,39 @@ impl RecallMemory {
         self.storage.clone()
     }
 
-    /// Access the DB connection (for hybrid search reads).
+    /// Access the primary DB connection (for writes / transactions).
     pub fn storage_conn(&self) -> parking_lot::MutexGuard<'_, rusqlite::Connection> {
         self.storage.conn()
+    }
+
+    /// Access a read-only WAL connection from the reader pool (for searches).
+    pub fn read_conn(&self) -> parking_lot::MutexGuard<'_, rusqlite::Connection> {
+        self.storage.read_conn()
     }
 
     /// Parse a recall row statically (for use from MemoryManager).
     pub fn parse_recall_row_static(row: &rusqlite::Row) -> rusqlite::Result<RecallRecord> {
         Self::parse_recall_row(row)
+    }
+
+    /// Parse a recall row whose SQL projection omits the heavy `embedding` BLOB.
+    pub fn parse_recall_row_without_embedding(
+        row: &rusqlite::Row,
+    ) -> rusqlite::Result<RecallRecord> {
+        let category_str: String = row.get(8)?;
+        Ok(RecallRecord {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            role: row.get(2)?,
+            content: row.get(3)?,
+            embedding: Vec::new(),
+            importance: row.get(4)?,
+            memory_strength: row.get(5)?,
+            access_count: row.get(6)?,
+            last_accessed_at: row.get(7)?,
+            category: MemoryCategory::from_str(&category_str),
+            created_at: row.get(9)?,
+        })
     }
 
     // ── Store ───────────────────────────────────────────────────────
@@ -285,7 +310,7 @@ impl RecallMemory {
     /// Keyword-based search fallback (no embedding model).
     /// Uses FTS5 full-text search instead of LIKE for better performance.
     pub fn search_by_keyword(&self, query: &str, top_k: usize) -> Result<Vec<RecallRecord>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
 
         // Try FTS5 first
         if let Some(fts_query) = Self::build_fts_query(query) {
@@ -339,7 +364,7 @@ impl RecallMemory {
         query: &str,
         top_k: usize,
     ) -> Result<Vec<RecallRecord>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         if let Some(fts_query) = Self::build_fts_query(query) {
             let mut stmt = db.prepare_cached(
                 "SELECT r.id, r.session_id, r.role, r.content, r.embedding, r.importance, \
@@ -374,14 +399,17 @@ impl RecallMemory {
 
     /// Parse a row into a RecallRecord.
     fn parse_recall_row(row: &rusqlite::Row) -> rusqlite::Result<RecallRecord> {
-        let embedding_bytes: Vec<u8> = row.get(4)?;
+        let embedding_bytes: Option<Vec<u8>> = row.get(4)?;
         let category_str: String = row.get(9)?;
         Ok(RecallRecord {
             id: row.get(0)?,
             session_id: row.get(1)?,
             role: row.get(2)?,
             content: row.get(3)?,
-            embedding: bytes_to_embedding(&embedding_bytes),
+            embedding: embedding_bytes
+                .as_deref()
+                .map(bytes_to_embedding)
+                .unwrap_or_default(),
             importance: row.get(5)?,
             memory_strength: row.get(6)?,
             access_count: row.get(7)?,
@@ -419,7 +447,7 @@ impl RecallMemory {
         session_id: Option<&str>,
         top_k: usize,
     ) -> Result<Vec<RecallRecord>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
 
         // Phase 1: Collect candidates via FTS5 + recent records
         let rowids = match session_id {
@@ -499,7 +527,7 @@ impl RecallMemory {
         })?;
         let query_embedding = model.embed_single(query)?;
 
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
 
         // Phase 1: Collect candidates via FTS5 + recent records
         let rowids = Self::collect_candidates(&db, query, 50, 100);
@@ -731,6 +759,19 @@ impl RecallMemory {
         min_importance: f32,
         max_to_delete: usize,
     ) -> Result<usize> {
+        Ok(self
+            .prune_cold_memories_returning_ids(min_score, min_importance, max_to_delete)?
+            .len())
+    }
+
+    /// Like [`Self::prune_cold_memories`], returning deleted recall IDs so
+    /// in-RAM BM25/HNSW indexes can evict them immediately.
+    pub fn prune_cold_memories_returning_ids(
+        &self,
+        min_score: f32,
+        min_importance: f32,
+        max_to_delete: usize,
+    ) -> Result<Vec<String>> {
         let db = self.storage.conn();
         let now = Utc::now();
 
@@ -801,7 +842,7 @@ impl RecallMemory {
                 .context("failed to prune cold memories")?;
         }
 
-        Ok(deleted)
+        Ok(to_delete)
     }
 
     /// Promote old high-importance memories to archival memory.
@@ -812,61 +853,93 @@ impl RecallMemory {
         min_importance: f32,
         max_to_promote: usize,
     ) -> Result<usize> {
-        let db = self.storage.conn();
+        Ok(self
+            .promote_to_archival_returning_ids(archival, min_importance, max_to_promote)?
+            .len())
+    }
 
-        let mut stmt = db
-            .prepare(
-                "SELECT r.id, r.content, r.embedding, r.role, r.session_id, r.importance, \
-                 COALESCE(r.category, 'Conversation') \
-                 FROM recall_memory r LEFT JOIN reflection_state s ON s.session_id = r.session_id \
-                 CROSS JOIN reflection_control c \
-                 WHERE (c.enabled = 0 OR r.reflection_sequence <= COALESCE(s.last_reflected_sequence, 0)) \
-                   AND importance >= ?1 \
-                 ORDER BY r.created_at ASC LIMIT ?2",
-            )
-            .context("failed to prepare promote query")?;
+    /// Atomically promote old high-importance recall rows to `archival_memory`
+    /// inside a single transaction without re-entering the non-reentrant `Storage` mutex.
+    pub fn promote_to_archival_returning_ids(
+        &self,
+        _archival: &super::archival::ArchivalMemory,
+        min_importance: f32,
+        max_to_promote: usize,
+    ) -> Result<Vec<String>> {
+        let mut db = self.storage.conn();
 
-        let mut promoted = 0;
-        let rows = stmt.query_map(
-            rusqlite::params![min_importance, max_to_promote as i64],
-            |row| {
-                let embedding_bytes: Vec<u8> = row.get(2)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    embedding_bytes,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, f32>(5)?,
-                    row.get::<_, String>(6)?,
-                ))
-            },
-        )?;
+        let candidates: Vec<(String, String, Vec<u8>, String, String, f32, String)> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT r.id, r.content, r.embedding, r.role, r.session_id, r.importance, \
+                     COALESCE(r.category, 'Conversation') \
+                     FROM recall_memory r LEFT JOIN reflection_state s ON s.session_id = r.session_id \
+                     CROSS JOIN reflection_control c \
+                     WHERE (c.enabled = 0 OR r.reflection_sequence <= COALESCE(s.last_reflected_sequence, 0)) \
+                       AND importance >= ?1 \
+                     ORDER BY r.created_at ASC LIMIT ?2",
+                )
+                .context("failed to prepare promote query")?;
 
-        for row in rows {
-            let (id, content, embedding_bytes, role, session_id, importance, category_str) = row?;
-            let metadata = serde_json::json!({
-                "promoted_from": "recall",
-                "original_role": role,
-                "original_session_id": session_id,
-                "original_importance": importance,
-                "original_category": category_str,
-            })
-            .to_string();
+            let rows = stmt.query_map(
+                rusqlite::params![min_importance, max_to_promote as i64],
+                |row| {
+                    let embedding_bytes: Option<Vec<u8>> = row.get(2)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        embedding_bytes.unwrap_or_default(),
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, f32>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                },
+            )?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
 
-            if archival
-                .insert_with_embedding(&content, &embedding_bytes, Some(&metadata))
-                .is_ok()
-            {
-                db.execute(
-                    "DELETE FROM recall_memory WHERE id = ?1",
-                    rusqlite::params![id],
-                )?;
-                promoted += 1;
-            }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
         }
 
-        Ok(promoted)
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        let mut promoted_ids = Vec::with_capacity(candidates.len());
+        {
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT INTO archival_memory (id, content, embedding, metadata, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut delete_stmt = tx.prepare_cached("DELETE FROM recall_memory WHERE id = ?1")?;
+
+            for (id, content, embedding_bytes, role, session_id, importance, category_str) in
+                candidates
+            {
+                let archival_id = uuid::Uuid::new_v4().to_string();
+                let metadata = serde_json::json!({
+                    "promoted_from": "recall",
+                    "original_role": role,
+                    "original_session_id": session_id,
+                    "original_importance": importance,
+                    "original_category": category_str,
+                })
+                .to_string();
+
+                insert_stmt.execute(rusqlite::params![
+                    archival_id,
+                    content,
+                    embedding_bytes,
+                    metadata,
+                    now,
+                ])?;
+                delete_stmt.execute(rusqlite::params![id])?;
+                promoted_ids.push(id);
+            }
+        }
+        tx.commit()?;
+
+        Ok(promoted_ids)
     }
 }
 

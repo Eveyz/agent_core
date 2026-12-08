@@ -34,6 +34,10 @@ pub mod trace;
 pub mod types;
 pub mod util;
 pub mod workflow;
+pub mod workspace_isolation;
+
+#[cfg(test)]
+mod perf_benchmarks;
 
 pub use agent_messaging::dispatcher::{AgentInboxDispatcher, AgentMessageExecutor};
 pub use agent_messaging::{
@@ -135,7 +139,12 @@ pub use runtime::{
 };
 pub use rusqlite;
 pub use session::{
-    Prompt, Session, SessionCounts, SessionManager, SessionMeta, SubagentResultLike,
+    Prompt, Session, SessionArtifact, SessionCounts, SessionManager, SessionMeta,
+    SubagentResultLike, classify_artifact_kind, is_trackable_session_artifact,
+};
+pub use workspace_isolation::{
+    ApplyBackReport, IsolatedWorkspaceProvision, IsolationKind, SessionWorkspaceMode,
+    WorkspaceChange, WorkspaceDiffEntry, WorkspaceDiffStatus,
 };
 pub use skills::{SkillDiagnostic, SkillLoader, SkillManager, SkillManifest, parse_skill_mentions};
 pub use subagent::{Subagent, SubagentConfig, SubagentManager, SubagentResult};

@@ -1,14 +1,21 @@
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, MutexGuard};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
+const READ_POOL_SIZE: usize = 4;
 
 #[derive(Clone)]
 pub struct Storage {
     db: Arc<Mutex<Connection>>,
+    /// Dedicated read-only WAL connection pool (`PRAGMA query_only=ON`) for
+    /// file-backed databases so UI listings, memory searches, and parallel
+    /// subagent queries never stall behind a writer transaction.
+    readers: Arc<Vec<Mutex<Connection>>>,
+    next_reader: Arc<AtomicUsize>,
 }
 
 impl Storage {
@@ -30,10 +37,13 @@ impl Storage {
         let conn = Connection::open(&expanded)
             .with_context(|| format!("failed to open database: {expanded}"))?;
 
+        // `busy_timeout` MUST come first so concurrent processes opening the DB
+        // wait gracefully before `journal_mode=WAL` acquires a file lock.
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=1000;
              PRAGMA synchronous=NORMAL;
-             PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-16000;
              PRAGMA mmap_size=67108864;
@@ -46,7 +56,7 @@ impl Storage {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);
 
-        if user_version < CURRENT_SCHEMA_VERSION {
+        if user_version < 2 {
             // ── Scheme B Schema Migration ────────────────────────────────
             // Older databases may lack the prompt/model/metadata columns on
             // session_messages. Migrate in place; never drop user session tables
@@ -104,6 +114,12 @@ impl Storage {
                     ("goal_completed", "INTEGER NOT NULL DEFAULT 0"),
                     ("pinned", "INTEGER NOT NULL DEFAULT 0"),
                     ("pinned_at", "TEXT NOT NULL DEFAULT ''"),
+                    ("active_skills", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("workspace_mode", "TEXT NOT NULL DEFAULT 'direct'"),
+                    ("isolation_kind", "TEXT NOT NULL DEFAULT 'none'"),
+                    ("worktree_branch", "TEXT NOT NULL DEFAULT ''"),
+                    ("base_commit", "TEXT NOT NULL DEFAULT ''"),
+                    ("source_project_path", "TEXT NOT NULL DEFAULT ''"),
                 ] {
                     if !existing.iter().any(|c| c == column) {
                         conn.execute(
@@ -145,11 +161,13 @@ impl Storage {
             }
         }
 
-        let storage = Self {
+        let mut storage = Self {
             db: Arc::new(Mutex::new(conn)),
+            readers: Arc::new(Vec::new()),
+            next_reader: Arc::new(AtomicUsize::new(0)),
         };
 
-        if user_version < CURRENT_SCHEMA_VERSION {
+        if user_version < 2 {
             storage.init_tables()?;
             storage.add_column_if_not_exists(
                 "agent_message_tasks",
@@ -230,6 +248,16 @@ impl Storage {
                 "TEXT NOT NULL DEFAULT ''",
             )?;
             storage.add_column_if_not_exists(
+                "reflection_facts",
+                "pinned",
+                "INTEGER NOT NULL DEFAULT 0",
+            )?;
+            storage.add_column_if_not_exists(
+                "reflection_facts",
+                "short_id",
+                "TEXT NOT NULL DEFAULT ''",
+            )?;
+            storage.add_column_if_not_exists(
                 "agent_conversations",
                 "title",
                 "TEXT NOT NULL DEFAULT ''",
@@ -251,24 +279,100 @@ impl Storage {
             )?;
             storage.migrate_channel_schema()?;
             storage.initialize_reflection_sequence()?;
+        }
+        if user_version < 3 {
+            storage.migrate_v3_indexes()?;
+        }
+        if user_version < CURRENT_SCHEMA_VERSION {
             storage
                 .db
                 .lock()
                 .execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
         }
         storage.recover_reflection_file_operations()?;
+        storage.init_read_pool(&expanded);
         Ok(storage)
     }
 
+    /// Schema v3: drop redundant `idx_session_msgs` (duplicate of UNIQUE(session_id, msg_index))
+    /// and add composite/lookup indexes covering sidebar listing, session-scoped recall,
+    /// archival recency, agent memory, zombie prompt repair, channel lookups, and session deletes.
+    fn migrate_v3_indexes(&self) -> Result<()> {
+        let db = self.db.lock();
+        db.execute_batch(
+            "DROP INDEX IF EXISTS idx_session_msgs;
+             CREATE INDEX IF NOT EXISTS idx_sessions_list
+                 ON sessions(archived, session_type, updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_sessions_project_list
+                 ON sessions(project_id, archived, session_type, updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_recall_session_created
+                 ON recall_memory(session_id, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_archival_created
+                 ON archival_memory(created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_agent_memory_key_created
+                 ON agent_memory(memory_key, created_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_agent_history_session
+                 ON agent_history(session_id);
+             CREATE INDEX IF NOT EXISTS idx_wf_runs_session
+                 ON workflow_runs(session_id);
+             CREATE INDEX IF NOT EXISTS idx_cronjob_runs_session
+                 ON cronjob_runs(session_id);
+             CREATE INDEX IF NOT EXISTS idx_conv_summaries_session
+                 ON conversation_summaries(session_id);
+             CREATE INDEX IF NOT EXISTS idx_prompts_running
+                 ON prompts(status) WHERE status = 'running';
+             CREATE INDEX IF NOT EXISTS idx_channel_entries_type
+                 ON channel_entries(channel_id, entry_type, sequence DESC);",
+        )?;
+        Ok(())
+    }
+
+    /// Open a small pool of read-only WAL connections for file-backed DBs so
+    /// concurrent `SELECT` queries run lock-free alongside an active writer.
+    fn init_read_pool(&mut self, expanded_path: &str) {
+        if expanded_path == ":memory:"
+            || expanded_path.starts_with("file::memory:")
+            || !Path::new(expanded_path).exists()
+        {
+            return;
+        }
+        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+        for _ in 0..READ_POOL_SIZE {
+            let Ok(rconn) = Connection::open_with_flags(
+                expanded_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) else {
+                break;
+            };
+            let _ = rconn.execute_batch(
+                "PRAGMA query_only=ON;
+                 PRAGMA busy_timeout=5000;
+                 PRAGMA temp_store=MEMORY;
+                 PRAGMA cache_size=-4000;
+                 PRAGMA mmap_size=67108864;",
+            );
+            readers.push(Mutex::new(rconn));
+        }
+        if !readers.is_empty() {
+            self.readers = Arc::new(readers);
+        }
+    }
+
     /// Run lightweight, non-blocking SQLite maintenance: refresh query-planner
-    /// statistics, reclaim incremental freelist pages, and passively checkpoint WAL.
+    /// statistics, reclaim incremental freelist pages, and truncate WAL when idle
+    /// (falling back to passive checkpoint if a concurrent reader holds a snapshot).
     pub fn maintain(&self) -> Result<()> {
         let db = self.db.lock();
         db.execute_batch(
             "PRAGMA optimize;
-             PRAGMA incremental_vacuum(200);
-             PRAGMA wal_checkpoint(PASSIVE);",
+             PRAGMA incremental_vacuum(200);",
         )?;
+        let busy: i64 = db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .unwrap_or(1);
+        if busy != 0 {
+            let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        }
         Ok(())
     }
 
@@ -344,10 +448,30 @@ impl Storage {
                 agverse_owned INTEGER NOT NULL DEFAULT 0,
                 scope TEXT NOT NULL DEFAULT 'global',
                 status TEXT NOT NULL DEFAULT 'active',
+                pinned INTEGER NOT NULL DEFAULT 0,
+                short_id TEXT NOT NULL DEFAULT '',
                 source_session TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS reflection_changelog (
+                id TEXT PRIMARY KEY,
+                action TEXT NOT NULL,
+                fact_key TEXT NOT NULL,
+                short_id TEXT NOT NULL DEFAULT '',
+                section TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'global',
+                old_content TEXT NOT NULL DEFAULT '',
+                new_content TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                source_session TEXT NOT NULL DEFAULT '',
+                undone INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_reflection_changelog_created
+                ON reflection_changelog(created_at DESC);
 
             CREATE TABLE IF NOT EXISTS reflection_fact_sources (
                 fact_key TEXT NOT NULL,
@@ -411,6 +535,12 @@ impl Storage {
                 goal_completed INTEGER NOT NULL DEFAULT 0,
                 pinned INTEGER NOT NULL DEFAULT 0,
                 pinned_at TEXT NOT NULL DEFAULT '',
+                active_skills TEXT NOT NULL DEFAULT '[]',
+                workspace_mode TEXT NOT NULL DEFAULT 'direct',
+                isolation_kind TEXT NOT NULL DEFAULT 'none',
+                worktree_branch TEXT NOT NULL DEFAULT '',
+                base_commit TEXT NOT NULL DEFAULT '',
+                source_project_path TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -471,6 +601,23 @@ impl Storage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_session_msgs ON session_messages(session_id);
+
+            CREATE TABLE IF NOT EXISTS session_artifacts (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                prompt_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'file',
+                name TEXT NOT NULL,
+                path TEXT NOT NULL,
+                relative_path TEXT NOT NULL DEFAULT '',
+                source_tool TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(session_id, path)
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_artifacts_session
+                ON session_artifacts(session_id, updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS session_plans (
                 id TEXT PRIMARY KEY,
@@ -929,6 +1076,25 @@ impl Storage {
         self.db.lock()
     }
 
+    /// Acquire a read-only WAL connection from the reader pool (falls back to
+    /// the primary connection for `:memory:` databases). Tries non-blocking
+    /// acquisition across all slots before blocking so concurrent readers do
+    /// not contend with each other or with an active writer.
+    pub fn read_conn(&self) -> MutexGuard<'_, Connection> {
+        let len = self.readers.len();
+        if len == 0 {
+            return self.db.lock();
+        }
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            if let Some(guard) = self.readers[idx].try_lock() {
+                return guard;
+            }
+        }
+        self.readers[start].lock()
+    }
+
     fn initialize_reflection_sequence(&self) -> Result<()> {
         let db = self.db.lock();
         db.execute_batch(
@@ -1360,5 +1526,76 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version2, CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn wal_read_pool_allows_concurrent_reads_while_writer_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal_pool.db");
+        let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
+        assert_eq!(storage.readers.len(), READ_POOL_SIZE);
+
+        // Hold the primary writer mutex — read_conn() must still succeed without blocking!
+        let _writer_guard = storage.conn();
+        let reader_guard = storage.read_conn();
+        let version: i64 = reader_guard
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        // Reader enforces PRAGMA query_only=ON.
+        assert!(
+            reader_guard
+                .execute(
+                    "INSERT INTO memory_blocks (id, label, content, created_at, updated_at) \
+                     VALUES ('x', 'x', 'x', 'now', 'now')",
+                    [],
+                )
+                .is_err(),
+            "read_conn must reject writes"
+        );
+    }
+
+    #[test]
+    fn schema_v3_indexes_eliminate_redundant_index_and_cover_hot_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v3_indexes.db");
+        let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
+        let db = storage.read_conn();
+
+        let redundant_exists: bool = db
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_session_msgs'",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        assert!(!redundant_exists);
+
+        let plan_project: String = db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM sessions \
+                 WHERE project_id = 'p1' AND archived = 0 AND session_type = 'main' \
+                 ORDER BY updated_at DESC LIMIT 100",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan_project.contains("idx_sessions_project_list"),
+            "expected idx_sessions_project_list in plan: {plan_project}"
+        );
+
+        let plan_recall: String = db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT rowid FROM recall_memory \
+                 WHERE session_id = 's1' ORDER BY created_at DESC LIMIT 100",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan_recall.contains("idx_recall_session_created"),
+            "expected idx_recall_session_created in plan: {plan_recall}"
+        );
     }
 }

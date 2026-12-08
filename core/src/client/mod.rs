@@ -6,10 +6,81 @@ use crate::client::resilience::{CircuitBreaker, CircuitBreakerConfig, calculate_
 use crate::config::{ApiMode, ModelConfig, RuntimeOverrides};
 use crate::types::{Message, Role, StreamEvent, ToolDefinition};
 use anyhow::{Result, bail};
+use parking_lot::Mutex;
 use reqwest::Response;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+const MAX_SHARED_HTTP_POOLS: usize = 16;
+const MAX_SHARED_CIRCUIT_BREAKERS: usize = 128;
+
+static SHARED_HTTP_CLIENTS: OnceLock<Mutex<HashMap<u64, reqwest::Client>>> = OnceLock::new();
+static SHARED_CIRCUIT_BREAKERS: OnceLock<Mutex<HashMap<String, Arc<CircuitBreaker>>>> =
+    OnceLock::new();
+
+fn shared_http_client(timeout_secs: u64) -> reqwest::Client {
+    let pool = SHARED_HTTP_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(existing) = pool.lock().get(&timeout_secs).cloned() {
+        return existing;
+    }
+
+    // Build outside the lock so concurrent first-time callers do not stall each other.
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs.saturating_add(30)))
+        .read_timeout(Duration::from_secs(timeout_secs))
+        .connect_timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(64)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .no_gzip()
+        .no_deflate()
+        .no_brotli()
+        .no_proxy()
+        .build()
+        .expect("failed to build http client");
+
+    let mut guard = pool.lock();
+    if let Some(existing) = guard.get(&timeout_secs).cloned() {
+        return existing;
+    }
+    if guard.len() < MAX_SHARED_HTTP_POOLS {
+        guard.insert(timeout_secs, built.clone());
+    }
+    built
+}
+
+fn circuit_breaker_key(base_url: &str, model_id: &str) -> String {
+    format!(
+        "{}|{}",
+        base_url.trim_end_matches('/').to_ascii_lowercase(),
+        model_id.to_ascii_lowercase()
+    )
+}
+
+fn shared_circuit_breaker(base_url: &str, model_id: &str) -> Arc<CircuitBreaker> {
+    let key = circuit_breaker_key(base_url, model_id);
+    let registry = SHARED_CIRCUIT_BREAKERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry.lock();
+    if let Some(existing) = guard.get(&key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() >= MAX_SHARED_CIRCUIT_BREAKERS {
+        // Prefer evicting an idle/closed entry so active tripped breakers stay effective.
+        let evict_key = guard
+            .iter()
+            .find(|(_, cb)| cb.failure_count() == 0)
+            .or_else(|| guard.iter().next())
+            .map(|(k, _)| k.clone());
+        if let Some(k) = evict_key {
+            guard.remove(&k);
+        }
+    }
+    let breaker = CircuitBreaker::new(CircuitBreakerConfig::default());
+    guard.insert(key, Arc::clone(&breaker));
+    breaker
+}
 
 /// Cache hints handed to the client so it can (a) emit cache telemetry for
 /// verification and (b) attach provider-specific cache markers
@@ -52,6 +123,7 @@ impl OpenAIClient {
         // the real key for bearer_auth.
         model.api_key = crate::config::resolve_env_value(&model.api_key);
         let http = Self::build_http_client(model.request_timeout_secs);
+        let circuit_breaker = shared_circuit_breaker(&model.base_url, &model.model_id);
         Self {
             http,
             model,
@@ -59,38 +131,31 @@ impl OpenAIClient {
                 temperature: None,
                 max_tokens: None,
             },
-            circuit_breaker: CircuitBreaker::new(CircuitBreakerConfig::default()),
+            circuit_breaker,
             fallback_client: fallback.map(Box::new),
         }
     }
 
-    /// Reconfigure model without destroying the HTTP connection pool.
+    /// Reconfigure model without destroying the shared HTTP connection pool.
     pub fn switch_model(&mut self, mut model: ModelConfig) {
         // Resolve `${VAR}` references here too (mirrors with_fallback) so a
         // model switched at runtime from an on-disk Config still gets the real key.
         model.api_key = crate::config::resolve_env_value(&model.api_key);
         let new_timeout = Duration::from_secs(model.request_timeout_secs);
         let old_timeout = Duration::from_secs(self.model.request_timeout_secs);
-        // Rebuild client only if timeout changed (affects connection pool settings)
         if new_timeout != old_timeout {
             self.http = Self::build_http_client(model.request_timeout_secs);
+        }
+        if circuit_breaker_key(&model.base_url, &model.model_id)
+            != circuit_breaker_key(&self.model.base_url, &self.model.model_id)
+        {
+            self.circuit_breaker = shared_circuit_breaker(&model.base_url, &model.model_id);
         }
         self.model = model;
     }
 
     fn build_http_client(timeout_secs: u64) -> reqwest::Client {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(timeout_secs.saturating_add(30)))
-            .read_timeout(Duration::from_secs(timeout_secs))
-            .connect_timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(32)
-            .tcp_keepalive(Duration::from_secs(30))
-            .no_gzip()
-            .no_deflate()
-            .no_brotli()
-            .no_proxy()
-            .build()
-            .expect("failed to build http client")
+        shared_http_client(timeout_secs)
     }
 
     pub fn set_temperature(&mut self, temp: f64) {
@@ -1461,5 +1526,43 @@ mod tests {
             assert!(calls.is_empty());
             handle.abort();
         }
+    }
+
+    #[test]
+    fn shared_circuit_breaker_and_http_pool_reuse_across_clients() {
+        let mut cfg_a = ModelConfig::default();
+        cfg_a.base_url = "https://shared-test-endpoint.invalid/v1/".to_string();
+        cfg_a.model_id = "shared-model-a".to_string();
+        cfg_a.request_timeout_secs = 45;
+
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.base_url = "https://shared-test-endpoint.invalid/v1".to_string();
+
+        let client_a = OpenAIClient::new(cfg_a);
+        let client_b = OpenAIClient::new(cfg_b);
+
+        assert!(
+            Arc::ptr_eq(&client_a.circuit_breaker, &client_b.circuit_breaker),
+            "clients targeting the same (base_url, model_id) must share circuit breaker state"
+        );
+
+        let mut cfg_other = ModelConfig::default();
+        cfg_other.base_url = "https://other-endpoint.invalid/v1".to_string();
+        cfg_other.model_id = "shared-model-b".to_string();
+        let mut client_c = OpenAIClient::new(cfg_other);
+        assert!(
+            !Arc::ptr_eq(&client_a.circuit_breaker, &client_c.circuit_breaker),
+            "different endpoints must have distinct circuit breakers"
+        );
+
+        // Switching model to cfg_a's endpoint adopts its shared circuit breaker.
+        let mut target = ModelConfig::default();
+        target.base_url = "https://shared-test-endpoint.invalid/v1".to_string();
+        target.model_id = "shared-model-a".to_string();
+        client_c.switch_model(target);
+        assert!(Arc::ptr_eq(
+            &client_a.circuit_breaker,
+            &client_c.circuit_breaker
+        ));
     }
 }

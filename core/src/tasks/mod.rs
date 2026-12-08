@@ -32,6 +32,8 @@ pub fn register_task_tools(
         permission_config,
         extra.approval_resolver.clone(),
         extra.run_event_emit.clone(),
+        extra.supervisor.clone(),
+        extra.cancel_token.clone(),
     )));
 }
 
@@ -319,6 +321,10 @@ impl Tool for TaskGetTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> anyhow::Result<String> {
         let id = args["id"]
             .as_str()
@@ -496,6 +502,8 @@ struct TaskExecuteTool {
     permission_config: PermissionConfig,
     approval_resolver: Option<ApprovalResolver>,
     run_event_emit: Option<crate::runtime::event::RunEventEmit>,
+    supervisor: Option<Arc<Mutex<crate::runtime::supervisor::ProcessSupervisor>>>,
+    cancel_token: Option<tokio_util::sync::CancellationToken>,
 }
 
 struct TaskExecutionGuard {
@@ -576,6 +584,8 @@ impl TaskExecuteTool {
         permission_config: PermissionConfig,
         approval_resolver: Option<ApprovalResolver>,
         run_event_emit: Option<crate::runtime::event::RunEventEmit>,
+        supervisor: Option<Arc<Mutex<crate::runtime::supervisor::ProcessSupervisor>>>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
     ) -> Self {
         Self {
             board,
@@ -583,6 +593,8 @@ impl TaskExecuteTool {
             permission_config,
             approval_resolver,
             run_event_emit,
+            supervisor,
+            cancel_token,
         }
     }
 }
@@ -614,6 +626,14 @@ impl Tool for TaskExecuteTool {
             },
             "required": ["id"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
+    fn cancel_grace_period(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_secs(2))
     }
 
     async fn execute(&self, args: Value) -> anyhow::Result<String> {
@@ -691,8 +711,16 @@ impl Tool for TaskExecuteTool {
         use crate::runtime::supervisor::ProcessSupervisor;
 
         let tool_registry = crate::tools::ToolRegistry::from_names(&custom_tools);
-        let supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
-        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let supervisor = self
+            .supervisor
+            .as_ref()
+            .map(ProcessSupervisor::spawn_child)
+            .unwrap_or_else(|| Arc::new(Mutex::new(ProcessSupervisor::new())));
+        let cancel_token = self
+            .cancel_token
+            .as_ref()
+            .map(tokio_util::sync::CancellationToken::child_token)
+            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
 
         let working_dir = args
             .get("_working_dir")
@@ -728,7 +756,7 @@ impl Tool for TaskExecuteTool {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         )
-        .with_supervisor(supervisor)
+        .with_owned_supervisor(supervisor)
         .with_cancel_token(cancel_token);
         if let Some(resolver) = self.approval_resolver.clone() {
             subagent = subagent.with_approval_resolver(resolver);

@@ -48,7 +48,7 @@ impl LoopPolicy {
         Self {
             compact: CompactMode::TrimToFit,
             recovery: false,
-            tool_mode: ToolExecutionMode::Sequential,
+            tool_mode: ToolExecutionMode::Parallel,
             ask_user: false,
             steering: false,
         }
@@ -162,6 +162,10 @@ pub fn apply_compact_with_output_budget(
             );
             let threshold =
                 (usable as f64 * context.compressor.auto_compact_threshold) as usize;
+            // O(1) fast path: when under threshold, skip compaction pipeline completely.
+            if context.current_token_count() < threshold {
+                return;
+            }
             let _ = context.trim_to_fit_with_budget(usable);
             if context.current_token_count() >= threshold {
                 let target = (usable as f64 * context.compressor.target_ratio) as usize;
@@ -821,7 +825,7 @@ mod tests {
         assert!(!nested.ask_user);
         assert!(!nested.steering);
         assert_eq!(nested.compact, CompactMode::TrimToFit);
-        assert_eq!(nested.tool_mode, ToolExecutionMode::Sequential);
+        assert_eq!(nested.tool_mode, ToolExecutionMode::Parallel);
         assert_eq!(nested.max_stream_attempts(), 3);
         assert!(nested.stream_idle_timeout().is_some());
         assert_eq!(nested.stream_idle_timeout(), Some(Duration::from_secs(90)));

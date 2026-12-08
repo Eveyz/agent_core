@@ -270,64 +270,15 @@ impl Run {
                 daemon.notify_session(session_id);
             }
 
-            // Consolidate memory in background (non-blocking, best-effort).
-            // Runs every 20 turns to amortize O(n²) cosine-similarity cost.
-            // Skipped in Stateless mode (no memory to consolidate).
-            // Clone the consolidator BEFORE acquiring the lock so the lock
-            // is held only briefly; the heavy CPU work runs lock-free.
+            // Schedule Brain-owned background memory maintenance (detached from
+            // Run::join_set so Run::cleanup_on_exit never aborts it before it starts).
             if let Some(ref mem) = self.brain.memory {
                 let completed_turn = mem.lock().record_completed_turn();
-                if self.brain.memory_mode() != crate::config::MemoryMode::Stateless
-                    && completed_turn % 20 == 0
-                {
-                    let mem = mem.clone();
-                    self.join_set.spawn(async move {
-                        let consolidator = {
-                            let guard = mem.lock();
-                            guard.consolidator_clone()
-                        }; // lock released here — consolidate() runs without it
-                        // Run O(n²) dedup on tokio's blocking thread pool
-                        // so it doesn't tie up an async worker for seconds.
-                        let result =
-                            tokio::task::spawn_blocking(move || consolidator.consolidate())
-                                .await
-                                .unwrap_or_else(|e| {
-                                    Err(anyhow::anyhow!("consolidation panicked: {e}"))
-                                });
-                        if let Ok(report) = result {
-                            if report.deduped_recall > 0 || report.deduped_archival > 0 {
-                                tracing::info!(
-                                    deduped_recall = report.deduped_recall,
-                                    deduped_archival = report.deduped_archival,
-                                    "memory consolidated"
-                                );
-                            }
-                        }
-                    });
-                }
-
-                // Lifecycle: prune cold recall + promote to archival every 40 turns.
-                if self.brain.memory_mode() != crate::config::MemoryMode::Stateless
-                    && completed_turn % 40 == 0
-                {
-                    let mem = mem.clone();
-                    self.join_set.spawn(async move {
-                        let result = tokio::task::spawn_blocking(move || {
-                            let guard = mem.lock();
-                            guard.run_lifecycle()
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(anyhow::anyhow!("lifecycle panicked: {e}")));
-                        if let Ok(report) = result {
-                            if report.pruned > 0 || report.promoted > 0 {
-                                tracing::info!(
-                                    pruned = report.pruned,
-                                    promoted = report.promoted,
-                                    "memory lifecycle completed"
-                                );
-                            }
-                        }
-                    });
+                let run_consolidate = completed_turn % 20 == 0;
+                let run_lifecycle = completed_turn % 40 == 0;
+                if run_consolidate || run_lifecycle {
+                    self.brain
+                        .schedule_memory_maintenance(run_consolidate, run_lifecycle);
                 }
             }
 
@@ -439,7 +390,8 @@ impl Run {
                 self.prompt_id.clone(),
                 Some(self.id.clone()),
                 self.working_dir.clone(),
-            );
+            )
+            .with_agent_mode(self.mode);
             orchestrator
                 .execute_tools(&tool_calls, &move |ev, parent_call_id: &str| {
                     if let Some(run_ev) = RunEvent::from_agent_event(&run_id, ev) {
@@ -512,6 +464,10 @@ impl Run {
             if !is_error && !aborted {
                 self.file_ledger
                     .observe_tool(&call.function.name, &call.function.arguments);
+                self.record_session_artifact_if_applicable(
+                    &call.function.name,
+                    &call.function.arguments,
+                );
                 if self.required_tool.as_deref() == Some(call.function.name.as_str()) {
                     required_tool_succeeded = true;
                 }
@@ -882,8 +838,12 @@ impl Run {
             return;
         }
 
-        let transcript_clone = self.full_transcript.clone();
-        *self.context_snapshot.write() = transcript_clone.clone();
+        let transcript_arc = self.full_transcript.clone();
+        let source_prefix_sha256 = self.transcript_hasher.finalize_hex();
+        *self.context_snapshot.write() = super::TranscriptSnapshot {
+            messages: transcript_arc.clone(),
+            prefix_sha256: source_prefix_sha256.clone(),
+        };
         *self.usage_snapshot.write() = self.context.usage_snapshot();
         let model_window_clone = self.context.raw_messages().to_vec();
         *self.model_window_snapshot.write() = model_window_clone.clone();
@@ -896,11 +856,21 @@ impl Run {
             .session_manager
             .clone()
             .zip(self.session_id.clone())
-            .map(|(sm, sid)| (sm, sid, self.client.model.model_id.clone()));
+            .map(|(sm, sid)| {
+                (
+                    sm,
+                    sid,
+                    self.prompt_id.clone(),
+                    self.client.model.model_id.clone(),
+                )
+            });
 
-        // Consolidate file snapshot + SQLite model-window checkpoint into a
-        // SINGLE blocking task & single lock acquisition so they never contend
-        // on `session_snapshot_lock` or spawn duplicate pool tasks every turn.
+        // Persist mid-turn progress in a single atomic O(delta) SQLite WAL
+        // transaction (`save_live_model_window_checkpoint_arc`) whenever a
+        // SessionManager is attached — eliminating O(N) full-file `messages.json`
+        // rewrites, SSD write amplification, and filesystem mtime races.
+        // Fall back to the legacy file snapshot only when no SQLite session row
+        // exists yet (e.g. ephemeral tests without a SessionManager).
         self.join_set.spawn(async move {
             let write_result = tokio::task::spawn_blocking(move || {
                 let _guard = snapshot_lock
@@ -909,24 +879,46 @@ impl Run {
                 if gen_arc.load(Ordering::Relaxed) != generation {
                     return;
                 }
-                if let Some(ref path) = snapshot_path {
-                    if let Err(e) =
-                        write_snapshot_file_locked(path, &transcript_clone, generation, &gen_arc)
-                    {
-                        tracing::warn!(error = %e, "failed to write session snapshot");
+                if let Some((session_manager, session_id, prompt_id, model_id)) = checkpoint_target
+                {
+                    match session_manager.save_live_model_window_checkpoint_arc(
+                        &session_id,
+                        prompt_id.as_deref(),
+                        &model_id,
+                        &transcript_arc,
+                        &model_window_clone,
+                        Some(&source_prefix_sha256),
+                    ) {
+                        Ok(()) => return,
+                        Err(e) => {
+                            tracing::debug!(
+                                error = %e,
+                                session_id = %session_id,
+                                "live SQLite checkpoint skipped; falling back to snapshot file"
+                            );
+                            if let Err(ce) = session_manager.save_model_window_checkpoint_with_hash(
+                                &session_id,
+                                &model_id,
+                                transcript_arc.len(),
+                                &source_prefix_sha256,
+                                &model_window_clone,
+                            ) {
+                                tracing::warn!(
+                                    error = %ce,
+                                    "failed to persist model-window checkpoint"
+                                );
+                            }
+                        }
                     }
                 }
                 if gen_arc.load(Ordering::Relaxed) != generation {
                     return;
                 }
-                if let Some((session_manager, session_id, model_id)) = checkpoint_target {
-                    if let Err(e) = session_manager.save_model_window_checkpoint(
-                        &session_id,
-                        &model_id,
-                        &transcript_clone,
-                        &model_window_clone,
-                    ) {
-                        tracing::warn!(error = %e, "failed to persist model-window checkpoint");
+                if let Some(ref path) = snapshot_path {
+                    if let Err(e) =
+                        write_snapshot_file_locked(path, &transcript_arc, generation, &gen_arc)
+                    {
+                        tracing::warn!(error = %e, "failed to write session snapshot");
                     }
                 }
             })
@@ -937,11 +929,81 @@ impl Run {
             }
         });
     }
+
+    /// Index newly written/edited session artifacts (planning docs, media, or
+    /// files under `~/.agverse/sessions/<sid>/`) into `session_artifacts` so
+    /// UI tabs (`Plan`, `Walkthrough`, `Overview → Artifacts`) read exact
+    /// resolved paths without fragile frontend string matching.
+    fn record_session_artifact_if_applicable(&self, tool_name: &str, args_json: &str) {
+        if !matches!(tool_name, "write_file" | "write_to_file" | "edit" | "edit_file") {
+            return;
+        }
+        let (Some(sm), Some(sid)) = (self.session_manager.as_ref(), self.session_id.as_deref())
+        else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) else {
+            return;
+        };
+        let Some(raw_path) = val
+            .get("path")
+            .or_else(|| val.get("file_path"))
+            .or_else(|| val.get("TargetFile"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let resolved = crate::paths::resolve_tool_path(
+            raw_path,
+            Some(sid),
+            self.prompt_id.as_deref(),
+            self.working_dir.as_deref(),
+        );
+        if !crate::session::is_trackable_session_artifact(raw_path, &resolved, sid) {
+            return;
+        }
+        let Ok(meta) = std::fs::metadata(&resolved) else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+        let name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_path)
+            .to_string();
+        let relative_path = if crate::paths::is_planning_artifact_filename(raw_path) {
+            name.clone()
+        } else if let Some(ref wd) = self.working_dir {
+            resolved
+                .strip_prefix(wd)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| raw_path.to_string())
+        } else {
+            raw_path.to_string()
+        };
+        let size_bytes = meta.len();
+        let sm = sm.clone();
+        let sid_owned = sid.to_string();
+        let pid_owned = self.prompt_id.clone();
+        let tool_owned = tool_name.to_string();
+        let _ = sm.upsert_artifact(
+            &sid_owned,
+            pid_owned.as_deref(),
+            &name,
+            &resolved,
+            &relative_path,
+            &tool_owned,
+            size_bytes,
+        );
+    }
 }
 
 fn write_snapshot_file_locked(
     path: &std::path::Path,
-    messages: &[Message],
+    messages: &[std::sync::Arc<Message>],
     generation: u64,
     current_generation: &std::sync::atomic::AtomicU64,
 ) -> std::io::Result<()> {
@@ -953,7 +1015,7 @@ fn write_snapshot_file_locked(
     let write_res = (|| -> std::io::Result<()> {
         let file = std::fs::File::create(&tmp_path)?;
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-        crate::session::write_snapshot_messages(&mut writer, messages)?;
+        crate::session::write_snapshot_arc_messages(&mut writer, messages)?;
         writer.flush()?;
         Ok(())
     })();
@@ -988,7 +1050,9 @@ fn write_snapshot_if_current(
     if current_generation.load(Ordering::Relaxed) != generation {
         return Ok(());
     }
-    write_snapshot_file_locked(path, messages, generation, current_generation)
+    let arc_msgs: Vec<std::sync::Arc<Message>> =
+        messages.iter().cloned().map(std::sync::Arc::new).collect();
+    write_snapshot_file_locked(path, &arc_msgs, generation, current_generation)
 }
 
 #[cfg(test)]

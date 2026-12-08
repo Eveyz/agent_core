@@ -255,6 +255,10 @@ mod tests {
         }
         let mut config: Config = serde_json::from_value(serde_json::json!({
             "default_model": "test/mock",
+            "memory": {
+                "mode": "stateless",
+                "embedding_enabled": false
+            },
             "providers": {
                 "test": {
                     "name": "test",

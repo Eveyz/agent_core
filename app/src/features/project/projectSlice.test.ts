@@ -77,4 +77,27 @@ describe('projectSlice session activity', () => {
     expect(findProjectIdForSession(sessions, 's2')).toBe('projB');
     expect(findProjectIdForSession(sessions, 'missing')).toBeNull();
   });
+
+  it('selectActiveSessionMeta resolves isolated session metadata', async () => {
+    const { selectActiveSessionMeta } = await loadModules();
+    const isolated: SessionMeta = {
+      ...makeSession('iso-1', '2026-01-02T10:00:00Z'),
+      cwd: '/Users/dev/.agverse/worktrees/iso-1/workspace',
+      workspace_mode: 'isolated',
+      isolation_kind: 'git_worktree',
+      worktree_branch: 'chat/iso-1',
+    };
+    const found = selectActiveSessionMeta({
+      project: {
+        projects: [],
+        sessions: { projA: [isolated] },
+        activeProjectId: 'projA',
+        activeSessionId: 'iso-1',
+        loading: false,
+        error: null,
+      },
+    });
+    expect(found?.workspace_mode).toBe('isolated');
+    expect(found?.worktree_branch).toBe('chat/iso-1');
+  });
 });

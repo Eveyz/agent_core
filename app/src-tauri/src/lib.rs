@@ -960,20 +960,28 @@ async fn btw_query(
 
 /// Replay events from a Run's persisted log that the frontend missed (resync).
 /// Returns envelopes with seq > from_seq, serialized as JSON strings.
+/// Checks the live Run's hot in-memory ring buffer first (zero disk I/O), and
+/// falls back to streaming JSONL replay off the RunManager lock & async worker.
 #[tauri::command]
 async fn replay_since(
     state: State<'_, AppState>,
     run_id: String,
     from_seq: u64,
 ) -> Result<Vec<String>, String> {
-    let manager = state.run_manager.lock().await;
-    let envelopes = manager
-        .replay_since(&run_id, from_seq)
-        .map_err(|e| e.to_string())?;
-    Ok(envelopes
-        .into_iter()
-        .map(|env| serde_json::to_string(&env).unwrap_or_default())
-        .collect())
+    let hot = {
+        let manager = state.run_manager.lock().await;
+        manager.try_replay_recent_raw(&run_id, from_seq).await
+    };
+    if let Some(lines) = hot {
+        return Ok(lines);
+    }
+    let path = agent_core::paths::get_runs_dir().join(format!("{run_id}.jsonl"));
+    tokio::task::spawn_blocking(move || {
+        agent_core::runtime::EventLog::replay_raw_lines_since(&path, from_seq)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("replay_since task failed: {e}"))?
 }
 
 /// Cancel a running Run. Kills all child processes and aborts all tasks.
@@ -1755,11 +1763,16 @@ async fn get_mode(state: State<'_, AppState>) -> Result<String, String> {
 async fn create_session(
     state: State<'_, AppState>,
     project_id: String,
+    workspace_mode: Option<String>,
 ) -> Result<agent_core::SessionMeta, String> {
     let model = {
         let manager = state.run_manager.lock().await;
         manager.brain().current_model_name().to_string()
     };
+    let requested_mode = workspace_mode
+        .as_deref()
+        .map(agent_core::SessionWorkspaceMode::parse)
+        .unwrap_or(agent_core::SessionWorkspaceMode::Direct);
     let pm = state.project_manager.clone();
     let sm = state.session_manager.clone();
     tokio::task::spawn_blocking(move || {
@@ -1771,23 +1784,78 @@ async fn create_session(
                 .ok_or_else(|| "Project not found".to_string())?
         };
         let session_id = uuid::Uuid::new_v4().to_string();
-        let cwd = if project_id == "__adhoc_chat__" {
-            let session_cwd = agent_core::paths::session_dir(&session_id);
-            std::fs::create_dir_all(&session_cwd)
-                .map_err(|e| format!("Failed to create session directory: {e}"))?;
-            session_cwd.to_string_lossy().to_string()
-        } else {
-            project.path.clone()
-        };
-        let _ = sm
-            .save_with_project(
-                Some(&session_id),
-                &messages,
-                &cwd,
-                &model,
-                Some(&project_id),
-            )
-            .map_err(|e| e.to_string())?;
+        let (cwd, effective_mode, isolation_kind, branch, base_commit, source_project_path) =
+            if project_id == "__adhoc_chat__" {
+                let session_cwd = agent_core::paths::session_dir(&session_id);
+                std::fs::create_dir_all(&session_cwd)
+                    .map_err(|e| format!("Failed to create session directory: {e}"))?;
+                (
+                    session_cwd.to_string_lossy().to_string(),
+                    agent_core::SessionWorkspaceMode::Direct,
+                    agent_core::IsolationKind::None,
+                    None,
+                    None,
+                    None,
+                )
+            } else if requested_mode == agent_core::SessionWorkspaceMode::Isolated {
+                let meta_dir = agent_core::paths::session_worktree_meta_dir(&session_id);
+                let ws_dir = agent_core::paths::session_worktree_dir(&session_id);
+                let prov = agent_core::workspace_isolation::provision_isolated_workspace(
+                    std::path::Path::new(&project.path),
+                    &meta_dir,
+                    &ws_dir,
+                    "chat",
+                    &session_id,
+                )
+                .map_err(|e| format!("Failed to create isolated workspace: {e}"))?;
+                (
+                    prov.workspace_dir.to_string_lossy().to_string(),
+                    agent_core::SessionWorkspaceMode::Isolated,
+                    prov.isolation_kind,
+                    prov.branch,
+                    prov.base_commit,
+                    Some(project.path.clone()),
+                )
+            } else {
+                (
+                    project.path.clone(),
+                    agent_core::SessionWorkspaceMode::Direct,
+                    agent_core::IsolationKind::None,
+                    None,
+                    None,
+                    Some(project.path.clone()),
+                )
+            };
+
+        if let Err(err) = sm.save_with_project(
+            Some(&session_id),
+            &messages,
+            &cwd,
+            &model,
+            Some(&project_id),
+        ) {
+            if effective_mode == agent_core::SessionWorkspaceMode::Isolated {
+                let meta_dir = agent_core::paths::session_worktree_meta_dir(&session_id);
+                agent_core::workspace_isolation::cleanup_isolated_workspace(
+                    isolation_kind,
+                    source_project_path.as_deref(),
+                    std::path::Path::new(&cwd),
+                    &meta_dir,
+                    branch.as_deref(),
+                    &session_id,
+                );
+            }
+            return Err(err.to_string());
+        }
+
+        let _ = sm.set_workspace_isolation(
+            &session_id,
+            effective_mode,
+            isolation_kind,
+            branch.as_deref(),
+            base_commit.as_deref(),
+            source_project_path.as_deref(),
+        );
         let _ = sm.rename(&session_id, "New Session");
         let meta = sm
             .get_meta(&session_id)
@@ -1800,12 +1868,100 @@ async fn create_session(
 }
 
 #[tauri::command]
+async fn list_session_artifacts(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<agent_core::SessionArtifact>, String> {
+    let sm = state.session_manager.clone();
+    tokio::task::spawn_blocking(move || sm.list_artifacts(&session_id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("list_session_artifacts task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn read_session_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> Result<String, String> {
+    let sm = state.session_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        let resolved = sm
+            .resolve_session_file_path(&session_id, &path)
+            .map_err(|e| e.to_string())?;
+        std::fs::read_to_string(&resolved)
+            .map_err(|e| format!("Failed to read file '{}': {e}", resolved.display()))
+    })
+    .await
+    .map_err(|e| format!("read_session_file task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_session_workspace_changes(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<agent_core::WorkspaceDiffEntry>, String> {
+    let sm = state.session_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        sm.get_workspace_changes(&session_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("get_session_workspace_changes task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_session_changes_back(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<agent_core::ApplyBackReport, String> {
+    let sm_lookup = state.session_manager.clone();
+    let sid_lookup = session_id.clone();
+    let source_root = tokio::task::spawn_blocking(move || {
+        sm_lookup
+            .get_meta(&sid_lookup)
+            .map_err(|e| e.to_string())
+            .map(|opt| opt.map(|m| m.source_project_path).unwrap_or_default())
+    })
+    .await
+    .map_err(|e| format!("apply_session_changes_back lookup failed: {e}"))??;
+
+    // Acquire an exclusive workspace lease on the target project directory so
+    // Apply Back never races with a Direct chat or Channel writing to it.
+    let cancel = agent_core::CancellationToken::new();
+    let _lease = if !source_root.trim().is_empty() && std::path::Path::new(&source_root).is_dir() {
+        Some(
+            state
+                .channel_workspace_leases
+                .acquire(
+                    std::path::Path::new(&source_root),
+                    agent_core::WorkspaceAccess::Write,
+                    &cancel,
+                )
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
+
+    let sm = state.session_manager.clone();
+    tokio::task::spawn_blocking(move || {
+        sm.apply_workspace_changes_back(&session_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("apply_session_changes_back task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn delete_session(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
-    {
+    let memory = {
         let manager = state.run_manager.lock().await;
         manager.todo_store().remove_session(&session_id);
         manager.brain().clear_skill_session(&session_id);
-    }
+        manager.brain().memory().cloned()
+    };
     let authoring = state.workflow_authoring.clone();
     let cleanup_session_id = session_id.clone();
     tokio::task::spawn_blocking(move || {
@@ -1816,9 +1972,19 @@ async fn delete_session(state: State<'_, AppState>, session_id: String) -> Resul
     .await
     .map_err(|error| format!("workflow cleanup task failed: {error}"))??;
     let sm = state.session_manager.clone();
-    tokio::task::spawn_blocking(move || sm.delete(&session_id).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| format!("delete_session task failed: {e}"))?
+    tokio::task::spawn_blocking(move || {
+        let (deleted, evicted_recall_ids) = sm
+            .delete_returning_recall_ids(&session_id)
+            .map_err(|e| e.to_string())?;
+        if !evicted_recall_ids.is_empty() {
+            if let Some(mem) = memory {
+                mem.lock().evict_ids(&evicted_recall_ids);
+            }
+        }
+        Ok(deleted)
+    })
+    .await
+    .map_err(|e| format!("delete_session task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2139,14 +2305,166 @@ async fn maintain_agverse_md() -> Result<agent_core::memory::agverse_md::Maintai
 }
 
 #[tauri::command]
+async fn reorganize_agverse_md(
+    state: State<'_, AppState>,
+) -> Result<agent_core::memory::reflection::ReorganizeReport, String> {
+    let model_config = {
+        let manager = state.run_manager.lock().await;
+        let config = manager.config();
+        let preferred = manager
+            .reflection_effective_model()
+            .and_then(|key| config.get_model(key).cloned());
+        preferred
+            .or_else(|| config.default_model().ok().cloned())
+            .ok_or_else(|| "No model configured for AI Reorganize.".to_string())?
+    };
+    let client = agent_core::client::OpenAIClient::new(model_config);
+    let path = agent_core::paths::get_global_agverse_md_path();
+    let storage = state.storage.clone();
+    agent_core::memory::reflection::reorganize_agverse_md(&client, storage, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_previous_agverse_md() -> Result<String, String> {
+    let path = agent_core::paths::get_global_agverse_md_path();
+    tokio::task::spawn_blocking(move || {
+        agent_core::memory::agverse_md::restore_agverse_backup(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("restore agverse backup task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn has_agverse_md_backup() -> Result<bool, String> {
+    let path = agent_core::paths::get_global_agverse_md_path();
+    Ok(agent_core::memory::agverse_md::has_agverse_backup(&path))
+}
+
+#[tauri::command]
 async fn get_reflection_status(
     state: State<'_, AppState>,
 ) -> Result<agent_core::memory::reflection::ReflectionStatus, String> {
-    let mut status = agent_core::memory::reflection::reflection_status(state.storage.clone())
-        .map_err(|e| e.to_string())?;
+    let storage = state.storage.clone();
+    let mut status = tokio::task::spawn_blocking(move || {
+        agent_core::memory::reflection::reflection_status(storage)
+    })
+    .await
+    .map_err(|e| format!("reflection status task failed: {e}"))?
+    .map_err(|e| e.to_string())?;
     let manager = state.run_manager.lock().await;
     status.enabled = manager.has_reflection_daemon();
+    status.configured_enabled = manager.reflection_configured_enabled();
+    status.effective_model = manager
+        .reflection_effective_model()
+        .unwrap_or_default()
+        .to_string();
+    status.config_error = manager
+        .reflection_config_error()
+        .unwrap_or_default()
+        .to_string();
     Ok(status)
+}
+
+#[tauri::command]
+async fn trigger_reflection_now(
+    state: State<'_, AppState>,
+    max_batches: Option<usize>,
+) -> Result<agent_core::memory::reflection::FlushReport, String> {
+    let daemon = {
+        let manager = state.run_manager.lock().await;
+        if let Some(err) = manager.reflection_config_error() {
+            return Err(err.to_string());
+        }
+        manager.reflection_daemon()
+    };
+    let Some(daemon) = daemon else {
+        return Err("Background reflection is currently disabled.".to_string());
+    };
+    daemon
+        .flush_now(max_batches.unwrap_or(5))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn skip_reflection_backlog(state: State<'_, AppState>) -> Result<usize, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        agent_core::memory::reflection::skip_reflection_backlog(storage).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("skip backlog task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_memory_changes(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<agent_core::memory::reflection::MemoryChangeEntry>, String> {
+    let storage = state.storage.clone();
+    let cap = limit.unwrap_or(30);
+    tokio::task::spawn_blocking(move || {
+        agent_core::memory::reflection::list_memory_changes(storage, cap).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("memory changes task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn undo_memory_change(state: State<'_, AppState>, change_id: String) -> Result<bool, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        agent_core::memory::reflection::undo_memory_change(storage, &change_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("undo memory change task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn resolve_pinned_conflict(
+    state: State<'_, AppState>,
+    change_id: String,
+    apply_new: bool,
+) -> Result<bool, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        agent_core::memory::reflection::resolve_pinned_conflict(storage, &change_id, apply_new)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("resolve pinned conflict task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn list_durable_facts(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<agent_core::memory::reflection::DurableFactEntry>, String> {
+    let storage = state.storage.clone();
+    let cap = limit.unwrap_or(100);
+    tokio::task::spawn_blocking(move || {
+        agent_core::memory::reflection::list_durable_facts(storage, cap).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("list durable facts task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn toggle_fact_pin(
+    state: State<'_, AppState>,
+    fact_id: String,
+    pinned: bool,
+) -> Result<bool, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        agent_core::memory::reflection::set_fact_pinned(storage, &fact_id, pinned)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("toggle fact pin task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -3042,16 +3360,22 @@ pub fn run() {
                 agent_core::ProjectManager::new(storage.clone())
             ));
 
-            // Seed the default container project and migrate legacy sessions
+            // Seed the default container project and migrate legacy sessions.
+            // Use `~/.agverse/sessions` as the canonical path for `__adhoc_chat__`
+            // (never startup `current_dir()`, which could point to `/` or a repo).
             {
                 let db = storage.conn();
                 let now = chrono::Utc::now().to_rfc3339();
-                let path = std::env::current_dir()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| ".".to_string());
+                let sessions_root = agent_core::paths::get_agverse_dir().join("sessions");
+                let _ = std::fs::create_dir_all(&sessions_root);
+                let path = sessions_root.to_string_lossy().to_string();
                 let _ = db.execute(
                     "INSERT OR IGNORE INTO projects (id, name, path, created_at, updated_at) VALUES ('__adhoc_chat__', 'Default', ?1, ?2, ?2)",
                     agent_core::rusqlite::params![&path, &now],
+                );
+                let _ = db.execute(
+                    "UPDATE projects SET path = ?1 WHERE id = '__adhoc_chat__' AND path != ?1",
+                    agent_core::rusqlite::params![&path],
                 );
                 let _ = db.execute(
                     "UPDATE sessions SET project_id = '__adhoc_chat__' WHERE project_id IS NULL OR project_id = ''",
@@ -3097,9 +3421,15 @@ pub fn run() {
                 agent_core::SessionManager::new(storage.clone())
             );
 
+            // Shared workspace lease manager protecting concurrent Direct chats
+            // and Channels targeting the same canonical project directory.
+            let workspace_leases = agent_core::WorkspaceLeaseManager::new();
+
             // Build the RunManager — prompt lifecycle is owned here so CLI and
             // Tauri share the same prompts-table source of truth.
-            let run_manager = RunManager::new(brain).with_session_manager(session_manager.clone());
+            let run_manager = RunManager::new(brain)
+                .with_session_manager(session_manager.clone())
+                .with_workspace_leases(workspace_leases.clone());
 
             // ── MCP: connect to configured servers and register tools ─
             // Tool definitions live in a parking_lot RwLock so the
@@ -3304,7 +3634,7 @@ pub fn run() {
                 agent_dispatcher: agent_dispatcher.clone(),
                 active_agent_runs,
                 channel_room,
-                channel_workspace_leases: agent_core::WorkspaceLeaseManager::new(),
+                channel_workspace_leases: workspace_leases,
                 agent_conversation_runtime,
                 workflow_runtime: workflow_runtime.clone(),
                 workflow_authoring,
@@ -3400,6 +3730,8 @@ pub fn run() {
             list_directory, search_files,
             get_config, save_config, switch_model, get_context_usage, compact_session_context, set_mode, get_mode,
             create_session, delete_session, rename_session,
+            list_session_artifacts, read_session_file,
+            get_session_workspace_changes, apply_session_changes_back,
             retry_session_from_prompt, resume_session,
             list_projects, create_project, create_new_project, get_documents_dir, get_default_project_path,
             set_project_pinned, set_session_pinned,
@@ -3407,7 +3739,10 @@ pub fn run() {
             resolve_page_image,
             list_git_branches, switch_git_branch, get_project_sessions,
             get_agverse_md, clear_agverse_pending_notes, promote_agverse_pending_notes,
-            maintain_agverse_md, get_reflection_status, read_file, read_attachment_data_url, get_skills, invalidate_skills_cache,
+            maintain_agverse_md, reorganize_agverse_md, restore_previous_agverse_md, has_agverse_md_backup,
+            get_reflection_status, trigger_reflection_now, skip_reflection_backlog,
+            get_memory_changes, undo_memory_change, resolve_pinned_conflict, list_durable_facts, toggle_fact_pin,
+            read_file, read_attachment_data_url, get_skills, invalidate_skills_cache,
             list_cronjobs, create_cronjob, update_cronjob, delete_cronjob, toggle_cronjob,
             channel_commands::list_available_tools,
             channel_commands::create_agent, channel_commands::list_agents, channel_commands::get_agent,

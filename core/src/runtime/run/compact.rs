@@ -557,6 +557,9 @@ impl Run {
         tokens_before: usize,
         tokens_after: usize,
     ) {
+        // Compaction resets the cached prefix anyway; promote any mid-Run Core
+        // Memory updates into the fresh Stable prefix on the next turn.
+        self.baseline_core_memory = None;
         // Publish the new snapshot before the event. The frontend refreshes
         // usage as soon as it receives ContextCompacted.
         self.refresh_usage_snapshot_only();
@@ -580,6 +583,7 @@ impl Run {
         let model_id = self.client.model.model_id.clone();
         let prompt_id = self.prompt_id.clone();
         let full_transcript = self.full_transcript.clone();
+        let source_prefix_sha256 = self.transcript_hasher.finalize_hex();
         let model_window = self.context.raw_messages().to_vec();
         // Invalidate queued snapshot writers before taking the shared lock.
         // A writer already holding the lock completes first; this commit then
@@ -591,12 +595,13 @@ impl Run {
             let _guard = snapshot_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            session_manager.save_live_model_window_checkpoint(
+            session_manager.save_live_model_window_checkpoint_arc(
                 &session_id,
                 prompt_id.as_deref(),
                 &model_id,
                 &full_transcript,
                 &model_window,
+                Some(&source_prefix_sha256),
             )
         })
         .await

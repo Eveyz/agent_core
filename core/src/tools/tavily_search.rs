@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Tool;
@@ -10,22 +11,40 @@ use super::Tool;
 const TAVILY_CACHE_TTL: Duration = Duration::from_secs(60);
 const TAVILY_CACHE_MAX_ENTRIES: usize = 64;
 
+static SHARED_TAVILY_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_TAVILY_CACHE: OnceLock<Arc<Mutex<HashMap<String, (String, Instant)>>>> =
+    OnceLock::new();
+
+fn shared_tavily_client() -> reqwest::Client {
+    SHARED_TAVILY_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(15))
+                .build()
+                .expect("failed to build tavily http client")
+        })
+        .clone()
+}
+
+fn shared_tavily_cache() -> Arc<Mutex<HashMap<String, (String, Instant)>>> {
+    SHARED_TAVILY_CACHE
+        .get_or_init(|| Arc::new(Mutex::new(HashMap::new())))
+        .clone()
+}
+
 pub struct TavilySearchTool {
     api_key: String,
     client: reqwest::Client,
-    cache: Mutex<HashMap<String, (String, Instant)>>,
+    cache: Arc<Mutex<HashMap<String, (String, Instant)>>>,
 }
 
 impl TavilySearchTool {
     pub fn new(api_key: String) -> Self {
         Self {
             api_key,
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .timeout(Duration::from_secs(15))
-                .build()
-                .expect("failed to build tavily http client"),
-            cache: Mutex::new(HashMap::new()),
+            client: shared_tavily_client(),
+            cache: shared_tavily_cache(),
         }
     }
 
@@ -82,6 +101,10 @@ Use this whenever you need to find up-to-date information on the internet."
             },
             "required": ["query"]
         })
+    }
+
+    fn has_static_schema(&self) -> bool {
+        true
     }
 
     async fn execute(&self, args: Value) -> Result<String> {

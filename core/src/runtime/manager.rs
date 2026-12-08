@@ -15,7 +15,7 @@
 
 use anyhow::{Context, Result};
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -33,7 +33,7 @@ use crate::runtime::event::{Envelope, RunEvent, RunId};
 use crate::runtime::event_log::EventLog;
 use crate::runtime::input::{ClarificationAnswers, InputResolver};
 use crate::runtime::intent::UserIntent;
-use crate::runtime::run::{Run, ScopedToolFactory, default_runs_dir};
+use crate::runtime::run::{Run, ScopedToolFactory, TranscriptSnapshot, default_runs_dir};
 use crate::runtime::state::RunState;
 use crate::runtime::steering::{SteerAcceptError, SteeringController};
 use crate::runtime::supervisor::ProcessSupervisor;
@@ -51,6 +51,10 @@ const FINISHED_RUN_RETENTION: std::time::Duration = std::time::Duration::from_se
 
 /// Hard cap on retained finished RunHandles so long-lived processes bound memory.
 const MAX_RETAINED_FINISHED_RUNS: usize = 32;
+
+/// Number of recent serialized envelopes kept per active Run for lock-free/zero-I/O
+/// hot frontend `replay_since` resync on broadcast lag.
+const RECENT_EVENTS_RING_CAPACITY: usize = 512;
 
 /// Minimum interval between automatic run-log retention sweeps (10 minutes).
 #[cfg(not(test))]
@@ -75,6 +79,8 @@ fn maybe_schedule_run_log_prune() {
             return;
         }
         let dir = crate::paths::get_runs_dir();
+        let spills_dir = crate::paths::global_tool_spills_dir();
+        let subagents_dir = crate::paths::subagents_dir();
         tokio::task::spawn_blocking(move || {
             let removed = EventLog::prune_old_logs(
                 &dir,
@@ -83,6 +89,32 @@ fn maybe_schedule_run_log_prune() {
             );
             if removed > 0 {
                 tracing::info!(removed, path = %dir.display(), "pruned old run logs");
+            }
+            let spills_removed = EventLog::prune_old_files_by_suffix(
+                &spills_dir,
+                &[".txt"],
+                200,
+                100 * 1024 * 1024,
+            );
+            if spills_removed > 0 {
+                tracing::info!(
+                    removed = spills_removed,
+                    path = %spills_dir.display(),
+                    "pruned old global tool spills"
+                );
+            }
+            let transcripts_removed = EventLog::prune_old_files_by_suffix(
+                &subagents_dir,
+                &[".transcript.json"],
+                300,
+                150 * 1024 * 1024,
+            );
+            if transcripts_removed > 0 {
+                tracing::info!(
+                    removed = transcripts_removed,
+                    path = %subagents_dir.display(),
+                    "pruned old subagent transcripts"
+                );
             }
         });
     }
@@ -165,12 +197,15 @@ pub struct RunHandle {
     /// Wakeable mailbox used to interrupt a turn without ending the Run.
     pub(crate) steering: SteeringController,
     /// Shared context snapshot (refreshed by the Run at turn boundaries).
-    context_snapshot: Arc<RwLock<Vec<Message>>>,
+    context_snapshot: Arc<RwLock<TranscriptSnapshot>>,
     /// Shared context usage breakdown (refreshed with context_snapshot).
     usage_snapshot: Arc<RwLock<ContextUsageSnapshot>>,
     /// Compactable conversation window, distinct from the canonical transcript.
     #[allow(dead_code)] // retained by the handle; queried by regression tests
     model_window_snapshot: Arc<RwLock<Vec<Message>>>,
+    /// Hot ring buffer of the most recent serialized `(seq, json_line)` envelopes
+    /// for instant O(k) resync on broadcast lag without touching disk.
+    recent_events: Arc<RwLock<VecDeque<(u64, String)>>>,
 }
 
 impl RunHandle {
@@ -205,7 +240,12 @@ impl RunHandle {
     /// Refreshed at turn boundaries; may be slightly stale during a turn.
     /// Used by side-channel `/btw` queries that must not touch the main Run.
     pub fn context_snapshot(&self) -> Vec<Message> {
-        self.context_snapshot.read().clone()
+        self.context_snapshot
+            .read()
+            .messages
+            .iter()
+            .map(|m| (**m).clone())
+            .collect()
     }
 
     /// Best-effort read-only context usage breakdown.
@@ -234,6 +274,9 @@ pub struct RunManager {
     /// Optional session store. When set, create_run allocates a canonical
     /// prompt row and terminal events persist the transcript against it.
     session_manager: Option<Arc<SessionManager>>,
+    /// Optional shared workspace lease manager protecting concurrent Direct
+    /// chats targeting the same project root.
+    workspace_leases: Option<crate::channel::WorkspaceLeaseManager>,
     /// Most recently finished Run ID, used by DiffObserver when reflector is enabled.
     last_completed_run_id: Arc<parking_lot::Mutex<Option<RunId>>>,
 }
@@ -245,6 +288,7 @@ impl RunManager {
             brain: Arc::new(brain),
             runs: Mutex::new(HashMap::new()),
             session_manager: None,
+            workspace_leases: None,
             last_completed_run_id: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
@@ -253,6 +297,17 @@ impl RunManager {
     /// (Tauri, CLI, and eval all see the same prompt_id source of truth).
     pub fn with_session_manager(mut self, session_manager: Arc<SessionManager>) -> Self {
         self.session_manager = Some(session_manager);
+        self
+    }
+
+    /// Attach a shared [`WorkspaceLeaseManager`](crate::channel::WorkspaceLeaseManager)
+    /// so concurrent Runs in the same Direct project directory serialize writes
+    /// cleanly while allowing read-only Ask/Plan and isolated worktrees in parallel.
+    pub fn with_workspace_leases(
+        mut self,
+        workspace_leases: crate::channel::WorkspaceLeaseManager,
+    ) -> Self {
+        self.workspace_leases = Some(workspace_leases);
         self
     }
 
@@ -285,6 +340,22 @@ impl RunManager {
 
     pub fn has_reflection_daemon(&self) -> bool {
         self.brain.has_reflection_daemon()
+    }
+
+    pub fn reflection_daemon(&self) -> Option<Arc<crate::memory::reflection::ReflectionDaemon>> {
+        self.brain.reflection_daemon()
+    }
+
+    pub fn reflection_configured_enabled(&self) -> bool {
+        self.brain.reflection_configured_enabled()
+    }
+
+    pub fn reflection_effective_model(&self) -> Option<&str> {
+        self.brain.reflection_effective_model()
+    }
+
+    pub fn reflection_config_error(&self) -> Option<&str> {
+        self.brain.reflection_config_error()
     }
 
     pub fn set_temperature(&mut self, val: f64) {
@@ -604,11 +675,12 @@ impl RunManager {
         // Get the current mode from the brain
         let mode = self.brain.mode();
 
-        // Shared context snapshot for side-channel `/btw` queries.
-        let context_snapshot = Arc::new(RwLock::new(Vec::<Message>::new()));
+        // Shared context snapshot for side-channel `/btw` queries and terminal persistence.
+        let context_snapshot = Arc::new(RwLock::new(TranscriptSnapshot::default()));
         let max_ctx = model_config.max_context_tokens;
         let usage_snapshot = Arc::new(RwLock::new(ContextUsageSnapshot::empty(max_ctx)));
         let model_window_snapshot = Arc::new(RwLock::new(Vec::<Message>::new()));
+        let recent_events = Arc::new(RwLock::new(VecDeque::<(u64, String)>::with_capacity(64)));
 
         // Create the Run
         let mut run = match Run::new(
@@ -653,6 +725,9 @@ impl RunManager {
         if !user_images.is_empty() {
             run.set_pending_user_images(user_images);
         }
+        if let Some(ref leases) = self.workspace_leases {
+            run.set_workspace_leases(leases.clone());
+        }
         // Clone the approval resolver before spawning so we can store
         // it in the RunHandle for direct (non-command-channel) resolution.
         let approval_resolver = run.approval_resolver().clone();
@@ -671,106 +746,128 @@ impl RunManager {
         let writer_completed_at = completed_at.clone();
         let writer_snapshot = context_snapshot.clone();
         let writer_model_window = model_window_snapshot.clone();
+        let writer_recent_events = recent_events.clone();
         let writer_model_id = checkpoint_model_id.clone();
         let writer_sm = self.session_manager.clone();
         let writer_session_id = session_id.clone();
         let writer_prompt_id = prompt_id.clone();
-        let writer_handle = tokio::spawn(async move {
-            maybe_schedule_run_log_prune();
+        maybe_schedule_run_log_prune();
+        // Dedicated blocking writer thread: keeps ALL synchronous JSONL file
+        // I/O and terminal SQLite commits off Tokio async worker threads while
+        // preserving strict arrival-order durability before UI broadcast, and
+        // batch-flushes streaming bursts so disk + hot ring stay fresh.
+        let writer_handle = tokio::task::spawn_blocking(move || {
             let mut event_log = EventLog::new(&writer_run_id, &default_runs_dir());
             let mut next_seq = 0u64;
-            while let Some(mut env) = producer_rx.recv().await {
-                // Arrival at this single mailbox defines lifecycle order. This
-                // closes the fetch_add/send scheduling race across producers.
-                env.seq = next_seq;
-                next_seq += 1;
-                let terminal_status = match &env.event {
-                    RunEvent::RunCompleted { .. } => Some("completed"),
-                    RunEvent::RunCancelled { .. } => Some("cancelled"),
-                    RunEvent::RunFailed { .. } => Some("failed"),
-                    _ => None,
-                };
-                let is_terminal = terminal_status.is_some();
-                if let Err(error) = event_log.append(env.clone()) {
-                    tracing::error!(run_id = %writer_run_id, %error, "event writer failed; stopping publication");
-                    writer_cancel.cancel();
-                    *writer_state.write() = RunState::Failed;
-                    let mut done_at = writer_completed_at.write();
-                    if done_at.is_none() {
-                        *done_at = Some(std::time::Instant::now());
-                    }
-                    drop(done_at);
-                    let _ = writer_broadcast.send(Envelope {
-                        seq: next_seq,
-                        event_id: uuid::Uuid::new_v4().to_string(),
-                        run_id: writer_run_id.clone(),
-                        session_id: env.session_id.clone(),
-                        turn_id: env.turn_id.clone(),
-                        parent_call_id: env.parent_call_id.clone(),
-                        ts: chrono::Utc::now(),
-                        event: RunEvent::RunFailed {
-                            error: format!("event log persistence failed: {error}"),
-                        },
-                    });
+            let mut batch: Vec<Envelope> = Vec::with_capacity(64);
+            let mut stopped = false;
+
+            while !stopped {
+                let Some(first) = producer_rx.blocking_recv() else {
                     break;
+                };
+                batch.clear();
+                batch.push(first);
+                while batch.len() < 64 {
+                    match producer_rx.try_recv() {
+                        Ok(next) => batch.push(next),
+                        Err(_) => break,
+                    }
                 }
 
-                // Persist transcript + finish prompt BEFORE broadcasting so
-                // CLI and Tauri both see a consistent prompts-table identity.
-                if let Some(status) = terminal_status {
-                    if let (Some(sm), Some(sid), Some(pid)) = (
-                        writer_sm.as_ref(),
-                        writer_session_id.as_ref(),
-                        writer_prompt_id.as_ref(),
-                    ) {
-                        let sm = sm.clone();
-                        let sid = sid.clone();
-                        let pid = pid.clone();
-                        let messages = writer_snapshot.read().clone();
-                        let model_window = writer_model_window.read().clone();
-                        let model_id = writer_model_id.clone();
-                        let status = status.to_string();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if !messages.is_empty() {
-                                let transcript_saved = if let Err(e) =
-                                    sm.save_canonical_transcript_for_prompt(&sid, &messages, &pid)
-                                {
+                let batch_len = batch.len();
+                for (idx, mut env) in batch.drain(..).enumerate() {
+                    // Arrival at this single mailbox defines lifecycle order.
+                    env.seq = next_seq;
+                    next_seq += 1;
+                    let terminal_status = match &env.event {
+                        RunEvent::RunCompleted { .. } => Some("completed"),
+                        RunEvent::RunCancelled { .. } => Some("cancelled"),
+                        RunEvent::RunFailed { .. } => Some("failed"),
+                        _ => None,
+                    };
+                    let is_terminal = terminal_status.is_some();
+                    // Flush on every non-transient event AND at the end of each burst
+                    // so buffered streaming deltas become durable before going idle.
+                    let should_flush =
+                        !EventLog::is_transient_stream_event(&env.event) || idx + 1 == batch_len;
+                    let json_line = match event_log.append_returning_json(&env, should_flush) {
+                        Ok(line) => line,
+                        Err(error) => {
+                            tracing::error!(run_id = %writer_run_id, %error, "event writer failed; stopping publication");
+                            writer_cancel.cancel();
+                            *writer_state.write() = RunState::Failed;
+                            let mut done_at = writer_completed_at.write();
+                            if done_at.is_none() {
+                                *done_at = Some(std::time::Instant::now());
+                            }
+                            drop(done_at);
+                            let _ = writer_broadcast.send(Envelope {
+                                seq: next_seq,
+                                event_id: uuid::Uuid::new_v4().to_string(),
+                                run_id: writer_run_id.clone(),
+                                session_id: env.session_id.clone(),
+                                turn_id: env.turn_id.clone(),
+                                parent_call_id: env.parent_call_id.clone(),
+                                ts: chrono::Utc::now(),
+                                event: RunEvent::RunFailed {
+                                    error: format!("event log persistence failed: {error}"),
+                                },
+                            });
+                            stopped = true;
+                            break;
+                        }
+                    };
+
+                    {
+                        let mut ring = writer_recent_events.write();
+                        if ring.len() >= RECENT_EVENTS_RING_CAPACITY {
+                            ring.pop_front();
+                        }
+                        ring.push_back((env.seq, json_line));
+                    }
+
+                    // Persist transcript + finish prompt BEFORE broadcasting so
+                    // CLI and Tauri both see a consistent prompts-table identity.
+                    if let Some(status) = terminal_status {
+                        if let (Some(sm), Some(sid), Some(pid)) = (
+                            writer_sm.as_ref(),
+                            writer_session_id.as_ref(),
+                            writer_prompt_id.as_ref(),
+                        ) {
+                            let snapshot = writer_snapshot.read().clone();
+                            let model_window = writer_model_window.read().clone();
+                            if !snapshot.messages.is_empty() {
+                                let precomputed = (!snapshot.prefix_sha256.is_empty())
+                                    .then_some(snapshot.prefix_sha256.as_str());
+                                if let Err(e) = sm.save_canonical_transcript_and_checkpoint_arc(
+                                    sid,
+                                    &snapshot.messages,
+                                    pid,
+                                    &writer_model_id,
+                                    &model_window,
+                                    precomputed,
+                                ) {
                                     tracing::warn!(
                                         error = %e,
-                                        "failed to persist canonical transcript"
-                                    );
-                                    false
-                                } else {
-                                    true
-                                };
-                                if transcript_saved
-                                    && let Err(e) = sm.save_model_window_checkpoint(
-                                        &sid,
-                                        &model_id,
-                                        &messages,
-                                        &model_window,
-                                    )
-                                {
-                                    tracing::warn!(
-                                        error = %e,
-                                        "failed to persist model-window checkpoint"
+                                        "failed to persist canonical transcript and model-window checkpoint"
                                     );
                                 }
                             }
-                            if let Err(e) = sm.finish_prompt(&pid, &status, &serde_json::json!({}))
-                            {
+                            if let Err(e) = sm.finish_prompt(pid, status, &serde_json::json!({})) {
                                 tracing::warn!(error = %e, "failed to finish prompt");
                             }
-                        })
-                        .await;
+                        }
+                    }
+
+                    let _ = writer_broadcast.send(env);
+                    if is_terminal {
+                        stopped = true;
+                        break;
                     }
                 }
-
-                let _ = writer_broadcast.send(env);
-                if is_terminal {
-                    break;
-                }
             }
+            let _ = event_log.flush();
         });
         let _ = writer_handle;
 
@@ -939,6 +1036,7 @@ impl RunManager {
             context_snapshot,
             usage_snapshot,
             model_window_snapshot,
+            recent_events,
         };
 
         {
@@ -1216,6 +1314,47 @@ impl RunManager {
         EventLog::replay_since(&path, from_seq)
     }
 
+    /// Try to satisfy `replay_since` directly from the live Run's hot in-memory
+    /// serialized ring buffer (zero disk I/O, zero JSON parsing). Returns `None`
+    /// when the Run is evicted or `from_seq` falls before the ring's oldest entry.
+    pub async fn try_replay_recent_raw(
+        &self,
+        run_id: &str,
+        from_seq: u64,
+    ) -> Option<Vec<String>> {
+        let ring_arc = {
+            let runs = self.runs.lock().await;
+            runs.get(run_id)?.recent_events.clone()
+        };
+        let ring = ring_arc.read();
+        let oldest = ring.front()?.0;
+        let newest = ring.back()?.0;
+        if newest <= from_seq {
+            return Some(Vec::new());
+        }
+        if oldest <= from_seq.saturating_add(1) {
+            return Some(
+                ring.iter()
+                    .filter(|(seq, _)| *seq > from_seq)
+                    .map(|(_, line)| line.clone())
+                    .collect(),
+            );
+        }
+        None
+    }
+
+    /// Non-blocking raw JSON line replay (hot ring buffer first, then
+    /// `spawn_blocking` streaming JSONL fallback across rotated backups).
+    pub async fn replay_since_raw(&self, run_id: &str, from_seq: u64) -> Result<Vec<String>> {
+        if let Some(cached) = self.try_replay_recent_raw(run_id, from_seq).await {
+            return Ok(cached);
+        }
+        let path = crate::paths::get_runs_dir().join(format!("{run_id}.jsonl"));
+        tokio::task::spawn_blocking(move || EventLog::replay_raw_lines_since(&path, from_seq))
+            .await
+            .context("replay_since_raw task failed")?
+    }
+
     /// Switch the active model for future Runs.
     pub fn switch_model(&mut self, name: &str) -> Result<()> {
         let brain_mut = Arc::make_mut(&mut self.brain);
@@ -1306,6 +1445,10 @@ mod tests {
         let toml = format!(
             r#"
 default_model = "test/default"
+
+[memory]
+mode = "stateless"
+embedding_enabled = false
 
 [providers.test]
 name = "test"

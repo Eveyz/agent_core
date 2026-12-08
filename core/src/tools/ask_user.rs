@@ -79,6 +79,10 @@ impl Tool for AskUserTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         // Orchestrator normally intercepts ask_user before execute().
         // Fallback path: validate args and return a structured error so the

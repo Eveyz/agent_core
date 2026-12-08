@@ -175,6 +175,8 @@ function App() {
         tab?: RightSidebarTab;
         filePath?: string;
         section?: string;
+        artifactPath?: string;
+        artifactName?: string;
         __replayed?: boolean;
       }>;
       if (customEvent.detail?.__replayed) return;
@@ -184,6 +186,8 @@ function App() {
           tab: customEvent.detail.tab,
           filePath: customEvent.detail.filePath,
           section: customEvent.detail.section,
+          artifactPath: customEvent.detail.artifactPath,
+          artifactName: customEvent.detail.artifactName,
           seq: rightSidebarSeqRef.current,
         });
       }

@@ -136,6 +136,7 @@ pub fn is_meta_dispatch_tool(name: &str) -> bool {
             | "skill_load"
             | "skill_deactivate"
             | "skill_reload"
+            | "skill_run_script"
     )
 }
 

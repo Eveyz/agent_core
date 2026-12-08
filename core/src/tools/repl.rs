@@ -168,14 +168,22 @@ impl Language {
 }
 
 enum SessionBackend {
-    Supervised { child_id: String },
-    Direct { child: Child, pgid: Option<i32> },
+    Supervised {
+        child_id: String,
+        supervisor: Arc<ParkingMutex<ProcessSupervisor>>,
+    },
+    Direct {
+        child: Child,
+        pgid: Option<i32>,
+    },
 }
 
 struct ReplSession {
     backend: SessionBackend,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    /// Background task draining child stderr; aborted cleanly when session drops.
+    stderr_task: Option<tokio::task::AbortHandle>,
     /// Resolved interpreter binary used to spawn this session.
     interpreter: String,
     /// Raw interpreter parameter requested when spawning this session (`None` = PATH default).
@@ -187,10 +195,11 @@ struct ReplSession {
 impl ReplSession {
     fn is_alive(&mut self, supervisor: Option<&Arc<ParkingMutex<ProcessSupervisor>>>) -> bool {
         match self.backend {
-            SessionBackend::Supervised { ref child_id } => {
-                let Some(sup) = supervisor else {
-                    return false;
-                };
+            SessionBackend::Supervised {
+                ref child_id,
+                supervisor: ref own_sup,
+            } => {
+                let sup = supervisor.unwrap_or(own_sup);
                 let mut guard = sup.lock();
                 guard
                     .get_child(child_id)
@@ -205,20 +214,28 @@ impl ReplSession {
 
 impl Drop for ReplSession {
     fn drop(&mut self) {
-        if let SessionBackend::Direct {
-            ref mut child,
-            pgid,
-        } = self.backend
-        {
-            #[cfg(unix)]
-            if let Some(pgid) = pgid {
-                // SAFETY: direct REPL was spawned with `process_group(0)`.
-                unsafe {
-                    libc::killpg(pgid, libc::SIGKILL);
-                }
+        if let Some(handle) = self.stderr_task.take() {
+            handle.abort();
+        }
+        match &mut self.backend {
+            SessionBackend::Supervised {
+                child_id,
+                supervisor,
+            } => {
+                let mut guard = supervisor.lock();
+                let _ = guard.kill(child_id);
             }
-            let _ = child.start_kill();
-            let _ = child.try_wait();
+            SessionBackend::Direct { child, pgid } => {
+                #[cfg(unix)]
+                if let Some(pgid) = *pgid {
+                    // SAFETY: direct REPL was spawned with `process_group(0)`.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            }
         }
     }
 }
@@ -333,6 +350,10 @@ impl Tool for ReplTool {
     }
 
     fn supports_streaming(&self) -> bool {
+        true
+    }
+
+    fn has_static_schema(&self) -> bool {
         true
     }
 
@@ -494,12 +515,16 @@ impl ReplTool {
     async fn kill_session(&self, language: Language) -> Result<()> {
         let mut sessions = self.sessions.lock().await;
         if let Some(mut session) = sessions.remove(&language) {
+            if let Some(handle) = session.stderr_task.take() {
+                handle.abort();
+            }
             match &mut session.backend {
-                SessionBackend::Supervised { child_id } => {
-                    if let Some(ref sup) = self.supervisor {
-                        let mut supervisor = sup.lock();
-                        let _ = supervisor.kill(child_id);
-                    }
+                SessionBackend::Supervised {
+                    child_id,
+                    supervisor,
+                } => {
+                    let mut guard = supervisor.lock();
+                    let _ = guard.kill(child_id);
                 }
                 SessionBackend::Direct { child, pgid } => {
                     #[cfg(unix)]
@@ -533,7 +558,7 @@ impl ReplTool {
                 supervisor.spawn_process(interpreter, &args, Some(&cwd))?
             };
 
-            let (stdin, stdout, pid) = {
+            let (stdin, stdout, stderr_task, pid) = {
                 let mut supervisor = sup.lock();
                 let child = supervisor
                     .get_child(&child_id)
@@ -544,9 +569,8 @@ impl ReplTool {
                 let stdout = child
                     .take_stdout()
                     .ok_or_else(|| anyhow::anyhow!("repl stdout not piped"))?;
-                if let Some(stderr) = child.take_stderr() {
+                let stderr_task = child.take_stderr().map(|mut stderr| {
                     tokio::spawn(async move {
-                        let mut stderr = stderr;
                         let mut buf = vec![0u8; 4096];
                         loop {
                             match tokio::io::AsyncReadExt::read(&mut stderr, &mut buf).await {
@@ -554,16 +578,21 @@ impl ReplTool {
                                 Ok(_) => {}
                             }
                         }
-                    });
-                }
+                    })
+                    .abort_handle()
+                });
                 let pid = child.pid();
-                (stdin, stdout, pid)
+                (stdin, stdout, stderr_task, pid)
             };
 
             return Ok(ReplSession {
-                backend: SessionBackend::Supervised { child_id },
+                backend: SessionBackend::Supervised {
+                    child_id,
+                    supervisor: Arc::clone(sup),
+                },
                 stdin,
                 stdout: BufReader::new(stdout),
+                stderr_task,
                 interpreter: interpreter.to_string(),
                 requested_interpreter,
                 spawned_at: Instant::now(),
@@ -597,7 +626,7 @@ impl ReplTool {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("repl stdout not piped"))?;
-        if let Some(mut stderr) = child.stderr.take() {
+        let stderr_task = child.stderr.take().map(|mut stderr| {
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
                 loop {
@@ -606,14 +635,16 @@ impl ReplTool {
                         Ok(_) => {}
                     }
                 }
-            });
-        }
+            })
+            .abort_handle()
+        });
         let pid = child.id();
 
         Ok(ReplSession {
             backend: SessionBackend::Direct { child, pgid },
             stdin,
             stdout: BufReader::new(stdout),
+            stderr_task,
             interpreter: interpreter.to_string(),
             requested_interpreter,
             spawned_at: Instant::now(),

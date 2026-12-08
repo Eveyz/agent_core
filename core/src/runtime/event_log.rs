@@ -10,6 +10,7 @@
 //! Publication happens only after the envelope has been appended and flushed.
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -141,8 +142,10 @@ impl EventLog {
         self.bytes_written = 0;
     }
 
-    /// Append an envelope, flushing the persistent writer only when `flush` is true.
-    pub fn append_with_flush(&mut self, env: Envelope, flush: bool) -> Result<()> {
+    /// Internal helper: serialize `env` into `self.line_buf` (ending with `\n`)
+    /// and write it to the persistent `BufWriter`. Returns the JSON byte length
+    /// excluding the trailing newline.
+    fn write_envelope_into_buf(&mut self, env: &Envelope, flush: bool) -> Result<usize> {
         if !self.writable {
             anyhow::bail!(
                 "event log directory is not writable: {}",
@@ -155,7 +158,8 @@ impl EventLog {
         self.ensure_writer()?;
 
         self.line_buf.clear();
-        serde_json::to_writer(&mut self.line_buf, &env)?;
+        serde_json::to_writer(&mut self.line_buf, env)?;
+        let json_len = self.line_buf.len();
         self.line_buf.push(b'\n');
         let written = self.line_buf.len() as u64;
 
@@ -167,13 +171,35 @@ impl EventLog {
         if flush {
             writer.flush()?;
         }
+        self.bytes_written += written;
+        self.entry_count += 1;
+        Ok(json_len)
+    }
+
+    fn maybe_shrink_line_buf(&mut self) {
         if self.line_buf.capacity() > LINE_BUF_SHRINK_THRESHOLD {
             self.line_buf.clear();
             self.line_buf.shrink_to(LINE_BUF_TARGET_CAPACITY);
         }
-        self.bytes_written += written;
-        self.entry_count += 1;
+    }
+
+    /// Append an envelope, flushing the persistent writer only when `flush` is true.
+    pub fn append_with_flush(&mut self, env: Envelope, flush: bool) -> Result<()> {
+        self.write_envelope_into_buf(&env, flush)?;
+        self.maybe_shrink_line_buf();
         Ok(())
+    }
+
+    /// Append an envelope by reference and return its serialized JSON line
+    /// (without trailing `\n`) so callers can populate an in-memory resync
+    /// ring buffer without serializing the envelope twice.
+    pub fn append_returning_json(&mut self, env: &Envelope, flush: bool) -> Result<String> {
+        let json_len = self.write_envelope_into_buf(env, flush)?;
+        let json_line = std::str::from_utf8(&self.line_buf[..json_len])
+            .context("serialized envelope was not valid UTF-8")?
+            .to_owned();
+        self.maybe_shrink_line_buf();
+        Ok(json_line)
     }
 
     /// Append an envelope. High-frequency streaming events are buffered in the
@@ -214,6 +240,9 @@ impl EventLog {
     /// Load a trace from a JSONL file (for replay), streaming line-by-line
     /// so memory usage stays proportional to parsed events rather than holding
     /// the entire raw file string in RAM.
+    ///
+    /// Tolerates a crash-truncated trailing line at EOF (no trailing `\n`),
+    /// while still failing on mid-file corruption.
     pub fn load(path: &Path) -> Result<Vec<Envelope>> {
         let file =
             File::open(path).with_context(|| format!("failed to read event log: {path:?}"))?;
@@ -234,9 +263,23 @@ impl EventLog {
             if trimmed.is_empty() {
                 continue;
             }
-            let env: Envelope = serde_json::from_str(trimmed)
-                .with_context(|| format!("failed to parse event log line {line_no}: {trimmed}"))?;
-            events.push(env);
+            match serde_json::from_str::<Envelope>(trimmed) {
+                Ok(env) => events.push(env),
+                Err(err) => {
+                    if !line.ends_with('\n') && reader.fill_buf()?.is_empty() {
+                        tracing::warn!(
+                            path = %path.display(),
+                            line = line_no,
+                            error = %err,
+                            "ignoring crash-truncated trailing line in event log"
+                        );
+                        break;
+                    }
+                    return Err(err).with_context(|| {
+                        format!("failed to parse event log line {line_no}: {trimmed}")
+                    });
+                }
+            }
         }
         validate_and_sort(events)
     }
@@ -288,25 +331,240 @@ impl EventLog {
         removed
     }
 
+    /// Prune oldest files matching `suffixes` inside `base_dir` (including
+    /// 1-level subdirectories such as per-workspace subagent transcript dirs)
+    /// whenever count exceeds `max_files` or bytes exceed `max_total_bytes`.
+    pub fn prune_old_files_by_suffix(
+        base_dir: &Path,
+        suffixes: &[&str],
+        max_files: usize,
+        max_total_bytes: u64,
+    ) -> usize {
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+        let mut dirs_to_scan = vec![base_dir.to_path_buf()];
+        if let Ok(entries) = std::fs::read_dir(base_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    dirs_to_scan.push(p);
+                }
+            }
+        }
+        for dir in dirs_to_scan {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !suffixes.iter().any(|s| name.ends_with(s)) {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                files.push((modified, meta.len(), path));
+            }
+        }
+
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut kept_files = 0usize;
+        let mut kept_bytes = 0u64;
+        let mut removed = 0usize;
+        for (_, size, path) in files {
+            let within_file_cap = kept_files < max_files;
+            let within_byte_cap =
+                kept_files == 0 || kept_bytes.saturating_add(size) <= max_total_bytes;
+            if within_file_cap && within_byte_cap {
+                kept_files += 1;
+                kept_bytes = kept_bytes.saturating_add(size);
+            } else if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Collect candidate log files in chronological order (oldest rotated backup
+    /// first, active `.jsonl` last). When `path` is already a rotated backup
+    /// (e.g., `.jsonl.1`), only that single file is scanned.
+    fn collect_replay_paths(path: &Path) -> Vec<(PathBuf, bool)> {
+        let mut paths = Vec::new();
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            let mut backups = Vec::new();
+            for i in 1..=8usize {
+                let candidate = path.with_extension(format!("jsonl.{i}"));
+                if candidate.exists() {
+                    backups.push((candidate, true));
+                } else {
+                    break;
+                }
+            }
+            backups.reverse();
+            paths.extend(backups);
+        }
+        paths.push((path.to_path_buf(), false));
+        paths
+    }
+
     /// Load envelopes with `seq > from_seq` from a JSONL log (for resync).
     ///
-    /// Used by the frontend to recover events lost to broadcast lag (B2).
+    /// Streams line-by-line across rotated backups (`.jsonl.2` -> `.jsonl.1` ->
+    /// `.jsonl`), fast-skips `seq <= from_seq` without deserializing payloads,
+    /// and tolerates a crash-truncated trailing EOF line.
     pub fn replay_since(path: &std::path::Path, from_seq: u64) -> Result<Vec<Envelope>> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read event log: {path:?}"))?;
-
         let mut events = Vec::new();
-        for (i, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Envelope>(line) {
-                Ok(env) if env.seq > from_seq => events.push(env),
-                Ok(_) => {}
-                Err(error) => anyhow::bail!("invalid event log line {}: {error}", i + 1),
+        let mut line = String::new();
+
+        for (file_path, is_backup) in Self::collect_replay_paths(path) {
+            let file = match File::open(&file_path) {
+                Ok(f) => f,
+                Err(err) if is_backup && err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to read event log: {file_path:?}"));
+                }
+            };
+            let mut reader = BufReader::with_capacity(EVENT_LOG_BUF_CAPACITY, file);
+            let mut line_no = 0usize;
+            loop {
+                line.clear();
+                let bytes = reader
+                    .read_line(&mut line)
+                    .with_context(|| format!("failed to read event log: {file_path:?}"))?;
+                if bytes == 0 {
+                    break;
+                }
+                line_no += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(seq) = fast_extract_seq(trimmed) {
+                    if seq <= from_seq {
+                        continue;
+                    }
+                } else {
+                    match serde_json::from_str::<SeqProbe>(trimmed) {
+                        Ok(probe) if probe.seq <= from_seq => continue,
+                        Ok(_) => {}
+                        Err(error) => {
+                            if !line.ends_with('\n') && reader.fill_buf()?.is_empty() {
+                                tracing::warn!(
+                                    path = %file_path.display(),
+                                    line = line_no,
+                                    %error,
+                                    "ignoring crash-truncated trailing line during replay_since"
+                                );
+                                break;
+                            }
+                            anyhow::bail!("invalid event log line {line_no}: {error}");
+                        }
+                    }
+                }
+                match serde_json::from_str::<Envelope>(trimmed) {
+                    Ok(env) if env.seq > from_seq => events.push(env),
+                    Ok(_) => {}
+                    Err(error) => {
+                        if !line.ends_with('\n') && reader.fill_buf()?.is_empty() {
+                            tracing::warn!(
+                                path = %file_path.display(),
+                                line = line_no,
+                                %error,
+                                "ignoring crash-truncated trailing line during replay_since"
+                            );
+                            break;
+                        }
+                        anyhow::bail!("invalid event log line {line_no}: {error}");
+                    }
+                }
             }
         }
         validate_and_sort(events)
+    }
+
+    /// Zero-re-serialization resync: stream raw JSON lines with `seq > from_seq`
+    /// across rotated backups and active `.jsonl`, validating `(seq, event_id)`
+    /// without parsing full `RunEvent` payloads or re-serializing back to JSON.
+    pub fn replay_raw_lines_since(path: &std::path::Path, from_seq: u64) -> Result<Vec<String>> {
+        let mut entries: Vec<(u64, String, String)> = Vec::new();
+        let mut line = String::new();
+
+        for (file_path, is_backup) in Self::collect_replay_paths(path) {
+            let file = match File::open(&file_path) {
+                Ok(f) => f,
+                Err(err) if is_backup && err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to read event log: {file_path:?}"));
+                }
+            };
+            let mut reader = BufReader::with_capacity(EVENT_LOG_BUF_CAPACITY, file);
+            let mut line_no = 0usize;
+            loop {
+                line.clear();
+                let bytes = reader
+                    .read_line(&mut line)
+                    .with_context(|| format!("failed to read event log: {file_path:?}"))?;
+                if bytes == 0 {
+                    break;
+                }
+                line_no += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(seq) = fast_extract_seq(trimmed) {
+                    if seq <= from_seq {
+                        continue;
+                    }
+                }
+                match serde_json::from_str::<SeqIdProbe>(trimmed) {
+                    Ok(probe) if probe.seq > from_seq => {
+                        entries.push((probe.seq, probe.event_id, trimmed.to_owned()));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if !line.ends_with('\n') && reader.fill_buf()?.is_empty() {
+                            tracing::warn!(
+                                path = %file_path.display(),
+                                line = line_no,
+                                %error,
+                                "ignoring crash-truncated trailing line during replay_raw_lines_since"
+                            );
+                            break;
+                        }
+                        anyhow::bail!("invalid event log line {line_no}: {error}");
+                    }
+                }
+            }
+        }
+
+        entries.sort_by_key(|(seq, _, _)| *seq);
+        let mut deduped: Vec<(u64, String, String)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if let Some(prev) = deduped.last() {
+                if prev.0 == entry.0 {
+                    if prev.1 != entry.1 {
+                        anyhow::bail!(
+                            "conflicting events at sequence {}: {} != {}",
+                            entry.0,
+                            prev.1,
+                            entry.1
+                        );
+                    }
+                    continue;
+                }
+            }
+            deduped.push(entry);
+        }
+        Ok(deduped.into_iter().map(|(_, _, raw)| raw).collect())
     }
 
     /// List all Run IDs that have event logs in the given directory.
@@ -338,6 +596,39 @@ impl Drop for EventLog {
         if let Some(ref mut writer) = self.writer {
             let _ = writer.flush();
         }
+    }
+}
+
+#[derive(Deserialize)]
+struct SeqProbe {
+    seq: u64,
+}
+
+#[derive(Deserialize)]
+struct SeqIdProbe {
+    seq: u64,
+    event_id: String,
+}
+
+/// Fast-path extraction of `"seq":<u64>` when serialized in canonical `Envelope`
+/// field order (`{"seq":123,...}`). Avoids full JSON lexing of skipped lines.
+#[inline]
+fn fast_extract_seq(trimmed: &str) -> Option<u64> {
+    let rest = trimmed.strip_prefix("{\"seq\":")?;
+    if !trimmed.ends_with('}') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let mut val: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val.checked_mul(10)?.checked_add((bytes[i] - b'0') as u64)?;
+        i += 1;
+    }
+    if i > 0 && matches!(bytes.get(i), Some(b',') | Some(b'}')) {
+        Some(val)
+    } else {
+        None
     }
 }
 
@@ -684,5 +975,69 @@ mod tests {
         assert_eq!(removed_bytes, 2);
         let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(remaining.len(), 1);
+    }
+
+    #[test]
+    fn load_and_replay_tolerate_crash_truncated_eof_line_and_span_rotations() {
+        let dir = TempDir::new().unwrap();
+        let make_env = |seq: u64, text: &str| Envelope {
+            seq,
+            event_id: format!("e{seq}"),
+            run_id: "run-crash".into(),
+            session_id: None,
+            turn_id: None,
+            parent_call_id: None,
+            ts: chrono::Utc::now(),
+            event: RunEvent::RunCompleted {
+                final_text: text.to_string(),
+            },
+        };
+
+        let payload = "p".repeat(180);
+        let active_path = dir.path().join("run-crash.jsonl");
+        {
+            let mut log =
+                EventLog::new("run-crash", dir.path().to_str().unwrap()).with_rotation(300, 2);
+            let raw0 = log.append_returning_json(&make_env(0, &payload), true).unwrap();
+            assert!(raw0.starts_with("{\"seq\":0,"));
+            log.append_returning_json(&make_env(1, &payload), true).unwrap();
+            log.append_returning_json(&make_env(2, &payload), true).unwrap();
+        }
+
+        // Simulate a sudden crash/power loss mid-write at EOF (partial JSON, no trailing newline).
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&active_path)
+                .unwrap();
+            file.write_all(b"{\"seq\":3,\"event_id\":\"e3\",\"run_id\":\"run-cra")
+                .unwrap();
+            file.flush().unwrap();
+        }
+
+        // EventLog::load on active file recovers seq=2 and drops truncated seq=3.
+        let loaded = EventLog::load(&active_path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].seq, 2);
+
+        // replay_since and replay_raw_lines_since span .jsonl.2 -> .jsonl.1 -> .jsonl
+        // and tolerate the crash-truncated trailing line.
+        let replayed = EventLog::replay_since(&active_path, 0).unwrap();
+        assert_eq!(
+            replayed.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let raw_lines = EventLog::replay_raw_lines_since(&active_path, 0).unwrap();
+        assert_eq!(raw_lines.len(), 2);
+        assert!(raw_lines[0].starts_with("{\"seq\":1,"));
+        assert!(raw_lines[1].starts_with("{\"seq\":2,"));
+
+        // Mid-file corruption (terminated with newline and followed by more data)
+        // must still be rejected loudly.
+        let corrupt_path = dir.path().join("run-corrupt.jsonl");
+        std::fs::write(&corrupt_path, "{broken-mid-file}\n{\"seq\":1}\n").unwrap();
+        assert!(EventLog::load(&corrupt_path).is_err());
+        assert!(EventLog::replay_raw_lines_since(&corrupt_path, 0).is_err());
     }
 }

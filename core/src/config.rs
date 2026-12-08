@@ -255,32 +255,86 @@ pub struct MemoryConfig {
     #[serde(default = "default_true")]
     pub embedding_enabled: bool,
     /// Memory mode: "stateless", "standard", or "deep".
+    /// Kept for backward compatibility; prefer explicit `proactive_recall` and
+    /// `reflection.enabled` toggles for orthogonal control.
     #[serde(default = "default_memory_mode")]
     pub mode: String,
+    /// Proactively pre-search and inject top recall hits when the user
+    /// references past conversations. When `None`, defaults to `true` only for
+    /// legacy `mode = "deep"` and `false` otherwise (on-demand tool search).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proactive_recall: Option<bool>,
     /// Salience scoring configuration (weights, half-life, etc.).
     #[serde(default)]
     pub salience: Option<crate::memory::SalienceConfig>,
-    /// Reflection daemon config (Deep mode only).
+    /// Background reflection daemon configuration.
     #[serde(default)]
     pub reflection: Option<ReflectionConfig>,
-    /// BM25 full-text search config (Standard & Deep).
+    /// BM25 full-text search config.
     #[serde(default)]
     pub bm25: Option<Bm25Config>,
-    /// HNSW approximate nearest neighbor config (Standard & Deep).
+    /// HNSW approximate nearest neighbor config.
     #[serde(default)]
     pub hnsw: Option<HnswConfig>,
 }
 
-/// Configuration for the background reflection daemon (Deep mode).
+/// Configuration for the background reflection daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReflectionConfig {
+    /// Explicit toggle for background reflection.
+    /// When `None`, falls back to legacy behavior (`mode == "deep"` AND a
+    /// non-empty `reflection_model` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
     /// Number of conversation messages to accumulate before triggering reflection.
     #[serde(default = "default_trigger_count")]
     pub trigger_message_count: usize,
-    /// Model key (e.g. "deepseek/deepseek-chat") from config.models to use for reflection.
-    /// If not set, reflection is disabled even in Deep mode.
+    /// Optional model key (e.g. "deepseek/deepseek-chat") from config.models.
+    /// When `enabled == Some(true)` and this is unset/empty, falls back to `config.default_model`.
     #[serde(default)]
     pub reflection_model: Option<String>,
+}
+
+impl MemoryConfig {
+    pub fn resolved_mode(&self) -> MemoryMode {
+        MemoryMode::from_str(&self.mode)
+    }
+
+    /// Whether proactive recall auto-injection is enabled.
+    pub fn proactive_recall_enabled(&self) -> bool {
+        let mode = self.resolved_mode();
+        if mode == MemoryMode::Stateless {
+            return false;
+        }
+        self.proactive_recall
+            .unwrap_or(mode == MemoryMode::Deep)
+    }
+
+    /// Whether background reflection is configured to run.
+    pub fn reflection_enabled(&self) -> bool {
+        let mode = self.resolved_mode();
+        if mode == MemoryMode::Stateless {
+            return false;
+        }
+        match self.reflection.as_ref() {
+            Some(r) => r.enabled.unwrap_or_else(|| {
+                mode == MemoryMode::Deep
+                    && r.reflection_model
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+            }),
+            None => false,
+        }
+    }
+
+    /// Non-empty configured reflection model override (excluding `"default"` sentinel).
+    pub fn configured_reflection_model(&self) -> Option<&str> {
+        self.reflection
+            .as_ref()
+            .and_then(|r| r.reflection_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    }
 }
 
 fn default_trigger_count() -> usize {
@@ -357,6 +411,7 @@ impl Default for MemoryConfig {
             consolidation_enabled: true,
             embedding_enabled: true,
             mode: "standard".to_string(),
+            proactive_recall: None,
             salience: None,
             reflection: None,
             bm25: None,

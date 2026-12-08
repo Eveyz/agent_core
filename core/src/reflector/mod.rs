@@ -93,75 +93,125 @@ impl Reflector {
     }
 
     /// Load a Runtime EventLog (Envelope JSONL) and convert to digest events.
-    /// This bridges the Run's `EventLog` format to the digester's input.
+    /// Streams line-by-line on a blocking thread, fast-skipping high-volume
+    /// streaming delta events before JSON parsing and tolerating a crash-truncated
+    /// trailing EOF line.
     pub async fn load_event_log(path: &Path) -> Result<Vec<DigestEvent>> {
-        let content = tokio::fs::read_to_string(path)
-            .await
-            .with_context(|| format!("failed to read event log: {path:?}"))?;
-        let mut events = Vec::new();
-        for (i, line) in content.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let env: serde_json::Value = serde_json::from_str(line)
-                .with_context(|| format!("failed to parse event log line {}: {line}", i + 1))?;
+        let path_owned = path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<Vec<DigestEvent>> {
+            use std::io::{BufRead, BufReader};
 
-            let event_tag = env.get("event").and_then(|v| v.as_str()).unwrap_or("");
-            let ts = chrono::Utc::now();
+            let file = std::fs::File::open(&path_owned)
+                .with_context(|| format!("failed to read event log: {path_owned:?}"))?;
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let mut events = Vec::new();
+            let mut line = String::new();
+            let mut line_no = 0usize;
 
-            let digest = match event_tag {
-                "turn_started" => Some(DigestEvent {
-                    kind: DigestEventKind::TurnStart,
-                    tool_name: None,
-                    args: None,
-                    is_error: false,
-                    message: None,
-                    turn_index: env
-                        .get("index")
-                        .and_then(|v| v.as_u64())
-                        .map(|n| n as usize),
-                    ts,
-                }),
-                "tool_started" => Some(DigestEvent {
-                    kind: DigestEventKind::ToolStart,
-                    tool_name: env.get("name").and_then(|v| v.as_str()).map(String::from),
-                    args: env.get("args").cloned(),
-                    is_error: false,
-                    message: None,
-                    turn_index: None,
-                    ts,
-                }),
-                "tool_ended" => Some(DigestEvent {
-                    kind: DigestEventKind::ToolEnd,
-                    tool_name: env.get("name").and_then(|v| v.as_str()).map(String::from),
-                    args: None,
-                    is_error: env
-                        .get("is_error")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
-                    message: None,
-                    turn_index: None,
-                    ts,
-                }),
-                "error" => Some(DigestEvent {
-                    kind: DigestEventKind::Error,
-                    tool_name: None,
-                    args: None,
-                    is_error: true,
-                    message: env
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    turn_index: None,
-                    ts,
-                }),
-                _ => None,
-            };
-            if let Some(d) = digest {
-                events.push(d);
+            loop {
+                line.clear();
+                let bytes = reader
+                    .read_line(&mut line)
+                    .with_context(|| format!("failed to read event log: {path_owned:?}"))?;
+                if bytes == 0 {
+                    break;
+                }
+                line_no += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // Fast pre-filter: only 4 lifecycle tags are used by Digester.
+                // Skips 95%+ of high-frequency streaming delta lines with zero JSON parsing.
+                let relevant = trimmed.contains("\"turn_started\"")
+                    || trimmed.contains("\"tool_started\"")
+                    || trimmed.contains("\"tool_ended\"")
+                    || trimmed.contains("\"error\"");
+                if !relevant {
+                    continue;
+                }
+                let env: serde_json::Value = match serde_json::from_str(trimmed) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if !line.ends_with('\n') && reader.fill_buf()?.is_empty() {
+                            tracing::warn!(
+                                path = %path_owned.display(),
+                                line = line_no,
+                                error = %err,
+                                "ignoring crash-truncated trailing line in reflector event log"
+                            );
+                            break;
+                        }
+                        return Err(err).with_context(|| {
+                            format!("failed to parse event log line {line_no}: {trimmed}")
+                        });
+                    }
+                };
+
+                let event_tag = env.get("event").and_then(|v| v.as_str()).unwrap_or("");
+                let ts = env
+                    .get("ts")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(chrono::Utc::now);
+
+                let digest = match event_tag {
+                    "turn_started" => Some(DigestEvent {
+                        kind: DigestEventKind::TurnStart,
+                        tool_name: None,
+                        args: None,
+                        is_error: false,
+                        message: None,
+                        turn_index: env
+                            .get("index")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize),
+                        ts,
+                    }),
+                    "tool_started" => Some(DigestEvent {
+                        kind: DigestEventKind::ToolStart,
+                        tool_name: env.get("name").and_then(|v| v.as_str()).map(String::from),
+                        args: env.get("args").cloned(),
+                        is_error: false,
+                        message: None,
+                        turn_index: None,
+                        ts,
+                    }),
+                    "tool_ended" => Some(DigestEvent {
+                        kind: DigestEventKind::ToolEnd,
+                        tool_name: env.get("name").and_then(|v| v.as_str()).map(String::from),
+                        args: None,
+                        is_error: env
+                            .get("is_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        message: None,
+                        turn_index: None,
+                        ts,
+                    }),
+                    "error" => Some(DigestEvent {
+                        kind: DigestEventKind::Error,
+                        tool_name: None,
+                        args: None,
+                        is_error: true,
+                        message: env
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        turn_index: None,
+                        ts,
+                    }),
+                    _ => None,
+                };
+                if let Some(d) = digest {
+                    events.push(d);
+                }
             }
-        }
-        Ok(events)
+            Ok(events)
+        })
+        .await
+        .context("load_event_log task failed")?
     }
 
     /// Apply a suggestion. Returns what actually happened.

@@ -142,6 +142,10 @@ impl Tool for ShellTool {
         true
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         self.execute_with_stream(args, None, None).await
     }

@@ -455,10 +455,14 @@ pub enum ContinueResolution {
     Choose(Vec<ParkedPlanSummary>),
 }
 
+const MAX_CACHED_PLAN_SESSIONS: usize = 128;
+
 struct SessionPlanState {
     plans: Vec<Plan>,
     /// True once we've attempted a DB load for this session key.
     loaded: bool,
+    /// Monotonic touch tick for LRU eviction when the in-memory cache is full.
+    last_touched: u64,
 }
 
 impl SessionPlanState {
@@ -466,6 +470,7 @@ impl SessionPlanState {
         Self {
             plans: Vec::new(),
             loaded: false,
+            last_touched: 0,
         }
     }
 }
@@ -476,6 +481,7 @@ impl SessionPlanState {
 /// Optional [`Storage`] persists plans to SQLite.
 pub struct SessionPlanStore {
     by_session: Mutex<HashMap<String, SessionPlanState>>,
+    touch_clock: std::sync::atomic::AtomicU64,
     storage: Option<Storage>,
 }
 
@@ -492,6 +498,7 @@ impl SessionPlanStore {
     pub fn new() -> Self {
         Self {
             by_session: Mutex::new(HashMap::new()),
+            touch_clock: std::sync::atomic::AtomicU64::new(0),
             storage: None,
         }
     }
@@ -499,6 +506,7 @@ impl SessionPlanStore {
     pub fn with_storage(storage: Option<Storage>) -> Self {
         Self {
             by_session: Mutex::new(HashMap::new()),
+            touch_clock: std::sync::atomic::AtomicU64::new(0),
             storage,
         }
     }
@@ -558,10 +566,30 @@ impl SessionPlanStore {
         f: impl FnOnce(&str, &mut SessionPlanState) -> R,
     ) -> R {
         let key = Self::scope_key(session_id);
+        let tick = self
+            .touch_clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         let mut map = self.by_session.lock();
+        if !map.contains_key(&key) && map.len() >= MAX_CACHED_PLAN_SESSIONS {
+            // Evict least-recently-used persisted/inactive session first; when
+            // SQLite is attached, evicted sessions reload lazily via `ensure_loaded`.
+            let victim = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != key.as_str())
+                .min_by_key(|(_, s)| {
+                    let has_active = s.plans.iter().any(|p| p.status == PlanStatus::Active);
+                    (has_active, s.last_touched)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(v) = victim {
+                map.remove(&v);
+            }
+        }
         let state = map
             .entry(key.clone())
             .or_insert_with(SessionPlanState::empty);
+        state.last_touched = tick;
         self.ensure_loaded(&key, state);
         f(&key, state)
     }
@@ -1347,8 +1375,8 @@ pub fn looks_like_detour(text: &str) -> bool {
 // ── SQLite persistence ─────────────────────────────────────────────
 
 fn load_plans_from_db(storage: &Storage, session_id: &str) -> anyhow::Result<Vec<Plan>> {
-    let db = storage.conn();
-    let mut stmt = db.prepare(
+    let db = storage.read_conn();
+    let mut stmt = db.prepare_cached(
         "SELECT id, title, status, source_prompt_id, created_at, updated_at \
          FROM session_plans WHERE session_id = ?1 ORDER BY updated_at DESC",
     )?;
@@ -1370,7 +1398,7 @@ fn load_plans_from_db(storage: &Storage, session_id: &str) -> anyhow::Result<Vec
     let mut plans = Vec::new();
     for (id, title, status, source_prompt_id, created_at, updated_at) in plan_rows {
         let status = PlanStatus::parse(&status).unwrap_or(PlanStatus::Parked);
-        let mut item_stmt = db.prepare(
+        let mut item_stmt = db.prepare_cached(
             "SELECT item_id, description, status, depends_on, created_at, completed_at \
              FROM session_plan_items WHERE plan_id = ?1",
         )?;

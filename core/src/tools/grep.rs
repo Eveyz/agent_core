@@ -270,6 +270,10 @@ impl Tool for GrepTool {
         })
     }
 
+    fn has_static_schema(&self) -> bool {
+        true
+    }
+
     async fn execute(&self, args: Value) -> Result<String> {
         let pattern = args["pattern"]
             .as_str()

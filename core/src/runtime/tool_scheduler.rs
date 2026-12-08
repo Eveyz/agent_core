@@ -264,9 +264,17 @@ pub(crate) fn classify_resources_in_dir(
                 .unwrap_or_else(|| "/.git".to_string());
             reads.push(ResourceKey::Path(git_path));
         }
+        "skill_run_script" => {
+            // Skill scripts execute arbitrary programs. Serialize per script
+            // and conflict with filesystem/shell operations.
+            let skill = args.get("skill").and_then(|v| v.as_str()).unwrap_or("*");
+            let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("*");
+            mutations.push(ResourceKey::BashProgram(format!(
+                "skill_run_script:{skill}:{script}"
+            )));
+        }
         name if crate::tools::script::is_skill_script_tool_name(name) => {
-            // Skill scripts execute arbitrary programs. Serialize calls per
-            // script instead of treating this dynamic namespace as pure.
+            // Legacy dynamic skill script tools execute arbitrary programs.
             mutations.push(ResourceKey::BashProgram(name.to_string()));
         }
         _ => {

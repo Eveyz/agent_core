@@ -135,8 +135,10 @@ pub struct PermissionPolicy {
     mode: PermissionMode,
     /// Auto-allow up to this danger level (overrides mode defaults)
     auto_allow_up_to: Option<DangerLevel>,
-    /// Built-in rules (from rules.rs)
-    builtin_rules: Vec<(ToolPermissionPattern, DangerLevel, ApprovalLevel)>,
+    /// Shared immutable built-in rules (from rules.rs) — zero-alloc across subagent spawns.
+    builtin_rules: Arc<[(ToolPermissionPattern, DangerLevel, ApprovalLevel)]>,
+    /// Additional dynamically added built-in rules (usually empty).
+    extra_builtin_rules: Vec<(ToolPermissionPattern, DangerLevel, ApprovalLevel)>,
     /// Config-level rules (from config.toml)
     config_rules: Vec<ConfigRule>,
     /// Whitelist manager
@@ -147,6 +149,9 @@ pub struct PermissionPolicy {
     audit: Option<AuditLog>,
     /// Sandbox paths
     sandbox_paths: Vec<PathBuf>,
+    /// Pre-canonicalized sandbox paths so `check_path_from` avoids repeated
+    /// `std::fs::canonicalize` syscalls per tool call.
+    canonical_sandbox_paths: Vec<PathBuf>,
     /// Apply permissive defaults (for backward compat)
     permissive_default: bool,
 }
@@ -156,12 +161,14 @@ impl Default for PermissionPolicy {
         Self {
             mode: PermissionMode::Standard,
             auto_allow_up_to: None,
-            builtin_rules: Vec::new(),
+            builtin_rules: Arc::from([]),
+            extra_builtin_rules: Vec::new(),
             config_rules: Vec::new(),
             whitelist: WhitelistManager::new(),
             blacklist: Vec::new(),
             audit: None,
             sandbox_paths: Vec::new(),
+            canonical_sandbox_paths: Vec::new(),
             permissive_default: false,
         }
     }
@@ -172,25 +179,38 @@ impl PermissionPolicy {
         Self::default()
     }
 
+    fn iter_builtin_rules(
+        &self,
+    ) -> impl Iterator<Item = &(ToolPermissionPattern, DangerLevel, ApprovalLevel)> {
+        self.builtin_rules
+            .iter()
+            .chain(self.extra_builtin_rules.iter())
+    }
+
+    fn set_sandbox_paths_inner(&mut self, paths: Vec<PathBuf>) {
+        self.canonical_sandbox_paths = paths.iter().map(|p| canonicalize_path(p)).collect();
+        self.sandbox_paths = paths;
+    }
+
     // ── Builder methods ──────────────────────────────────────────
 
-    /// Build with built-in defaults injected.
+    /// Build with built-in defaults injected (zero-alloc via shared Arc).
     pub fn with_builtin_defaults() -> Self {
         let mut policy = Self::new();
-        policy.builtin_rules = rules::default_rules_with_danger();
+        policy.builtin_rules = rules::shared_default_rules();
         policy
     }
 
     pub fn with_permissive_defaults() -> Self {
         let mut policy = Self::new();
-        policy.builtin_rules = rules::default_rules_with_danger();
+        policy.builtin_rules = rules::shared_default_rules();
         policy.permissive_default = true;
         policy
     }
 
     pub fn with_strict_defaults() -> Self {
         let mut policy = Self::new();
-        policy.builtin_rules = rules::default_rules_with_danger();
+        policy.builtin_rules = rules::shared_default_rules();
         // Strict: all non-read-only → Ask
         policy.mode = PermissionMode::Standard;
         policy
@@ -211,7 +231,7 @@ impl PermissionPolicy {
         self.auto_allow_up_to = config.auto_allow_up_to;
         self.config_rules = config.rules.clone();
         self.blacklist = config.blacklist.clone();
-        self.sandbox_paths = config
+        let expanded_paths: Vec<PathBuf> = config
             .sandbox_paths
             .iter()
             .map(|s| {
@@ -219,6 +239,7 @@ impl PermissionPolicy {
                 PathBuf::from(expanded)
             })
             .collect();
+        self.set_sandbox_paths_inner(expanded_paths);
 
         // Load persistent whitelist
         self.whitelist.load_persistent(config.whitelist.clone());
@@ -237,7 +258,7 @@ impl PermissionPolicy {
     }
 
     pub fn with_sandbox_paths(mut self, paths: Vec<PathBuf>) -> Self {
-        self.sandbox_paths = paths;
+        self.set_sandbox_paths_inner(paths);
         self
     }
 
@@ -247,7 +268,7 @@ impl PermissionPolicy {
         self.auto_allow_up_to = config.auto_allow_up_to;
         self.config_rules = config.rules.clone();
         self.blacklist = config.blacklist.clone();
-        self.sandbox_paths = config
+        let expanded_paths: Vec<PathBuf> = config
             .sandbox_paths
             .iter()
             .map(|s| {
@@ -255,6 +276,7 @@ impl PermissionPolicy {
                 PathBuf::from(expanded)
             })
             .collect();
+        self.set_sandbox_paths_inner(expanded_paths);
         self.whitelist.load_persistent(config.whitelist.clone());
     }
 
@@ -272,7 +294,7 @@ impl PermissionPolicy {
         danger: DangerLevel,
         level: ApprovalLevel,
     ) {
-        self.builtin_rules.push((pattern, danger, level));
+        self.extra_builtin_rules.push((pattern, danger, level));
     }
 
     // ── Whitelist access ─────────────────────────────────────────
@@ -526,7 +548,7 @@ impl PermissionPolicy {
             return PermissionDecision::Deny(format!("Tool '{}' denied: {}", tool_name, reason));
         }
 
-        for (pattern, rule_danger, level) in &self.builtin_rules {
+        for (pattern, rule_danger, level) in self.iter_builtin_rules() {
             if danger > *rule_danger {
                 continue;
             }
@@ -630,9 +652,8 @@ impl PermissionPolicy {
             return Ok(());
         }
         let target = canonicalize_target(file_path, working_dir);
-        for sandbox in &self.sandbox_paths {
-            let sandbox_canon = canonicalize_path(sandbox);
-            if target.starts_with(&sandbox_canon) {
+        for sandbox_canon in &self.canonical_sandbox_paths {
+            if target.starts_with(sandbox_canon) {
                 return Ok(());
             }
         }
@@ -678,7 +699,7 @@ impl PermissionPolicy {
         }
 
         // Other tools: use the danger annotated on built-in rules.
-        for (pattern, danger, _) in &self.builtin_rules {
+        for (pattern, danger, _) in self.iter_builtin_rules() {
             if pattern.matches_tool(tool_name) {
                 return *danger;
             }

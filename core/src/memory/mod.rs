@@ -29,7 +29,8 @@ use self::storage::Storage;
 pub use self::lifecycle::LifecycleReport;
 pub use self::recall::MemoryStats;
 pub use self::recall_gate::{
-    RECALL_HINT, RecallIntent, format_recall_results, intent_for_mode, route_recall_intent,
+    RECALL_HINT, RecallIntent, format_recall_results, intent_for_mode, intent_for_proactive,
+    route_recall_intent,
 };
 pub use self::salience::{MemoryCategory, SalienceConfig, SalienceScorer, ScoredRecord};
 
@@ -47,7 +48,7 @@ pub struct MemoryManager {
     consolidator: MemoryConsolidator,
     session_id: String,
     bm25: Option<BM25Index>,
-    hnsw: Option<HNSWIndex>,
+    hnsw: Option<Arc<HNSWIndex>>,
     /// Max index entries before oldest entries are evicted (default: 10000).
     /// None means unbounded. This applies to BM25 and HNSW fallback.
     max_index_entries: Option<usize>,
@@ -108,7 +109,7 @@ impl MemoryManager {
             consolidator,
             session_id,
             bm25,
-            hnsw,
+            hnsw: hnsw.map(Arc::new),
             max_index_entries: Some(10_000),
             insertion_order: std::cell::RefCell::new(std::collections::VecDeque::new()),
             completed_turns: AtomicU64::new(completed_turns),
@@ -162,7 +163,7 @@ impl MemoryManager {
             consolidator,
             session_id,
             bm25,
-            hnsw,
+            hnsw: hnsw.map(Arc::new),
             max_index_entries: Some(10_000),
             insertion_order: std::cell::RefCell::new(std::collections::VecDeque::new()),
             completed_turns: AtomicU64::new(completed_turns),
@@ -209,7 +210,7 @@ impl MemoryManager {
 
     /// Borrow the HNSW index if enabled.
     pub fn hnsw(&self) -> Option<&HNSWIndex> {
-        self.hnsw.as_ref()
+        self.hnsw.as_deref()
     }
 
     /// Inject BM25 index after construction.
@@ -219,7 +220,48 @@ impl MemoryManager {
 
     /// Inject HNSW index after construction.
     pub fn set_hnsw(&mut self, hnsw: HNSWIndex) {
-        self.hnsw = Some(hnsw);
+        self.hnsw = Some(Arc::new(hnsw));
+    }
+
+    /// Seed the FIFO eviction queue with startup-loaded record IDs (oldest first)
+    /// so `max_index_entries` is strictly enforced from the first runtime insert.
+    pub fn seed_insertion_order(&mut self, oldest_first_ids: Vec<String>) {
+        if oldest_first_ids.is_empty() {
+            return;
+        }
+        let mut order = self.insertion_order.borrow_mut();
+        let existing: std::collections::HashSet<String> = order.iter().cloned().collect();
+        let mut seeded = std::collections::VecDeque::with_capacity(
+            oldest_first_ids.len() + order.len(),
+        );
+        for id in oldest_first_ids {
+            if !existing.contains(&id) {
+                seeded.push_back(id);
+            }
+        }
+        seeded.append(&mut *order);
+        *order = seeded;
+        drop(order);
+        self.enforce_index_limit();
+    }
+
+    /// Evict deleted SQLite recall IDs from in-RAM BM25, HNSW, and the FIFO queue.
+    pub fn evict_ids(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(ref bm25) = self.bm25 {
+            for id in ids {
+                let _ = bm25.delete(id);
+            }
+        }
+        if let Some(ref hnsw) = self.hnsw {
+            hnsw.remove_ids(ids);
+        }
+        let dead: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        self.insertion_order
+            .borrow_mut()
+            .retain(|id| !dead.contains(id.as_str()));
     }
 
     /// Build BM25 index from all recall records in SQLite.
@@ -234,6 +276,12 @@ impl MemoryManager {
     /// `MemoryManager` lock. Bounded to the newest `DEFAULT_MAX_INDEX_ENTRIES`
     /// records so startup RAM stays O(1) on large databases.
     pub fn build_bm25_from(storage: &Storage) -> Result<BM25Index> {
+        Self::build_bm25_with_ids_from(storage).map(|(index, _)| index)
+    }
+
+    /// Build BM25 index from `storage` and return loaded record IDs (oldest first)
+    /// for seeding [`MemoryManager::seed_insertion_order`].
+    pub fn build_bm25_with_ids_from(storage: &Storage) -> Result<(BM25Index, Vec<String>)> {
         let db = storage.conn();
         let mut stmt = db.prepare(
             "SELECT id, content FROM recall_memory ORDER BY created_at DESC LIMIT ?1",
@@ -246,7 +294,9 @@ impl MemoryManager {
             .collect();
         drop(stmt);
         drop(db);
-        BM25Index::from_records(&records)
+        let oldest_first_ids: Vec<String> = records.iter().rev().map(|(id, _)| id.clone()).collect();
+        let index = BM25Index::from_records(&records)?;
+        Ok((index, oldest_first_ids))
     }
 
     /// Build HNSW index from all recall records with embeddings.
@@ -287,8 +337,15 @@ impl MemoryManager {
     /// `MemoryManager` lock. Bounded to the newest `DEFAULT_MAX_INDEX_ENTRIES`
     /// records so startup RAM stays O(1) on large databases.
     pub fn build_hnsw_from(storage: &Storage) -> Result<HNSWIndex> {
+        Self::build_hnsw_with_ids_from(storage).map(|(index, _)| index)
+    }
+
+    /// Build HNSW index from `storage` and return loaded record IDs (oldest first).
+    pub fn build_hnsw_with_ids_from(storage: &Storage) -> Result<(HNSWIndex, Vec<String>)> {
         let records = Self::load_recall_embeddings(storage, DEFAULT_MAX_INDEX_ENTRIES)?;
-        HNSWIndex::from_records(records)
+        let oldest_first_ids: Vec<String> = records.iter().rev().map(|(id, _)| id.clone()).collect();
+        let index = HNSWIndex::from_records(records)?;
+        Ok((index, oldest_first_ids))
     }
 
     /// Set the maximum number of index entries before oldest entries are evicted.
@@ -362,21 +419,43 @@ impl MemoryManager {
         }
 
         // Sync to HNSW index if enabled (fallback pool for immutable index,
-        // auto-rebuilt in place once it reaches HNSW_AUTO_REBUILD_THRESHOLD).
+        // auto-rebuilt lock-free in background once it reaches HNSW_AUTO_REBUILD_THRESHOLD).
         if let Some(ref hnsw) = self.hnsw
             && !embedding.is_empty()
         {
             let normalized = hnsw::normalize_embedding(&embedding);
             hnsw.add_fallback(id.clone(), normalized);
-            if hnsw.fallback_count() >= HNSW_AUTO_REBUILD_THRESHOLD {
+            if hnsw.fallback_count() >= HNSW_AUTO_REBUILD_THRESHOLD && hnsw.try_begin_rebuild() {
                 let limit = self.max_index_entries.unwrap_or(DEFAULT_MAX_INDEX_ENTRIES);
-                match Self::load_recall_embeddings(&self.recall.storage(), limit) {
-                    Ok(records) => {
-                        hnsw.rebuild_in_place(records);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let storage = self.recall.storage();
+                    let hnsw_arc = Arc::clone(hnsw);
+                    handle.spawn_blocking(move || {
+                        match Self::load_recall_embeddings(&storage, limit) {
+                            Ok(records) => {
+                                let built = HNSWIndex::build_graph(records);
+                                hnsw_arc.swap_rebuilt_graph(built);
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "Background HNSW auto-rebuild failed; retaining fallback pool"
+                                );
+                            }
+                        }
+                        hnsw_arc.finish_rebuild();
+                    });
+                } else {
+                    // Synchronous fallback for non-Tokio callers / unit tests.
+                    match Self::load_recall_embeddings(&self.recall.storage(), limit) {
+                        Ok(records) => {
+                            hnsw.rebuild_in_place(records);
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "HNSW auto-rebuild failed; retaining fallback pool");
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "HNSW auto-rebuild failed; retaining fallback pool");
-                    }
+                    hnsw.finish_rebuild();
                 }
             }
         }
@@ -467,7 +546,7 @@ impl MemoryManager {
         }
 
         // Phase 2: Load records from SQLite by ID, preserve BM25 order
-        let db = self.recall.storage_conn();
+        let db = self.recall.read_conn();
         let placeholders = bm25_ids
             .iter()
             .enumerate()
@@ -476,7 +555,7 @@ impl MemoryManager {
             .join(", ");
 
         let sql = format!(
-            "SELECT id, session_id, role, content, embedding, importance, \
+            "SELECT id, session_id, role, content, importance, \
              COALESCE(memory_strength, 1.0), COALESCE(access_count, 0), \
              last_accessed_at, COALESCE(category, 'Conversation'), created_at \
              FROM recall_memory WHERE id IN ({})",
@@ -493,7 +572,7 @@ impl MemoryManager {
             .prepare_cached(&sql)
             .context("failed to prepare bm25 search query")?;
         let rows = stmt.query_map(param_refs.as_slice(), |row| {
-            recall::RecallMemory::parse_recall_row_static(row)
+            recall::RecallMemory::parse_recall_row_without_embedding(row)
         })?;
 
         // Collect records, sort into BM25 order, truncate
@@ -550,7 +629,7 @@ impl MemoryManager {
             .join(", ");
 
         let sql = format!(
-            "SELECT id, session_id, role, content, embedding, importance, \
+            "SELECT id, session_id, role, content, importance, \
              COALESCE(memory_strength, 1.0), COALESCE(access_count, 0), \
              last_accessed_at, COALESCE(category, 'Conversation'), created_at \
              FROM recall_memory WHERE id IN ({})",
@@ -566,12 +645,12 @@ impl MemoryManager {
         // Block-scope db so it drops before bump_strength_batch
         // (which acquires its own storage_conn — same mutex = deadlock).
         let (results, bump_ids) = {
-            let db = self.recall.storage_conn();
+            let db = self.recall.read_conn();
             let mut stmt = db
                 .prepare_cached(&sql)
                 .context("failed to prepare bm25+salience query")?;
             let rows = stmt.query_map(param_refs.as_slice(), |row| {
-                recall::RecallMemory::parse_recall_row_static(row)
+                recall::RecallMemory::parse_recall_row_without_embedding(row)
             })?;
 
             let mut scored: Vec<(f32, recall::RecallRecord)> = Vec::new();
@@ -637,7 +716,7 @@ impl MemoryManager {
 
         // Phase 4-5: Load from SQLite + score (block-scoped for db drop)
         let (results, bump_ids) = {
-            let db = self.recall.storage_conn();
+            let db = self.recall.read_conn();
             let placeholders = candidates
                 .iter()
                 .enumerate()
@@ -646,7 +725,7 @@ impl MemoryManager {
                 .join(", ");
 
             let sql = format!(
-                "SELECT id, session_id, role, content, embedding, importance, \
+                "SELECT id, session_id, role, content, importance, \
                  COALESCE(memory_strength, 1.0), COALESCE(access_count, 0), \
                  last_accessed_at, COALESCE(category, 'Conversation'), created_at \
                  FROM recall_memory WHERE id IN ({})",
@@ -663,7 +742,7 @@ impl MemoryManager {
                 .prepare(&sql)
                 .context("failed to prepare hybrid search query")?;
             let rows = stmt.query_map(param_refs.as_slice(), |row| {
-                recall::RecallMemory::parse_recall_row_static(row)
+                recall::RecallMemory::parse_recall_row_without_embedding(row)
             })?;
 
             let rrf_map: std::collections::HashMap<String, f32> = candidates
@@ -730,7 +809,7 @@ impl MemoryManager {
         }
 
         let (results, bump_ids) = {
-            let db = self.recall.storage_conn();
+            let db = self.recall.read_conn();
             let placeholders = candidates
                 .iter()
                 .enumerate()
@@ -739,7 +818,7 @@ impl MemoryManager {
                 .join(", ");
 
             let sql = format!(
-                "SELECT id, session_id, role, content, embedding, importance, \
+                "SELECT id, session_id, role, content, importance, \
                  COALESCE(memory_strength, 1.0), COALESCE(access_count, 0), \
                  last_accessed_at, COALESCE(category, 'Conversation'), created_at \
                  FROM recall_memory WHERE id IN ({})",
@@ -754,7 +833,7 @@ impl MemoryManager {
 
             let mut stmt = db.prepare(&sql)?;
             let rows = stmt.query_map(param_refs.as_slice(), |row| {
-                recall::RecallMemory::parse_recall_row_static(row)
+                recall::RecallMemory::parse_recall_row_without_embedding(row)
             })?;
 
             let rrf_map: std::collections::HashMap<String, f32> = candidates
@@ -815,9 +894,13 @@ impl MemoryManager {
         self.archival.delete(id)
     }
 
-    /// Run memory consolidation (dedup). Call periodically.
+    /// Run memory consolidation (dedup) and evict removed IDs from in-RAM indexes.
     pub fn consolidate(&self) -> Result<consolidation::ConsolidationReport> {
-        self.consolidator.consolidate()
+        let report = self.consolidator.consolidate()?;
+        if !report.deduped_recall_ids.is_empty() {
+            self.evict_ids(&report.deduped_recall_ids);
+        }
+        Ok(report)
     }
 
     /// Clone the consolidator (lock-free reference).
@@ -860,7 +943,7 @@ impl MemoryManager {
             return Ok(Vec::new());
         }
 
-        let db = self.recall.storage_conn();
+        let db = self.recall.read_conn();
         let placeholders = bm25_ids
             .iter()
             .enumerate()
@@ -870,7 +953,7 @@ impl MemoryManager {
 
         let sql = if role_filter.is_some() {
             format!(
-                "SELECT id, session_id, role, content, embedding, importance, \
+                "SELECT id, session_id, role, content, importance, \
                  COALESCE(memory_strength, 1.0), COALESCE(access_count, 0), \
                  last_accessed_at, COALESCE(category, 'Conversation'), created_at \
                  FROM recall_memory WHERE id IN ({}) AND role = ?{}",
@@ -879,7 +962,7 @@ impl MemoryManager {
             )
         } else {
             format!(
-                "SELECT id, session_id, role, content, embedding, importance, \
+                "SELECT id, session_id, role, content, importance, \
                  COALESCE(memory_strength, 1.0), COALESCE(access_count, 0), \
                  last_accessed_at, COALESCE(category, 'Conversation'), created_at \
                  FROM recall_memory WHERE id IN ({})",
@@ -898,7 +981,7 @@ impl MemoryManager {
 
         let mut stmt = db.prepare(&sql)?;
         let rows = stmt.query_map(param_refs.as_slice(), |row| {
-            recall::RecallMemory::parse_recall_row_static(row)
+            recall::RecallMemory::parse_recall_row_without_embedding(row)
         })?;
 
         let rank: std::collections::HashMap<String, usize> = bm25_ids
@@ -1135,6 +1218,83 @@ mod tests {
         assert!(
             hits.contains(&last_id),
             "rebuilt HNSW graph should still return newly folded records"
+        );
+    }
+
+    #[test]
+    fn run_lifecycle_promotes_high_importance_without_deadlock_and_evicts_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("lifecycle_promote.db");
+        let mut memory =
+            MemoryManager::without_embedding(db_path.to_str().unwrap(), 2000, None).unwrap();
+        memory.set_bm25(BM25Index::new().unwrap());
+        memory.set_hnsw(HNSWIndex::new());
+
+        // Insert a high-importance recall row directly (importance = 0.95 >= 0.85).
+        let id = memory
+            .recall()
+            .store_raw("sess-life", "user", "critical architectural invariant", 0.95)
+            .unwrap();
+        memory
+            .bm25()
+            .unwrap()
+            .insert(&id, "critical architectural invariant")
+            .unwrap();
+        memory
+            .hnsw()
+            .unwrap()
+            .add_fallback(id.clone(), vec![1.0, 0.0, 0.0, 0.0]);
+
+        // Previously deadlocked inside RecallMemory::promote_to_archival -> ArchivalMemory::insert_with_embedding!
+        let report = memory.run_lifecycle().expect("run_lifecycle must not deadlock");
+        assert_eq!(report.promoted, 1);
+
+        // Promoted row moved to archival and evicted from BM25 + HNSW.
+        assert!(memory.search_archival("architectural", 5).unwrap().len() == 1);
+        assert!(memory.bm25().unwrap().search("architectural", 5).unwrap().is_empty());
+        assert!(!memory.hnsw().unwrap().search(&[1.0, 0.0, 0.0, 0.0], 5).contains(&id));
+    }
+
+    #[test]
+    fn startup_insertion_order_strictly_enforces_max_index_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("evict_seed.db");
+        let mut memory =
+            MemoryManager::without_embedding(db_path.to_str().unwrap(), 2000, None).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            ids.push(
+                memory
+                    .recall()
+                    .store("sess-seed", "user", &format!("startup_item_{i}"), None)
+                    .unwrap(),
+            );
+        }
+        let (bm25, loaded_ids) = MemoryManager::build_bm25_with_ids_from(&memory.storage()).unwrap();
+        memory.set_max_index_entries(Some(5));
+        memory.set_bm25(bm25);
+        memory.seed_insertion_order(loaded_ids);
+
+        // Inserting 1 new record must immediately evict the oldest startup record ("startup_item_0").
+        memory
+            .store_conversation("user", "brand_new_entry_5")
+            .unwrap();
+        assert!(
+            memory
+                .bm25()
+                .unwrap()
+                .search("startup_item_0", 5)
+                .unwrap()
+                .is_empty(),
+            "oldest startup-seeded record should be evicted on the very first overflow insert"
+        );
+        assert!(
+            !memory
+                .bm25()
+                .unwrap()
+                .search("brand_new_entry_5", 5)
+                .unwrap()
+                .is_empty()
         );
     }
 }
