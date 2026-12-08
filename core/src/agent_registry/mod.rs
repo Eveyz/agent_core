@@ -12,6 +12,7 @@
 pub mod definition;
 pub mod history;
 pub mod memory;
+pub mod persona_memory;
 pub mod runner;
 pub mod skill_drafts;
 
@@ -25,6 +26,15 @@ pub use history::{
     record as history_record,
 };
 pub use memory::{AgentMemoryRecord, AgentMemoryStore};
+pub use persona_memory::{
+    AGENT_MEMORY_BUDGET_CHARS, AGENT_MEMORY_SECTIONS, AgentChannelMembershipSummary,
+    AgentNoteOutcome, AgentPersonaMemoryView, SHARED_GLOBAL_PROFILE_BUDGET_CHARS,
+    append_agent_note_at, backup_path_for, format_agent_identity_block,
+    format_agent_memory_prompt, list_agent_channels, query_agent_activity_digest,
+    read_agent_memory_at, register_agent_history_tool, register_agent_memory_tool,
+    remove_agent_note_at, reorganize_agent_memory_at, restore_agent_memory_backup_at,
+    write_agent_memory_at,
+};
 pub use runner::{
     AssembledProjectedRequest, CustomAgentContextMode, CustomAgentInvocation, CustomAgentRunResult,
     CustomAgentRunner, assemble_projected_request, merge_trusted_runtime_context,

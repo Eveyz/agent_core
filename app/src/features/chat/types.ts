@@ -90,8 +90,17 @@ export interface NoticeBlock {
 }
 
 export type TurnBlock =
-  | { type: 'assistant'; text: string; isStreaming: boolean; message_id?: string }
-  | { type: 'thinking'; text: string; isStreaming: boolean; message_id?: string; startTime?: number; endTime?: number }
+  | { type: 'assistant'; text: string; isStreaming: boolean; message_id?: string; _retryPartial?: boolean }
+  | {
+      type: 'thinking';
+      text: string;
+      isStreaming: boolean;
+      message_id?: string;
+      startTime?: number;
+      endTime?: number;
+      _inlineThinkOpen?: boolean;
+      _retryPartial?: boolean;
+    }
   | { type: 'tool'; call_id: string; name: string; args?: unknown; result: string; active: boolean; is_error: boolean; startTime?: number; endTime?: number; phase?: 'preparing' | 'running'; stream_index?: number; hint_path?: string }
   | { type: 'approval'; prompt_id: string; tool_name: string; tool_input: unknown; danger_level: string; explanation: string; status: 'pending' | 'approved' | 'denied' }
   | {
@@ -108,8 +117,17 @@ export type TurnBlock =
 
 /** Same shape as TurnBlock, minus nested `subagent_ref` (subagents don't spawn further). */
 export type SubagentBlock =
-  | { type: 'assistant'; text: string; isStreaming: boolean; message_id?: string }
-  | { type: 'thinking'; text: string; isStreaming: boolean; message_id?: string; startTime?: number; endTime?: number }
+  | { type: 'assistant'; text: string; isStreaming: boolean; message_id?: string; _retryPartial?: boolean }
+  | {
+      type: 'thinking';
+      text: string;
+      isStreaming: boolean;
+      message_id?: string;
+      startTime?: number;
+      endTime?: number;
+      _inlineThinkOpen?: boolean;
+      _retryPartial?: boolean;
+    }
   | { type: 'tool'; call_id: string; name: string; args?: unknown; result: string; active: boolean; is_error: boolean; startTime?: number; endTime?: number; phase?: 'preparing' | 'running'; stream_index?: number; hint_path?: string }
   | { type: 'approval'; prompt_id: string; tool_name: string; tool_input: unknown; danger_level: string; explanation: string; status: 'pending' | 'approved' | 'denied' }
   | {

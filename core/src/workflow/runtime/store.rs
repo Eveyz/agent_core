@@ -209,6 +209,9 @@ impl SqliteWorkflowStore {
                 CREATE INDEX IF NOT EXISTS idx_durable_workflow_runs_status
                     ON durable_workflow_runs(status);
 
+                CREATE INDEX IF NOT EXISTS idx_durable_workflow_runs_program_hash
+                    ON durable_workflow_runs(program_hash);
+
                 CREATE TABLE IF NOT EXISTS durable_workflow_revisions (
                     id TEXT PRIMARY KEY,
                     program_hash TEXT NOT NULL,
@@ -306,7 +309,7 @@ impl WorkflowStore for SqliteWorkflowStore {
     }
 
     fn load(&self, run_id: &RunId) -> Result<StoredRun> {
-        let conn = self.storage.conn();
+        let conn = self.storage.read_conn();
         let row = conn
             .query_row(
                 r#"
@@ -331,8 +334,8 @@ impl WorkflowStore for SqliteWorkflowStore {
     }
 
     fn history(&self, run_id: &RunId, after_sequence: Option<u64>) -> Result<Vec<WorkflowEvent>> {
-        let conn = self.storage.conn();
-        let mut statement = conn.prepare(
+        let conn = self.storage.read_conn();
+        let mut statement = conn.prepare_cached(
             r#"
             SELECT sequence, event, created_at
             FROM durable_workflow_events
@@ -388,11 +391,12 @@ impl WorkflowStore for SqliteWorkflowStore {
     ) -> Result<Vec<WorkflowEvent>> {
         let mut conn = self.storage.conn();
         let transaction = conn.transaction()?;
-        let last: Option<i64> = transaction.query_row(
-            "SELECT MAX(sequence) FROM durable_workflow_events WHERE run_id = ?1",
-            params![run_id.0],
-            |row| row.get(0),
-        )?;
+        let last: Option<i64> = {
+            let mut max_stmt = transaction.prepare_cached(
+                "SELECT MAX(sequence) FROM durable_workflow_events WHERE run_id = ?1",
+            )?;
+            max_stmt.query_row(params![run_id.0], |row| row.get(0))?
+        };
         let last = last.ok_or_else(|| anyhow::anyhow!("workflow run not found: {}", run_id.0))?;
         if last as u64 != expected_last_sequence {
             return Err(HistoryConflict {
@@ -406,45 +410,47 @@ impl WorkflowStore for SqliteWorkflowStore {
         let created_at = Utc::now().to_rfc3339();
         let mut appended = Vec::with_capacity(events.len());
         let mut projected_status = None;
-        for (index, kind) in events.into_iter().enumerate() {
-            let sequence = expected_last_sequence + index as u64 + 1;
-            transaction.execute(
+        {
+            let mut insert_stmt = transaction.prepare_cached(
                 r#"
                 INSERT INTO durable_workflow_events (run_id, sequence, event, created_at)
                 VALUES (?1, ?2, ?3, ?4)
                 "#,
-                params![
+            )?;
+            for (index, kind) in events.into_iter().enumerate() {
+                let sequence = expected_last_sequence + index as u64 + 1;
+                insert_stmt.execute(params![
                     run_id.0,
                     sequence as i64,
                     serde_json::to_string(&kind)?,
                     created_at,
-                ],
-            )?;
-            projected_status = status_projection(&kind).or(projected_status);
-            appended.push(WorkflowEvent {
-                run_id: run_id.clone(),
-                sequence,
-                created_at: created_at.clone(),
-                kind,
-            });
+                ])?;
+                projected_status = status_projection(&kind).or(projected_status);
+                appended.push(WorkflowEvent {
+                    run_id: run_id.clone(),
+                    sequence,
+                    created_at: created_at.clone(),
+                    kind,
+                });
+            }
         }
         if let Some(status) = projected_status {
-            transaction.execute(
+            let mut update_stmt = transaction.prepare_cached(
                 r#"
                 UPDATE durable_workflow_runs
                 SET status = ?2, updated_at = ?3
                 WHERE id = ?1
                 "#,
-                params![run_id.0, status, created_at],
             )?;
+            update_stmt.execute(params![run_id.0, status, created_at])?;
         }
         transaction.commit()?;
         Ok(appended)
     }
 
     fn recoverable_runs(&self) -> Result<Vec<RunId>> {
-        let conn = self.storage.conn();
-        let mut statement = conn.prepare(
+        let conn = self.storage.read_conn();
+        let mut statement = conn.prepare_cached(
             r#"
             SELECT id
             FROM durable_workflow_runs
@@ -497,13 +503,12 @@ impl WorkflowStore for SqliteWorkflowStore {
     }
 
     fn load_revision(&self, revision_id: &WorkflowRevisionId) -> Result<WorkflowSpec> {
-        let conn = self.storage.conn();
-        let encoded = conn
-            .query_row(
-                "SELECT spec FROM durable_workflow_revisions WHERE id = ?1",
-                params![revision_id.0],
-                |row| row.get::<_, String>(0),
-            )
+        let conn = self.storage.read_conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT spec FROM durable_workflow_revisions WHERE id = ?1",
+        )?;
+        let encoded = stmt
+            .query_row(params![revision_id.0], |row| row.get::<_, String>(0))
             .optional()?
             .ok_or_else(|| anyhow::anyhow!("workflow revision not found: {}", revision_id.0))?;
         serde_json::from_str(&encoded).context("invalid persisted workflow revision")
@@ -548,9 +553,12 @@ mod tests {
                     schema_version: 1,
                     nodes: vec![NodeSpec {
                         key: NodeKey::from("output"),
+                        label: String::new(),
                         kind: NodeKind::Output,
                         inputs: BTreeMap::new(),
                         after: Vec::new(),
+                        output_key: String::new(),
+                        when: None,
                         retry: RetryPolicy::default(),
                         timeout_ms: None,
                         effect: EffectPolicy::Pure,

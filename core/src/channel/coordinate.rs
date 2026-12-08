@@ -153,8 +153,9 @@ pub const ROOM_TALK_CONTRACT: &str = "\
 You are a member of a shared group channel.
 
 Speak in your own voice, as a teammate in this conversation.
+- Give one concise, high-signal contribution from your role's perspective.
 - If you have nothing useful to add, call the `pass_turn` tool (or reply with exactly `(pass)` if tools are unavailable).
-- To hand off a sub-task or ask a specific teammate to act, prefer calling `handoff_to(target_agent, task, artifacts)` so they receive a clear task and delegation card. You may also write `@TheirName` using the channel member names.
+- Writing `@TheirName` in plain text is only a mention and does NOT summon them. To actually hand off a task to a teammate, call `handoff_to(target_agent, task, artifacts)`.
 - Use `update_room_board` to record shared decisions, findings, or produced artifacts so teammates stay aligned.
 Do not emit COMPLETED, VERIFIED, CHANGES_REQUESTED, BLOCKED, or NO_REPLY in visible chat.";
 
@@ -170,8 +171,8 @@ Before acting:
 - Base claims on actual files, commands, and test results. Never invent command output.
 - Never claim another agent's work as your own.
 
-Collaboration tools (prefer these over plain prose mentions):
-- `handoff_to(target_agent, task, artifacts)`: delegate follow-up work or review to a teammate (multiple read-only teammates may run concurrently).
+Collaboration tools:
+- `handoff_to(target_agent, task, artifacts)`: explicitly delegate a sub-task to a teammate (plain-text `@Name` mentions do NOT summon anyone; max handoff depth is 2, never bounce work in loops).
 - `update_room_board(...)`: persist key decisions, findings, open questions, or artifacts for the whole room.
 - `pass_turn(reason)`: silently skip an optional turn when previous work is already complete and you have nothing concrete to add.
 
@@ -193,32 +194,42 @@ pub fn coordinate_with_history(
     classifier: Option<&dyn IntentClassifier>,
     recent_history: &[(String, String)],
 ) -> CoordinationDecision {
-    if let Some(forced) = parse_instructions_mode(&input.channel.instructions) {
-        return decision_for_forced_mode(input, forced);
-    }
+    // 1. Explicit @mentions always route directly to the named member(s).
     if !input.mentioned_agent_ids.is_empty() {
         return mentioned_decision(input);
     }
+    // 2. Direct 1:1 chats always route straight to the single agent.
     if input.channel.is_direct() || input.channel.members.len() <= 1 {
         let lead = lead_id(input.channel);
         return single_owner(input, lead);
     }
+    // 3. Explicit channel collaboration mode setting (`roundtable` = 1 wave each).
+    if input
+        .channel
+        .collaboration_mode
+        .eq_ignore_ascii_case("roundtable")
+    {
+        return discussion(input, false);
+    }
+    // 4. Explicit mode directives in channel instructions (e.g. pipeline / roundtable).
+    if let Some(forced) = parse_instructions_mode(&input.channel.instructions) {
+        return decision_for_forced_mode(input, forced);
+    }
+    // 5. Optional injected intent classifier (disabled by default in favor of deterministic Lead-first).
     if let Some(classifier) = classifier {
         if let Some(intent) = classifier.classify_with_history(&input, recent_history) {
             return apply_classified(input, intent);
         }
     }
-    fallback_roles(input)
+    // 6. Default for multi-agent channels: Lead-first orchestration.
+    // The Lead responds directly for simple requests or delegates via `handoff_to`.
+    let lead = lead_id(input.channel);
+    single_owner(input, lead)
 }
 
 fn fallback_roles(input: CoordinationInput<'_>) -> CoordinationDecision {
     let lead = lead_id(input.channel);
-    let reviewers = reviewer_ids(input.members, &lead);
-    if reviewers.is_empty() {
-        single_owner(input, lead)
-    } else {
-        work_then_review(input, lead, reviewers)
-    }
+    single_owner(input, lead)
 }
 
 fn decision_for_forced_mode(
@@ -256,13 +267,22 @@ fn decision_for_forced_mode(
 
 fn mentioned_decision(input: CoordinationInput<'_>) -> CoordinationDecision {
     let agent_ids = unique_mentioned(&input);
-    let invited_everyone =
-        !input.channel.members.is_empty() && agent_ids.len() >= input.channel.members.len();
+    if agent_ids.len() == 1 {
+        return CoordinationDecision {
+            mode: ChannelRunMode::SingleOwner,
+            plan: SpeakerPlan {
+                agent_ids,
+                optional_reply: false,
+                mode: ChannelRunMode::SingleOwner,
+                ..SpeakerPlan::default()
+            },
+        };
+    }
     CoordinationDecision {
         mode: ChannelRunMode::Discussion,
         plan: SpeakerPlan {
             agent_ids,
-            optional_reply: !invited_everyone,
+            optional_reply: false,
             mode: ChannelRunMode::Discussion,
             ..SpeakerPlan::default()
         },
@@ -454,7 +474,11 @@ pub fn parse_instructions_mode(instructions: &str) -> Option<ChannelRunMode> {
         Some(ChannelRunMode::WorkThenReview)
     } else if lower.contains("single owner") || lower.contains("只派") {
         Some(ChannelRunMode::SingleOwner)
-    } else if lower.contains("discussion") || lower.contains("群聊") {
+    } else if lower.contains("roundtable")
+        || lower.contains("圆桌")
+        || lower.contains("discussion")
+        || lower.contains("群聊")
+    {
         Some(ChannelRunMode::Discussion)
     } else {
         None
@@ -750,6 +774,7 @@ mod tests {
             lead_agent_id: "coder".into(),
             session_id: "s".into(),
             instructions: String::new(),
+            collaboration_mode: "lead".into(),
             unread_count: 0,
             created_at: String::new(),
             updated_at: String::new(),
@@ -792,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn unaddressed_team_falls_back_to_work_then_review() {
+    fn unaddressed_team_defaults_to_lead_first() {
         let (channel, members) = team();
         let decision = coordinate(CoordinationInput {
             channel: &channel,
@@ -800,8 +825,27 @@ mod tests {
             mentioned_agent_ids: &[],
             members: &members,
         });
-        assert_eq!(decision.mode, ChannelRunMode::WorkThenReview);
+        assert_eq!(decision.mode, ChannelRunMode::SingleOwner);
+        assert_eq!(decision.plan.agent_ids, ["coder"]);
+        assert!(!decision.plan.optional_reply);
+    }
+
+    #[test]
+    fn roundtable_mode_invites_all_members_for_one_wave() {
+        let (mut channel, members) = team();
+        channel.collaboration_mode = "roundtable".into();
+        let decision = coordinate_with(
+            CoordinationInput {
+                channel: &channel,
+                user_text: "聊聊方案风险",
+                mentioned_agent_ids: &[],
+                members: &members,
+            },
+            Some(&PanicClassifier),
+        );
+        assert_eq!(decision.mode, ChannelRunMode::Discussion);
         assert_eq!(decision.plan.agent_ids, ["coder", "debugger"]);
+        assert!(!decision.plan.optional_reply);
     }
 
     #[test]
@@ -816,8 +860,9 @@ mod tests {
             },
             Some(&PanicClassifier),
         );
+        assert_eq!(decision.mode, ChannelRunMode::SingleOwner);
         assert_eq!(decision.plan.agent_ids, ["debugger"]);
-        assert!(decision.plan.optional_reply);
+        assert!(!decision.plan.optional_reply);
     }
 
     #[test]

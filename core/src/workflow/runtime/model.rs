@@ -12,7 +12,7 @@ pub struct RunId(pub String);
 #[serde(transparent)]
 pub struct WorkflowRevisionId(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct NodeKey(pub String);
 
@@ -36,14 +36,40 @@ fn default_schema_version() -> u32 {
     1
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchGuard {
+    pub router: NodeKey,
+    pub branch: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeMetrics {
+    #[serde(default)]
+    pub token_input: u64,
+    #[serde(default)]
+    pub token_output: u64,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub iterations: u32,
+    #[serde(default)]
+    pub model_used: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub key: NodeKey,
+    #[serde(default)]
+    pub label: String,
     pub kind: NodeKind,
     #[serde(default)]
     pub inputs: BTreeMap<String, ValueExpr>,
     #[serde(default)]
     pub after: Vec<NodeKey>,
+    #[serde(default)]
+    pub output_key: String,
+    #[serde(default)]
+    pub when: Option<BranchGuard>,
     #[serde(default)]
     pub retry: RetryPolicy,
     #[serde(default)]
@@ -80,6 +106,19 @@ pub enum NodeKind {
         #[serde(default)]
         config: Value,
     },
+    Loop {
+        body: Box<WorkflowSpec>,
+        #[serde(default = "default_loop_max_iterations")]
+        max_iterations: u32,
+        #[serde(default)]
+        exit_field: String,
+        #[serde(default)]
+        exit_value: String,
+    },
+}
+
+fn default_loop_max_iterations() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +141,14 @@ pub enum ValueExpr {
     },
     Array {
         items: Vec<ValueExpr>,
+    },
+    StateKey {
+        key: String,
+        #[serde(default)]
+        pointer: String,
+    },
+    Template {
+        template: String,
     },
 }
 
@@ -314,6 +361,12 @@ pub struct NodeSnapshot {
     pub error: String,
     #[serde(default)]
     pub retryable: bool,
+    #[serde(default)]
+    pub metrics: NodeMetrics,
+    #[serde(default)]
+    pub waiting_signal: String,
+    #[serde(default)]
+    pub waiting_prompt: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +376,8 @@ pub struct RunSnapshot {
     pub status: RunStatus,
     pub last_sequence: u64,
     pub nodes: BTreeMap<NodeKey, NodeSnapshot>,
+    #[serde(default)]
+    pub state: BTreeMap<String, Value>,
     #[serde(default)]
     pub output: Value,
     #[serde(default)]
@@ -375,6 +430,13 @@ pub enum WorkflowEventKind {
     NodeWaiting {
         node: NodeKey,
         signal: String,
+        #[serde(default)]
+        prompt: String,
+    },
+    NodeSkipped {
+        node: NodeKey,
+        #[serde(default)]
+        reason: String,
     },
     TimerScheduled {
         node: NodeKey,

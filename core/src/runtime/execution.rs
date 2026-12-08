@@ -64,10 +64,13 @@ pub struct ExecutionState {
     pub resume_hint: Option<String>,
     /// How many times we blocked a premature Final in Execute.
     pub final_blocks: u8,
+    /// Normalized text of the previous blocked premature Final, used to detect
+    /// prose-regeneration loops and stop blocking early.
+    pub last_blocked_final_text: Option<String>,
 }
 
 const ARTIFACT_CAP: usize = 12;
-const MAX_FINAL_BLOCKS: u8 = 5;
+const MAX_FINAL_BLOCKS: u8 = 3;
 
 impl ExecutionState {
     pub fn new() -> Self {
@@ -99,6 +102,7 @@ impl ExecutionState {
 
     /// Sync phase + active step from the current todo list.
     pub fn sync_from_todos(&mut self, list: &TodoList) {
+        self.last_blocked_final_text = None;
         if list.items.is_empty() {
             if self.phase == ExecutionPhase::Execute || self.phase == ExecutionPhase::Verify {
                 self.phase = ExecutionPhase::Plan;
@@ -190,6 +194,33 @@ impl ExecutionState {
 
     pub fn note_final_blocked(&mut self) {
         self.final_blocks = self.final_blocks.saturating_add(1);
+    }
+
+    /// Record a blocked text-only Final along with its visible text so a
+    /// repeat regeneration on the next turn is detected and allowed through.
+    pub fn note_final_blocked_text(&mut self, text: &str) {
+        self.note_final_blocked();
+        let normalized = normalize_prose_for_dedup(text);
+        if !normalized.is_empty() {
+            self.last_blocked_final_text = Some(normalized);
+        }
+    }
+
+    pub fn clear_blocked_final(&mut self) {
+        self.last_blocked_final_text = None;
+    }
+
+    /// True if `text` substantially duplicates the previous blocked text-only
+    /// Final (e.g., model ignored the nudge and regenerated the same long draft).
+    pub fn is_repeated_blocked_final(&self, text: &str) -> bool {
+        let Some(prev) = self.last_blocked_final_text.as_deref() else {
+            return false;
+        };
+        let curr = normalize_prose_for_dedup(text);
+        if prev.is_empty() || curr.is_empty() {
+            return false;
+        }
+        prose_is_near_duplicate(prev, &curr)
     }
 
     /// Build the Segment 7 dashboard text (phase + next + artifacts + rules).
@@ -407,6 +438,38 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn normalize_prose_for_dedup(raw: &str) -> String {
+    let stripped = crate::hygiene::strip_thinking_in_content(raw);
+    stripped.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn prose_is_near_duplicate(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_chars: Vec<char> = a.chars().take(2_000).collect();
+    let b_chars: Vec<char> = b.chars().take(2_000).collect();
+    let min_len = a_chars.len().min(b_chars.len());
+    let max_len = a_chars.len().max(b_chars.len());
+    if min_len < 32 || (min_len as f64 / max_len as f64) < 0.7 {
+        return false;
+    }
+    // Char-trigram Jaccard similarity over the leading 2,000 chars catches
+    // single-character typos (e.g. "大线" vs "大纲") across long documents.
+    use std::collections::HashSet;
+    let grams = |chars: &[char]| -> HashSet<[char; 3]> {
+        chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+    };
+    let ga = grams(&a_chars);
+    let gb = grams(&b_chars);
+    let union = ga.union(&gb).count();
+    if union == 0 {
+        return false;
+    }
+    let intersection = ga.intersection(&gb).count();
+    (intersection as f64 / union as f64) >= 0.75
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +581,24 @@ mod tests {
         assert!(tool_result_is_error("killed\n[exit code: -1]"));
         assert_eq!(parse_exit_code("a\n[exit code: 42]\n"), Some(42));
         assert_eq!(parse_exit_code("no marker"), None);
+    }
+
+    #[test]
+    fn repeated_blocked_final_detects_exact_and_near_duplicate() {
+        let mut st = ExecutionState::new();
+        st.phase = ExecutionPhase::Execute;
+        let draft_v1 = "<think>planning</think>\n# 线性代数完整学习大线 (Comprehensive Linear Algebra)\n*设计目标：系统复习/查漏补缺，涵盖 Jordan 标准型、张量积、谱理论、矩阵函数、Kronecker 积、主子式定理等高阶内容。*";
+        let draft_v2 = "<think>planning again</think>\n# 线性代数完整学习大纲 (Comprehensive Linear Algebra)\n*设计目标：系统复习/查漏补缺，涵盖 Jordan 标准型、张量积、谱理论、矩阵函数、Kronecker 积、主子式定理等高阶内容。*";
+        let different = "I have updated the plan and saved the summary to linear_algebra.md with all 8 modules.";
+
+        assert!(!st.is_repeated_blocked_final(draft_v1));
+        st.note_final_blocked_text(draft_v1);
+        assert!(st.is_repeated_blocked_final(draft_v1));
+        assert!(st.is_repeated_blocked_final(draft_v2));
+        assert!(!st.is_repeated_blocked_final(different));
+
+        let list = TodoList::new();
+        st.sync_from_todos(&list);
+        assert!(!st.is_repeated_blocked_final(draft_v2));
     }
 }

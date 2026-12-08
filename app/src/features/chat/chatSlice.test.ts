@@ -1182,4 +1182,96 @@ describe('durable multi-plan todos', () => {
     );
     expect(state.todo.s1).toHaveLength(1);
   });
+
+  it('keeps multi-chunk inline <think> tags inside thinking blocks without leaking into assistant text', async () => {
+    const { reducer, userMessageSent, runIdSet, agentEventsBatch } = await loadModules();
+    let state = reducer(undefined, { type: '@@INIT' });
+    state = reducer(state, userMessageSent({ text: 'explain SVD', model: 'm1', sessionId: 's1' }));
+    state = reducer(state, runIdSet({ runId: 'run-1', sessionId: 's1' }));
+
+    state = reducer(
+      state,
+      agentEventsBatch([
+        { event: 'turn_started', run_id: 'run-1', turn_id: 'turn-1', index: 0 },
+        { event: 'model_streaming', run_id: 'run-1', turn_id: 'turn-1', message_id: 'm1', delta: { Text: '<think>First reasoning chunk. ' } },
+        { event: 'model_streaming', run_id: 'run-1', turn_id: 'turn-1', message_id: 'm1', delta: { Text: 'Second reasoning chunk.' } },
+        { event: 'model_streaming', run_id: 'run-1', turn_id: 'turn-1', message_id: 'm1', delta: { Text: '</think>\nFinal answer.' } },
+      ]),
+    );
+
+    const turn = state.entries.s1.find((e) => e.type === 'turn');
+    const thinkingBlocks = turn?.blocks?.filter((b) => b.type === 'thinking') ?? [];
+    const assistantBlocks = turn?.blocks?.filter((b) => b.type === 'assistant') ?? [];
+    expect(thinkingBlocks).toHaveLength(1);
+    expect(thinkingBlocks[0].type === 'thinking' && thinkingBlocks[0].text).toBe(
+      'First reasoning chunk. Second reasoning chunk.',
+    );
+    expect(thinkingBlocks[0].type === 'thinking' && thinkingBlocks[0].isStreaming).toBe(false);
+    expect(assistantBlocks).toHaveLength(1);
+    expect(assistantBlocks[0].type === 'assistant' && assistantBlocks[0].text).toBe('\nFinal answer.');
+  });
+
+  it('closes reasoning_content thinking block as soon as visible Text deltas start', async () => {
+    const { reducer, userMessageSent, runIdSet, agentEventsBatch } = await loadModules();
+    let state = reducer(undefined, { type: '@@INIT' });
+    state = reducer(state, userMessageSent({ text: 'hi', model: 'm1', sessionId: 's1' }));
+    state = reducer(state, runIdSet({ runId: 'run-1', sessionId: 's1' }));
+
+    state = reducer(
+      state,
+      agentEventsBatch([
+        { event: 'turn_started', run_id: 'run-1', turn_id: 'turn-1', index: 0 },
+        { event: 'model_streaming', run_id: 'run-1', turn_id: 'turn-1', message_id: 'm1', delta: { Thinking: 'Silent reasoning' } },
+        { event: 'model_streaming', run_id: 'run-1', turn_id: 'turn-1', message_id: 'm1', delta: { Text: 'Visible reply' } },
+      ]),
+    );
+
+    const turn = state.entries.s1.find((e) => e.type === 'turn');
+    const thinking = turn?.blocks?.find((b) => b.type === 'thinking');
+    expect(thinking?.type === 'thinking' && thinking.isStreaming).toBe(false);
+    const assistant = turn?.blocks?.find((b) => b.type === 'assistant');
+    expect(assistant?.type === 'assistant' && assistant.text).toBe('Visible reply');
+  });
+
+  it('prunes superseded partial thinking block when model_stream_retry restarts the same thinking', async () => {
+    const { reducer, userMessageSent, runIdSet, agentEventsBatch } = await loadModules();
+    let state = reducer(undefined, { type: '@@INIT' });
+    state = reducer(state, userMessageSent({ text: 'hello', model: 'm1', sessionId: 's1' }));
+    state = reducer(state, runIdSet({ runId: 'run-1', sessionId: 's1' }));
+
+    state = reducer(
+      state,
+      agentEventsBatch([
+        { event: 'turn_started', run_id: 'run-1', turn_id: 'turn-1', index: 0 },
+        {
+          event: 'model_streaming',
+          run_id: 'run-1',
+          turn_id: 'turn-1',
+          message_id: 'msg-1',
+          delta: { Thinking: 'The user wants me to design a complete linear algebra plan.' },
+        },
+        {
+          event: 'notice',
+          run_id: 'run-1',
+          turn_id: 'turn-1',
+          code: 'model_stream_retry',
+          severity: 'warning',
+          recoverable: true,
+          message: 'Failed to connect to remote model (stream failed), retrying in 1s (attempt 1/5)',
+        },
+        {
+          event: 'model_streaming',
+          run_id: 'run-1',
+          turn_id: 'turn-1',
+          message_id: 'msg-2',
+          delta: { Thinking: 'The user wants me to design a complete linear algebra plan and write it to disk.' },
+        },
+      ]),
+    );
+
+    const turn = state.entries.s1.find((e) => e.type === 'turn');
+    const thinkingBlocks = turn?.blocks?.filter((b) => b.type === 'thinking') ?? [];
+    expect(thinkingBlocks).toHaveLength(1);
+    expect(thinkingBlocks[0].type === 'thinking' && thinkingBlocks[0].message_id).toBe('msg-2');
+  });
 });

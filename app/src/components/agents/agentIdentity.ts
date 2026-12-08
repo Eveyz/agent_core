@@ -74,14 +74,30 @@ export function shortModelLabel(model?: string | null): string {
 
 /**
  * Clean sidebar/list message previews by removing internal `<think>...</think>`
- * blocks (including unclosed streaming `<think>` tags) before truncating.
+ * blocks (including unclosed streaming `<think>` tags) and inline Markdown syntax
+ * before truncating.
  */
 export function cleanSidebarPreview(raw: string, max = 44): string {
   if (!raw) return "";
   // Strip closed <think>...</think> blocks first, then any trailing unclosed <think>...
   const withoutClosed = raw.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, " ");
   const withoutUnclosed = withoutClosed.replace(/<think\b[^>]*>[\s\S]*$/gi, " ");
-  const compact = withoutUnclosed.replace(/\s+/g, " ").trim();
+  const plain = withoutUnclosed
+    // Remove fenced code block markers
+    .replace(/```[^\n]*\n?/g, " ")
+    // Strip leading heading / blockquote / list markers per line
+    .replace(/^[ \t]*(?:#{1,6}\s+|>\s+|[-*+]\s+)/gm, "")
+    // Markdown images & links -> visible label
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    // Inline code
+    .replace(/`([^`]+)`/g, "$1")
+    // Bold, strikethrough, and italic without mangling snake_case identifiers
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/(^|[^\w])__([^_]+)__(?=[^\w]|$)/g, "$1$2")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/(^|[^\w*])\*([^\s*][^*]*?)\*(?=[^\w*]|$)/g, "$1$2");
+  const compact = plain.replace(/\s+/g, " ").trim();
   if (!compact) return "";
   if (compact.length <= max) return compact;
   return `${compact.slice(0, max - 1)}…`;

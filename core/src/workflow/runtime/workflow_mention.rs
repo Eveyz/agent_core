@@ -128,11 +128,14 @@ impl WorkflowMentionCompiler {
             let resources = infer_child_resources(child_spec, effect);
             nodes.push(NodeSpec {
                 key: task.key,
+                label: mention.display_token.clone(),
                 kind: NodeKind::ChildWorkflow {
                     revision_id: super::WorkflowRevisionId(mention.revision_id.clone()),
                 },
                 inputs: task.inputs,
                 after: task.depends_on,
+                output_key: String::new(),
+                when: None,
                 retry: RetryPolicy {
                     max_attempts: 2,
                     backoff_ms: 0,
@@ -393,7 +396,7 @@ mod tests {
                         input_schema: json!({}),
                         steps: vec![DraftStep {
                             key: NodeKey::from("work"),
-                            agent: AgentBinding::Inline {
+                            agent: Some(AgentBinding::Inline {
                                 blueprint: InlineAgentBlueprint {
                                     name: "Researcher".into(),
                                     description: String::new(),
@@ -407,18 +410,16 @@ mod tests {
                                     icon: String::new(),
                                     color: String::new(),
                                 },
-                            },
+                            }),
                             instruction: "Research".into(),
-                            inputs: BTreeMap::new(),
-                            after: Vec::new(),
-                            retry: RetryPolicy::default(),
-                            timeout_ms: None,
+                            ..Default::default()
                         }],
                         result: ValueExpr::NodeOutput {
                             node: NodeKey::from("work"),
                             pointer: String::new(),
                         },
                         policy: WorkflowPolicy::default(),
+                        ..Default::default()
                     },
                 },
                 &PermissionConfig::default(),
@@ -481,7 +482,7 @@ mod tests {
                         input_schema: json!({}),
                         steps: vec![DraftStep {
                             key: NodeKey::from("read"),
-                            agent: AgentBinding::Inline {
+                            agent: Some(AgentBinding::Inline {
                                 blueprint: InlineAgentBlueprint {
                                     name: "Reader".into(),
                                     description: String::new(),
@@ -495,18 +496,16 @@ mod tests {
                                     icon: String::new(),
                                     color: String::new(),
                                 },
-                            },
+                            }),
                             instruction: "Read output".into(),
-                            inputs: BTreeMap::new(),
-                            after: Vec::new(),
-                            retry: RetryPolicy::default(),
-                            timeout_ms: None,
+                            ..Default::default()
                         }],
                         result: ValueExpr::NodeOutput {
                             node: NodeKey::from("read"),
                             pointer: String::new(),
                         },
                         policy: WorkflowPolicy::default(),
+                        ..Default::default()
                     },
                 },
                 &PermissionConfig::default(),
@@ -532,7 +531,7 @@ mod tests {
                         input_schema: json!({}),
                         steps: vec![DraftStep {
                             key: NodeKey::from("write"),
-                            agent: AgentBinding::Inline {
+                            agent: Some(AgentBinding::Inline {
                                 blueprint: InlineAgentBlueprint {
                                     name: "Writer".into(),
                                     description: String::new(),
@@ -546,18 +545,16 @@ mod tests {
                                     icon: String::new(),
                                     color: String::new(),
                                 },
-                            },
+                            }),
                             instruction: "Write output".into(),
-                            inputs: BTreeMap::new(),
-                            after: Vec::new(),
-                            retry: RetryPolicy::default(),
-                            timeout_ms: None,
+                            ..Default::default()
                         }],
                         result: ValueExpr::NodeOutput {
                             node: NodeKey::from("write"),
                             pointer: String::new(),
                         },
                         policy: WorkflowPolicy::default(),
+                        ..Default::default()
                     },
                 },
                 &PermissionConfig::default(),

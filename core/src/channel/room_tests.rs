@@ -220,8 +220,6 @@ fn later_queued_user_post_is_not_in_prior_run_projection() {
     .unwrap();
     room.finish_speaker(&run_a, "coder", SpeakerOutput::reply("done A"))
         .unwrap();
-    room.finish_speaker(&run_a, "reviewer", SpeakerOutput::Pass)
-        .unwrap();
     let projected = room.project_run(&run_b, "coder").unwrap();
     let blob = projected
         .history
@@ -357,7 +355,7 @@ fn speaker_failure_cancels_remaining_and_keeps_error_post() {
             text: "work".into(),
             mentions: Vec::new(),
             idempotency_key: "work".into(),
-            ask_everyone: None,
+            ask_everyone: Some(true),
         })
         .unwrap()
     else {
@@ -438,7 +436,7 @@ fn pass_does_not_overwrite_summary_with_quiet_room() {
             text: "ask".into(),
             mentions: Vec::new(),
             idempotency_key: "ask".into(),
-            ask_everyone: None,
+            ask_everyone: Some(true),
         })
         .unwrap()
     else {
@@ -962,6 +960,12 @@ fn unaddressed_implementers_without_a_reviewer_only_run_the_lead() {
 fn reviewer_changes_request_queues_the_implementer_again() {
     let (_dir, room, _) = room_with_agents();
     let channel_id = create_team(&room);
+    room.command(ChannelCommand::UpdateSettings {
+        channel_id: channel_id.clone(),
+        title: None,
+        instructions: Some("work then review".into()),
+    })
+    .unwrap();
     let CommandOutcome::PostAccepted { run_id, .. } = room
         .command(ChannelCommand::PostMessage {
             channel_id,
@@ -1056,7 +1060,7 @@ fn speaker_post_hides_the_trailing_outcome_token() {
 }
 
 #[test]
-fn agent_at_mention_queues_that_member_for_a_turn() {
+fn plain_text_at_mention_in_reply_does_not_auto_queue_turns() {
     let (_dir, room, _) = room_with_agents();
     let channel_id = create_team(&room);
     let CommandOutcome::PostAccepted { run_id, .. } = room
@@ -1074,26 +1078,17 @@ fn agent_at_mention_queues_that_member_for_a_turn() {
     let before = room.turns(&run_id).unwrap();
     assert_eq!(before.len(), 1);
     assert_eq!(before[0].agent_id, "coder");
-    room.finish_speaker(
-        &run_id,
-        "coder",
-        SpeakerOutput::reply("@reviewer please review this\nCOMPLETED"),
-    )
-    .unwrap();
+    let finished = room
+        .finish_speaker(
+            &run_id,
+            "coder",
+            SpeakerOutput::reply("Plan complete; next step would involve @reviewer\nCOMPLETED"),
+        )
+        .unwrap();
+    // Plain prose `@reviewer` must NOT wake reviewer — only explicit `handoff_to` delegates.
+    assert_eq!(finished.status, ChannelRunStatus::Completed);
     let turns = room.turns(&run_id).unwrap();
-    let reviewer = turns
-        .iter()
-        .find(|turn| turn.agent_id == "reviewer")
-        .expect("reviewer turn");
-    assert!(
-        matches!(
-            reviewer.status,
-            AgentTurnStatus::Queued | AgentTurnStatus::Running
-        ),
-        "{:?}",
-        reviewer.status
-    );
-    assert_eq!(reviewer.kind, AgentTurnKind::Optional);
+    assert_eq!(turns.len(), 1, "prose @mention must not enqueue extra turns: {turns:?}");
 }
 
 #[test]
@@ -1136,15 +1131,12 @@ fn discussion_room_lets_the_first_speaker_pass() {
 }
 
 #[test]
-fn discussion_agent_mention_opens_another_round_after_the_wave() {
+fn discussion_roundtable_stops_after_single_wave_without_snowballing() {
     let (_dir, room, _) = room_with_agents();
     let channel_id = create_team(&room);
-    room.command(ChannelCommand::UpdateSettings {
-        channel_id: channel_id.clone(),
-        title: None,
-        instructions: Some("群聊".into()),
-    })
-    .unwrap();
+    room.store()
+        .set_collaboration_mode(&channel_id, "roundtable")
+        .unwrap();
     let CommandOutcome::PostAccepted { run_id, .. } = room
         .command(ChannelCommand::PostMessage {
             channel_id,
@@ -1160,20 +1152,125 @@ fn discussion_agent_mention_opens_another_round_after_the_wave() {
     room.finish_speaker(
         &run_id,
         "coder",
-        SpeakerOutput::reply("@reviewer please look"),
+        SpeakerOutput::reply("Here is my take (cc @reviewer)"),
     )
     .unwrap();
-    room.finish_speaker(&run_id, "reviewer", SpeakerOutput::Pass)
+    let finished = room
+        .finish_speaker(&run_id, "reviewer", SpeakerOutput::reply("And my take"))
         .unwrap();
+    assert_eq!(finished.status, ChannelRunStatus::Completed);
     let turns = room.turns(&run_id).unwrap();
-    let extra = turns
-        .iter()
-        .filter(|turn| turn.agent_id == "reviewer")
-        .count();
-    assert!(
-        extra >= 2,
-        "reviewer should be invited again after being @-named; got {turns:?}"
+    assert_eq!(
+        turns.len(),
+        2,
+        "roundtable must complete in 1 wave without opening round 2/3: {turns:?}"
     );
+}
+
+#[test]
+fn handoff_dag_enforces_max_depth_and_lead_synthesizes_multi_specialist_fanout() {
+    let (_dir, room, _) = room_with_agents();
+    for (id, name) in [("analyst", "Analyst"), ("writer", "Writer")] {
+        crate::agent_registry::create(
+            room.store().storage(),
+            &AgentDef {
+                id: id.into(),
+                name: name.into(),
+                ..AgentDef::default()
+            },
+        )
+        .unwrap();
+    }
+    let CommandOutcome::ChannelCreated { channel_id } = room
+        .command(ChannelCommand::CreateChannel {
+            title: "Research".into(),
+            agent_ids: vec![
+                "coder".into(),
+                "reviewer".into(),
+                "analyst".into(),
+                "writer".into(),
+            ],
+            lead_agent_id: "coder".into(),
+            project_id: Some("__adhoc_chat__".into()),
+            idempotency_key: "dag-team".into(),
+        })
+        .unwrap()
+    else {
+        panic!("create");
+    };
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "research and audit this".into(),
+            mentions: Vec::new(),
+            idempotency_key: "dag-run".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+
+    // Lead (depth 0) fans out to 2 specialists (depth 1).
+    assert!(
+        room.enqueue_handoff_turn(&run_id, "coder", "reviewer", "audit code", &[])
+            .unwrap()
+    );
+    assert!(
+        room.enqueue_handoff_turn(&run_id, "coder", "analyst", "analyze metrics", &[])
+            .unwrap()
+    );
+    // Duplicate handoff to already-queued specialist is rejected cleanly.
+    assert!(
+        !room
+            .enqueue_handoff_turn(&run_id, "coder", "reviewer", "duplicate", &[])
+            .unwrap()
+    );
+    room.finish_speaker(&run_id, "coder", SpeakerOutput::reply("Delegating now"))
+        .unwrap();
+
+    // Reviewer (depth 1) hands off to writer (depth 2) — allowed (depth == MAX_HANDOFF_DEPTH).
+    assert!(
+        room.enqueue_handoff_turn(&run_id, "reviewer", "writer", "draft summary", &[])
+            .unwrap()
+    );
+    room.finish_speaker(&run_id, "reviewer", SpeakerOutput::reply("Audit done"))
+        .unwrap();
+    room.finish_speaker(&run_id, "analyst", SpeakerOutput::reply("Metrics done"))
+        .unwrap();
+
+    // Writer (depth 2 == MAX_HANDOFF_DEPTH) attempting to bounce back is hard-blocked!
+    assert!(
+        !room
+            .enqueue_handoff_turn(&run_id, "writer", "reviewer", "please re-check", &[])
+            .unwrap()
+    );
+    let after_writer = room
+        .finish_speaker(&run_id, "writer", SpeakerOutput::reply("Draft done"))
+        .unwrap();
+    // Because Lead fanned out to 2+ specialists, Lead gets 1 final synthesis turn at MAX_HANDOFF_DEPTH!
+    assert_eq!(after_writer.status, ChannelRunStatus::Running);
+    assert_eq!(after_writer.current_speaker, "coder");
+    let synth_turn = room
+        .turns(&run_id)
+        .unwrap()
+        .into_iter()
+        .last()
+        .expect("synthesis turn");
+    assert_eq!(synth_turn.agent_id, "coder");
+    assert_eq!(synth_turn.depth, super::MAX_HANDOFF_DEPTH);
+    assert!(synth_turn.objective.contains("Synthesize"));
+
+    // Lead cannot delegate again from the synthesis turn (depth == MAX_HANDOFF_DEPTH).
+    assert!(
+        !room
+            .enqueue_handoff_turn(&run_id, "coder", "analyst", "one more pass", &[])
+            .unwrap()
+    );
+    let done = room
+        .finish_speaker(&run_id, "coder", SpeakerOutput::reply("Final unified report"))
+        .unwrap();
+    assert_eq!(done.status, ChannelRunStatus::Completed);
 }
 
 #[test]
@@ -1186,7 +1283,7 @@ fn record_speaker_post_and_terminal_transitions_prune_live_turns() {
             text: "implement and review".into(),
             mentions: Vec::new(),
             idempotency_key: "prune-live".into(),
-            ask_everyone: None,
+            ask_everyone: Some(true),
         })
         .unwrap()
     else {
@@ -1246,7 +1343,7 @@ fn update_turn_only_completes_active_turn_not_queued_followup() {
             text: "start".into(),
             mentions: Vec::new(),
             idempotency_key: "scoped-update-turn".into(),
-            ask_everyone: None,
+            ask_everyone: Some(true),
         })
         .unwrap()
     else {
@@ -1322,8 +1419,6 @@ fn kv_cache_prefix_stays_invariant_while_trailing_context_updates() {
     room.store().save_room_board(&channel_id, &board).unwrap();
 
     room.finish_speaker(&run_a, "coder", SpeakerOutput::reply("First pass done"))
-        .unwrap();
-    room.finish_speaker(&run_a, "reviewer", SpeakerOutput::Pass)
         .unwrap();
 
     let CommandOutcome::PostAccepted { run_id: run_b, .. } = room
@@ -1646,4 +1741,217 @@ fn indexed_store_queries_match_window_and_unread_semantics() {
     assert_eq!(recent.len(), 3);
     assert_eq!(recent[0].1, "msg-8");
     assert_eq!(recent[2].1, "msg-10");
+}
+
+#[test]
+fn mark_read_does_not_change_activity_timestamp_or_sidebar_order() {
+    let (_dir, room, _) = room_with_agents();
+    let CommandOutcome::DirectOpened {
+        channel_id: coder_channel,
+        ..
+    } = room
+        .command(ChannelCommand::EnsureDirect {
+            agent_id: "coder".into(),
+            project_id: "__adhoc_chat__".into(),
+            idempotency_key: "dir-coder".into(),
+        })
+        .unwrap()
+    else {
+        panic!("expected DirectOpened");
+    };
+    let CommandOutcome::DirectOpened {
+        channel_id: reviewer_channel,
+        ..
+    } = room
+        .command(ChannelCommand::EnsureDirect {
+            agent_id: "reviewer".into(),
+            project_id: "__adhoc_chat__".into(),
+            idempotency_key: "dir-reviewer".into(),
+        })
+        .unwrap()
+    else {
+        panic!("expected DirectOpened");
+    };
+
+    // Empty direct channels have no message activity yet (never bogus creation dates).
+    let before_messages = room
+        .list(ListScope {
+            project_id: "__adhoc_chat__".into(),
+            after_updated_at: None,
+            limit: None,
+        })
+        .unwrap();
+    assert!(before_messages
+        .items
+        .iter()
+        .all(|item| item.last_activity_at.is_empty()));
+
+    // Give coder an older message and reviewer a newer message.
+    let coder_entry = room
+        .store()
+        .append_entry(
+            &coder_channel,
+            None,
+            ChannelEntryType::AgentPost,
+            "coder",
+            serde_json::json!({ "text": "old reply" }),
+        )
+        .unwrap();
+    let reviewer_entry = room
+        .store()
+        .append_entry(
+            &reviewer_channel,
+            None,
+            ChannelEntryType::AgentPost,
+            "reviewer",
+            serde_json::json!({ "text": "fresh reply" }),
+        )
+        .unwrap();
+
+    // Set deterministic distinct timestamps (and even simulate a legacy row whose
+    // `agent_conversations.updated_at` was previously bumped to the future).
+    {
+        let db = room.store().storage().conn();
+        db.execute(
+            "UPDATE channel_entries SET created_at = '2026-08-26T10:00:00+00:00' WHERE id = ?1",
+            rusqlite::params![coder_entry.id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE channel_entries SET created_at = '2026-12-08T10:00:00+00:00' WHERE id = ?1",
+            rusqlite::params![reviewer_entry.id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE agent_conversations SET updated_at = '2026-08-26T10:00:00+00:00' WHERE id = ?1",
+            rusqlite::params![coder_channel],
+        )
+        .unwrap();
+    }
+
+    let before_updated_at = room.channel(&coder_channel).unwrap().updated_at;
+
+    // Clicking / reading the older channel must clear its unread badge WITHOUT
+    // mutating `updated_at`, changing `last_activity_at`, or promoting it above reviewer.
+    room.command(ChannelCommand::MarkRead {
+        channel_id: coder_channel.clone(),
+        sequence: coder_entry.sequence,
+    })
+    .unwrap();
+
+    assert_eq!(
+        room.channel(&coder_channel).unwrap().updated_at,
+        before_updated_at,
+        "mark_read must never mutate agent_conversations.updated_at"
+    );
+
+    let listed = room
+        .list(ListScope {
+            project_id: "__adhoc_chat__".into(),
+            after_updated_at: None,
+            limit: None,
+        })
+        .unwrap();
+    assert_eq!(listed.items[0].channel_id, reviewer_channel);
+    assert_eq!(listed.items[0].last_activity_at, "2026-12-08T10:00:00+00:00");
+    assert_eq!(listed.items[1].channel_id, coder_channel);
+    assert_eq!(listed.items[1].last_activity_at, "2026-08-26T10:00:00+00:00");
+    assert_eq!(listed.items[1].unread_count, 0);
+}
+
+#[test]
+fn member_roster_injects_role_prompt_fallback_and_skills() {
+    let (_dir, room, _) = room_with_agents();
+    for def in [
+        AgentDef {
+            id: "selector".into(),
+            name: "选品专家".into(),
+            description: "选品专家".into(), // redundant: repeats name -> should fall back to prompt!
+            system_prompt: "负责筛选亚马逊高潜力类目与产品，输出 ASIN 候选列表。".into(),
+            skills: vec!["amazon-research".into()],
+            ..AgentDef::default()
+        },
+        AgentDef {
+            id: "review_analyst".into(),
+            name: "差评分析师".into(),
+            description: String::new(), // empty -> should fall back to prompt!
+            system_prompt: "收到产品链接或 ASIN 时，分析 1-3 星差评与改进点。".into(),
+            skills: vec!["review-mining".into()],
+            ..AgentDef::default()
+        },
+    ] {
+        crate::agent_registry::create(room.store().storage(), &def).unwrap();
+    }
+
+    let CommandOutcome::ChannelCreated { channel_id } = room
+        .command(ChannelCommand::CreateChannel {
+            title: "跨境选品".into(),
+            agent_ids: vec!["selector".into(), "review_analyst".into()],
+            lead_agent_id: "selector".into(),
+            project_id: Some("__adhoc_chat__".into()),
+            idempotency_key: "roster-cards".into(),
+        })
+        .unwrap()
+    else {
+        panic!("create");
+    };
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "帮我选个家居品类新品".into(),
+            mentions: Vec::new(),
+            idempotency_key: "roster-run".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+
+    let projected = room.project_run(&run_id, "selector").unwrap();
+    let sys = &projected.trusted_system_context;
+    assert!(
+        sys.contains("@选品专家 [Lead]: 负责筛选亚马逊高潜力类目")
+            && sys.contains("(skills: amazon-research)"),
+        "expected lead capability card from prompt + skills, got:\n{sys}"
+    );
+    assert!(
+        sys.contains("@差评分析师 [Member]: 收到产品链接或 ASIN 时，分析 1-3 星差评")
+            && sys.contains("(skills: review-mining)"),
+        "expected member capability card from prompt + skills, got:\n{sys}"
+    );
+}
+
+#[test]
+fn direct_chat_projection_omits_channel_budget_boilerplate() {
+    let (_dir, room, _) = room_with_agents();
+    let CommandOutcome::DirectOpened { channel_id, .. } = room
+        .command(ChannelCommand::EnsureDirect {
+            agent_id: "coder".into(),
+            project_id: "__adhoc_chat__".into(),
+            idempotency_key: "direct-clean".into(),
+        })
+        .unwrap()
+    else {
+        panic!("direct");
+    };
+    let CommandOutcome::PostAccepted { run_id, .. } = room
+        .command(ChannelCommand::PostMessage {
+            channel_id,
+            text: "你最近做了啥事情".into(),
+            mentions: Vec::new(),
+            idempotency_key: "direct-clean-msg".into(),
+            ask_everyone: None,
+        })
+        .unwrap()
+    else {
+        panic!("post");
+    };
+    let projected = room.project_run(&run_id, "coder").unwrap();
+    assert!(projected
+        .trusted_system_context
+        .contains("direct 1:1 conversation"));
+    assert!(!projected.trusted_system_context.contains("Current lead:"));
+    assert!(!projected.trailing_turn_context.contains("Budgets remaining:"));
+    assert!(!projected.trailing_turn_context.contains("Current run goal:"));
 }

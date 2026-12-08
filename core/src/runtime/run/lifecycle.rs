@@ -302,29 +302,39 @@ impl Run {
                         .is_some_and(|limit| self.run_tokens_used >= limit);
                     // Soft autopilot: block premature Final while Execute/Verify
                     // still has incomplete steps (goal-pinned or not), unless the
-                    // per-run token budget is already exhausted.
+                    // per-run token budget is already exhausted or the model is
+                    // repeating the exact/near-identical blocked prose output.
                     if !over_token_budget && self.should_block_premature_final() {
-                        self.execution.note_final_blocked();
-                        self.goal_continue_nudges = self.goal_continue_nudges.saturating_add(1);
-                        let step = self
-                            .execution
-                            .active_step_id
-                            .clone()
-                            .unwrap_or_else(|| "next pending".into());
-                        let nudge = format!(
-                            "[System] Execution phase is `{}` with incomplete steps. \
-                             Do NOT stop with prose only. Continue step {step} with tools \
-                             (todo_update as you go). Do not replan unless force=true.",
-                            self.execution.phase
-                        );
-                        self.append_conversation(Message::system(&nudge));
-                        let now = Instant::now();
-                        self.last_turn_end_time = Some(now);
-                        if let Some(ref sid) = self.session_id {
-                            self.brain.record_turn_at(sid, now);
+                        if self.execution.is_repeated_blocked_final(&text) {
+                            tracing::warn!(
+                                final_blocks = self.execution.final_blocks,
+                                "model repeated blocked prose output; accepting Final to prevent repetition loop"
+                            );
+                        } else {
+                            self.execution.note_final_blocked_text(&text);
+                            self.goal_continue_nudges = self.goal_continue_nudges.saturating_add(1);
+                            let step = self
+                                .execution
+                                .active_step_id
+                                .clone()
+                                .unwrap_or_else(|| "next pending".into());
+                            let nudge = format!(
+                                "[System] Execution phase is `{}` with incomplete step `{step}`. \
+                                 Do NOT repeat or rewrite the text you already output above. \
+                                 Call a tool now to advance step `{step}` (e.g., `write_file`/`edit`/`shell`), \
+                                 or if step `{step}` is already satisfied by your response above, call `todo_update` \
+                                 to mark step `{step}` as `completed`. Do not replan unless force=true.",
+                                self.execution.phase
+                            );
+                            self.append_conversation(Message::system(&nudge));
+                            let now = Instant::now();
+                            self.last_turn_end_time = Some(now);
+                            if let Some(ref sid) = self.session_id {
+                                self.brain.record_turn_at(sid, now);
+                            }
+                            self.current_turn_id = None;
+                            continue;
                         }
-                        self.current_turn_id = None;
-                        continue;
                     }
                     // Successful Final in Verify with all todos done → Done.
                     {

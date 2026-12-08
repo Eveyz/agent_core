@@ -1,150 +1,185 @@
-import { useEffect, useRef } from "react";
-import SaveIcon from "lucide-react/dist/esm/icons/save.mjs";
-import ShieldCheckIcon from "lucide-react/dist/esm/icons/shield-check.mjs";
-import PlayIcon from "lucide-react/dist/esm/icons/play.mjs";
-import SquareIcon from "lucide-react/dist/esm/icons/square.mjs";
-import BarChartIcon from "lucide-react/dist/esm/icons/bar-chart-3.mjs";
-import LoaderIcon from "lucide-react/dist/esm/icons/loader-2.mjs";
-import UploadIcon from "lucide-react/dist/esm/icons/upload.mjs";
-import { useAppDispatch, useAppSelector } from "../../hooks/useAppDispatch";
-import { cancelWorkflowRun } from "../../features/workflow/workflowSlice";
-import "./WorkflowToolbar.css";
+import { memo } from 'react';
+import ArrowLeftIcon from 'lucide-react/dist/esm/icons/arrow-left.mjs';
+import PanelLeftIcon from 'lucide-react/dist/esm/icons/panel-left.mjs';
+import LayoutGridIcon from 'lucide-react/dist/esm/icons/layout-grid.mjs';
+import ShieldCheckIcon from 'lucide-react/dist/esm/icons/shield-check.mjs';
+import SaveIcon from 'lucide-react/dist/esm/icons/save.mjs';
+import UploadIcon from 'lucide-react/dist/esm/icons/upload.mjs';
+import PlayIcon from 'lucide-react/dist/esm/icons/play.mjs';
+import SquareIcon from 'lucide-react/dist/esm/icons/square.mjs';
+import LoaderIcon from 'lucide-react/dist/esm/icons/loader-2.mjs';
+import type { PublishedWorkflowReceipt } from '../../features/workflow/types';
 
 interface WorkflowToolbarProps {
-  wfName: string;
-  setWfName: (name: string) => void;
-  hasActiveWorkflow: boolean;
+  name: string;
+  onNameChange: (name: string) => void;
   dirty: boolean;
-  validationMsg: string | null;
-  /** Increment to request focus + select-all on the name input. */
-  nameFocusKey: number;
-  onSave: () => void;
+  saving: boolean;
+  publishing: boolean;
+  isExecuting: boolean;
+  latestRevision?: PublishedWorkflowReceipt | null;
+  draftStatus?: string;
+  showPalette: boolean;
+  onTogglePalette: () => void;
+  onBackToHub: () => void;
+  onAutoLayout: () => void;
   onValidate: () => void;
+  onSave: () => void;
   onPublish: () => void;
   onRun: () => void;
-  onShowResults: () => void;
-  isPublishing?: boolean;
+  onStop: () => void;
 }
 
-export function WorkflowToolbar({
-  wfName,
-  setWfName,
-  hasActiveWorkflow,
+export const WorkflowToolbar = memo(function WorkflowToolbar({
+  name,
+  onNameChange,
   dirty,
-  validationMsg,
-  nameFocusKey,
-  onSave,
+  saving,
+  publishing,
+  isExecuting,
+  latestRevision,
+  draftStatus,
+  showPalette,
+  onTogglePalette,
+  onBackToHub,
+  onAutoLayout,
   onValidate,
+  onSave,
   onPublish,
   onRun,
-  onShowResults,
-  isPublishing = false,
+  onStop,
 }: WorkflowToolbarProps) {
-  const dispatch = useAppDispatch();
-  const isExecuting = useAppSelector((s) => s.workflow.isExecuting);
-  const runStatus = useAppSelector((s) => s.workflow.runStatus);
-  const activeRunId = useAppSelector((s) => s.workflow.activeRunId);
-  const nameInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (!nameFocusKey || !hasActiveWorkflow) return;
-
-    const focusAndSelect = () => {
-      const el = nameInputRef.current;
-      if (!el || el.disabled) return false;
-      el.focus();
-      el.select();
-      return true;
-    };
-
-    if (!focusAndSelect()) {
-      const timer = window.setTimeout(focusAndSelect, 0);
-      return () => window.clearTimeout(timer);
-    }
-  }, [nameFocusKey, hasActiveWorkflow]);
-
-  const handleStop = async () => {
-    if (activeRunId) {
-      // The UI immediately enters the cancelling state as requested
-      // The thunk or backend event will eventually update the status to cancelled
-      await dispatch(cancelWorkflowRun(activeRunId));
-    }
-  };
-
   return (
-    <div className="workflow-toolbar">
-      <input
-        ref={nameInputRef}
-        id="workflow-name-input"
-        className="settings-input workflow-name-input"
-        value={wfName}
-        onChange={(e) => setWfName(e.target.value)}
-        onBlur={() => {
-          if (dirty && wfName.trim()) onSave();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            e.currentTarget.blur();
-          }
-        }}
-        placeholder="Workflow name"
-        disabled={!hasActiveWorkflow}
-      />
-      
-      <div className="toolbar-divider" />
-
-      <button className="btn-secondary toolbar-btn" onClick={onSave} disabled={!hasActiveWorkflow || (!dirty && Boolean(wfName))}>
-        <SaveIcon size={14} /> Save
-      </button>
-      <button className="btn-secondary toolbar-btn" onClick={onValidate} disabled={!hasActiveWorkflow}>
-        <ShieldCheckIcon size={14} /> Validate
-      </button>
-      <button
-        className="btn-secondary toolbar-btn"
-        onClick={onPublish}
-        disabled={!hasActiveWorkflow || isPublishing || isExecuting}
-        title="Validate and save this canvas workflow, then publish an immutable revision for @workflow"
-      >
-        {isPublishing ? <LoaderIcon size={14} className="spin" /> : <UploadIcon size={14} />}
-        {isPublishing ? "Publishing..." : "Publish for chat"}
-      </button>
-
-      <div className="toolbar-spacer" />
-
-      {dirty && <span className="toolbar-unsaved"><span className="toolbar-unsaved-dot">●</span> Unsaved Changes</span>}
-      {validationMsg && (
-        <span className={validationMsg.startsWith("Valid") ? "toolbar-msg-success" : "toolbar-msg-danger"}>{validationMsg}</span>
-      )}
-      
-      <div className="toolbar-divider" />
-
-      <button className="btn-secondary toolbar-btn" onClick={onShowResults} disabled={!hasActiveWorkflow}>
-        <BarChartIcon size={14} /> Results
-      </button>
-
-      {!isExecuting ? (
-        <button 
-          className="btn-primary toolbar-run-btn"
-          onClick={onRun} 
-          disabled={!hasActiveWorkflow}
+    <div
+      className="wf-toolbar"
+      role="toolbar"
+      aria-label="Workflow Studio controls"
+    >
+      <div className="wf-toolbar-group" role="group" aria-label="Workflow identity">
+        <button
+          type="button"
+          className="wf-toolbar-btn"
+          onClick={onBackToHub}
+          title="Back to Workflows"
+          aria-label="Back to Workflows"
         >
-          <PlayIcon size={14} fill="currentColor" /> Run Workflow
+          <ArrowLeftIcon size={14} aria-hidden="true" />
+          Hub
         </button>
-      ) : (
-        <button 
-          className="btn-primary toolbar-stop-btn"
-          onClick={handleStop} 
-          disabled={runStatus === 'cancelling'}
+
+        <input
+          type="text"
+          className="wf-toolbar-name"
+          value={name}
+          aria-label="Workflow name"
+          placeholder="Workflow name"
+          onChange={(e) => onNameChange(e.target.value)}
+        />
+
+        {dirty ? (
+          <span className="wf-badge draft">Unsaved</span>
+        ) : latestRevision ? (
+          <span className="wf-badge published">
+            r{latestRevision.revision_number}
+            {draftStatus && draftStatus !== 'published' ? ' · draft' : ''}
+          </span>
+        ) : (
+          <span className="wf-badge">Draft</span>
+        )}
+      </div>
+
+      <span className="wf-toolbar-sep" role="separator" aria-orientation="vertical" />
+
+      <div className="wf-toolbar-group" role="group" aria-label="Canvas tools">
+        <button
+          type="button"
+          className="wf-toolbar-btn"
+          aria-pressed={showPalette}
+          aria-label="Toggle blocks palette"
+          title="Toggle blocks palette"
+          onClick={onTogglePalette}
         >
-          {runStatus === 'cancelling' ? (
-            <LoaderIcon size={14} className="spin" />
+          <PanelLeftIcon size={14} aria-hidden="true" />
+          Blocks
+        </button>
+
+        <button
+          type="button"
+          className="wf-toolbar-btn"
+          onClick={onAutoLayout}
+          title="Auto-arrange workflow layout"
+        >
+          <LayoutGridIcon size={14} aria-hidden="true" />
+          Layout
+        </button>
+
+        <button
+          type="button"
+          className="wf-toolbar-btn"
+          onClick={onValidate}
+          title="Validate graph and step configurations"
+        >
+          <ShieldCheckIcon size={14} aria-hidden="true" />
+          Validate
+        </button>
+      </div>
+
+      <div className="wf-toolbar-spacer" />
+
+      <div className="wf-toolbar-group" role="group" aria-label="Save and run actions">
+        <button
+          type="button"
+          className="wf-toolbar-btn"
+          aria-disabled={saving || !dirty}
+          onClick={() => {
+            if (!saving && dirty) onSave();
+          }}
+        >
+          {saving ? (
+            <LoaderIcon size={14} className="wf-spin" aria-hidden="true" />
           ) : (
-            <SquareIcon size={14} fill="currentColor" />
+            <SaveIcon size={14} aria-hidden="true" />
           )}
-          {runStatus === 'cancelling' ? "Stopping..." : "Stop Workflow"}
+          {saving ? 'Saving…' : 'Save'}
         </button>
-      )}
+
+        <button
+          type="button"
+          className="wf-toolbar-btn"
+          aria-disabled={publishing || isExecuting}
+          title="Publish an immutable revision for @workflow chat reuse"
+          onClick={() => {
+            if (!publishing && !isExecuting) onPublish();
+          }}
+        >
+          {publishing ? (
+            <LoaderIcon size={14} className="wf-spin" aria-hidden="true" />
+          ) : (
+            <UploadIcon size={14} aria-hidden="true" />
+          )}
+          {publishing ? 'Publishing…' : 'Publish'}
+        </button>
+
+        {!isExecuting ? (
+          <button
+            type="button"
+            className="wf-toolbar-btn run"
+            onClick={onRun}
+          >
+            <PlayIcon size={13} fill="currentColor" aria-hidden="true" />
+            Test Run
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="wf-toolbar-btn stop"
+            onClick={onStop}
+          >
+            <SquareIcon size={13} fill="currentColor" aria-hidden="true" />
+            Stop
+          </button>
+        )}
+      </div>
     </div>
   );
-}
+});

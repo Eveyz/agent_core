@@ -129,16 +129,20 @@ impl MentionWorkflowCompiler {
             }
             nodes.push(NodeSpec {
                 key: task.key,
+                label: agent.name.clone(),
                 kind: NodeKind::Activity {
                     kind: CUSTOM_AGENT_ACTIVITY_KIND.to_string(),
                     config: serde_json::to_value(FrozenCustomAgentConfig {
                         agent,
                         permission,
                         record_history: true,
+                        output_schema: None,
                     })?,
                 },
                 inputs,
                 after: task.depends_on,
+                output_key: String::new(),
+                when: None,
                 retry: RetryPolicy {
                     max_attempts: 1,
                     backoff_ms: 0,

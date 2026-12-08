@@ -19,6 +19,7 @@ export function closeStreamingBlock(blocks: AnyBlock[] | undefined, messageId?: 
       block.isStreaming = false;
       if (block.type === 'thinking') {
         block.endTime = Date.now();
+        block._inlineThinkOpen = false;
       }
     } else if (messageId === undefined) {
       break;
@@ -36,6 +37,7 @@ export function closeStreamingThinking(blocks: AnyBlock[] | undefined): void {
     if (block.type === 'thinking' && 'isStreaming' in block && block.isStreaming) {
       block.isStreaming = false;
       block.endTime = Date.now();
+      block._inlineThinkOpen = false;
     }
   }
 }
@@ -80,11 +82,65 @@ export function appendDeltaToBlocks(
   delta: DeltaPayload,
   messageId?: string
 ): void {
-  const appendToType = (text: string, targetType: 'assistant' | 'thinking') => {
+  const findOpenThinking = (): Extract<AnyBlock, { type: 'thinking' }> | null => {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.type === 'thinking' && b.isStreaming && blockMessageId(b) === messageId) {
+        return b;
+      }
+    }
+    return null;
+  };
+
+  const closeOpenThinkingForMessage = () => {
+    const open = findOpenThinking();
+    if (open) {
+      open.isStreaming = false;
+      open.endTime = Date.now();
+      open._inlineThinkOpen = false;
+    }
+  };
+
+  const ensureStreamingThinking = (inlineOpen?: boolean): Extract<AnyBlock, { type: 'thinking' }> => {
+    const existing = findOpenThinking();
+    if (existing) {
+      if (inlineOpen !== undefined) existing._inlineThinkOpen = inlineOpen;
+      return existing;
+    }
+    const created: Extract<AnyBlock, { type: 'thinking' }> = {
+      type: 'thinking',
+      text: '',
+      isStreaming: true,
+      message_id: messageId,
+      startTime: Date.now(),
+      ...(inlineOpen ? { _inlineThinkOpen: true } : {}),
+    };
+    const lastBlock = blocks[blocks.length - 1];
+    if (
+      lastBlock &&
+      lastBlock.type === 'assistant' &&
+      'isStreaming' in lastBlock &&
+      lastBlock.isStreaming &&
+      blockMessageId(lastBlock) === messageId
+    ) {
+      blocks.splice(blocks.length - 1, 0, created);
+    } else {
+      blocks.push(created);
+    }
+    return created;
+  };
+
+  const appendToType = (text: string, targetType: 'assistant' | 'thinking', inlineOpen?: boolean) => {
+    if (targetType === 'thinking') {
+      const targetBlock = ensureStreamingThinking(inlineOpen);
+      targetBlock.text += text;
+      return;
+    }
+
     let targetBlock: AnyBlock | null = null;
     for (let i = blocks.length - 1; i >= 0; i--) {
       const b = blocks[i];
-      if ('isStreaming' in b && b.isStreaming && b.type === targetType && blockMessageId(b) === messageId) {
+      if ('isStreaming' in b && b.isStreaming && b.type === 'assistant' && blockMessageId(b) === messageId) {
         targetBlock = b;
         break;
       }
@@ -93,7 +149,7 @@ export function appendDeltaToBlocks(
     // Same message may keep streaming text after tool_call markers. Reuse the
     // existing assistant block (even if closed) so narration stays one piece
     // before tools instead of splitting mid-sentence.
-    if (!targetBlock && targetType === 'assistant' && messageId) {
+    if (!targetBlock && messageId) {
       for (let i = blocks.length - 1; i >= 0; i--) {
         const b = blocks[i];
         if (b.type === 'assistant' && blockMessageId(b) === messageId) {
@@ -105,58 +161,63 @@ export function appendDeltaToBlocks(
     }
 
     if (!targetBlock) {
-      if (targetType === 'thinking') {
-        const lastBlock = blocks[blocks.length - 1];
-        if (lastBlock && lastBlock.type === 'assistant' && 'isStreaming' in lastBlock && lastBlock.isStreaming && blockMessageId(lastBlock) === messageId) {
-          blocks.splice(blocks.length - 1, 0, { type: 'thinking', text: '', isStreaming: true, message_id: messageId, startTime: Date.now() });
-          targetBlock = blocks[blocks.length - 2];
-        } else {
-          blocks.push({ type: 'thinking', text: '', isStreaming: true, message_id: messageId, startTime: Date.now() });
-          targetBlock = blocks[blocks.length - 1];
+      // Prefer inserting assistant before any trailing tool placeholders for
+      // this turn, so text renders above tools even if tools arrived first.
+      let insertAt = blocks.length;
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const b = blocks[i];
+        if (b.type === 'tool' && (b.phase === 'preparing' || b.active)) {
+          insertAt = i;
+          continue;
         }
-      } else {
-        // Prefer inserting assistant before any trailing tool placeholders for
-        // this turn, so text renders above tools even if tools arrived first.
-        let insertAt = blocks.length;
-        for (let i = blocks.length - 1; i >= 0; i--) {
-          const b = blocks[i];
-          if (b.type === 'tool' && (b.phase === 'preparing' || b.active)) {
-            insertAt = i;
-            continue;
-          }
-          break;
-        }
-        const newBlock: AnyBlock = { type: 'assistant', text: '', isStreaming: true, message_id: messageId };
-        blocks.splice(insertAt, 0, newBlock);
-        targetBlock = newBlock;
+        break;
       }
+      const newBlock: AnyBlock = { type: 'assistant', text: '', isStreaming: true, message_id: messageId };
+      blocks.splice(insertAt, 0, newBlock);
+      targetBlock = newBlock;
     }
 
-    if (targetBlock.type === 'assistant' || targetBlock.type === 'thinking') {
+    if (targetBlock.type === 'assistant') {
       targetBlock.text += text;
     }
   };
 
   if (typeof delta.Text === 'string') {
     let textChunk = delta.Text;
+    let inInlineThink = Boolean(findOpenThinking()?._inlineThinkOpen);
 
-    while (textChunk.includes(THINK_OPEN) || textChunk.includes(THINK_CLOSE)) {
-      const thinkStartIdx = textChunk.indexOf(THINK_OPEN);
-      const thinkEndIdx = textChunk.indexOf(THINK_CLOSE);
-
-      if (thinkStartIdx !== -1 && (thinkEndIdx === -1 || thinkStartIdx < thinkEndIdx)) {
+    while (textChunk.length > 0) {
+      if (!inInlineThink) {
+        const thinkStartIdx = textChunk.indexOf(THINK_OPEN);
+        if (thinkStartIdx === -1) {
+          if (textChunk.trim().length > 0) {
+            closeOpenThinkingForMessage();
+          }
+          appendToType(textChunk, 'assistant');
+          break;
+        }
         const before = textChunk.substring(0, thinkStartIdx);
-        if (before) appendToType(before, 'assistant');
+        if (before) {
+          if (before.trim().length > 0) {
+            closeOpenThinkingForMessage();
+          }
+          appendToType(before, 'assistant');
+        }
+        ensureStreamingThinking(true);
+        inInlineThink = true;
         textChunk = textChunk.substring(thinkStartIdx + THINK_OPEN.length);
-      } else if (thinkEndIdx !== -1) {
+      } else {
+        const thinkEndIdx = textChunk.indexOf(THINK_CLOSE);
+        if (thinkEndIdx === -1) {
+          appendToType(textChunk, 'thinking', true);
+          break;
+        }
         const before = textChunk.substring(0, thinkEndIdx);
-        if (before) appendToType(before, 'thinking');
+        if (before) appendToType(before, 'thinking', true);
+        closeOpenThinkingForMessage();
+        inInlineThink = false;
         textChunk = textChunk.substring(thinkEndIdx + THINK_CLOSE.length);
       }
-    }
-
-    if (textChunk) {
-      appendToType(textChunk, 'assistant');
     }
   }
 

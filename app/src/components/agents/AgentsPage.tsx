@@ -49,6 +49,16 @@ export function AgentsPage() {
     [dispatch],
   );
 
+  const channelLeadId = channelLead?.id;
+  const handleOpenChannelLeadSettings = useCallback(() => {
+    if (channelLeadId) openSettings(channelLeadId);
+  }, [channelLeadId, openSettings]);
+
+  const selectedAgentIdForBack = selectedAgent?.id;
+  const handleBackToChat = useCallback(() => {
+    if (selectedAgentIdForBack) void openLatestDirect(selectedAgentIdForBack);
+  }, [openLatestDirect, selectedAgentIdForBack]);
+
   // Slack-style: when landing on the Agents surface with nothing selected,
   // jump straight into the most recent channel or first agent instead of an
   // intermediate directory screen.
@@ -95,12 +105,12 @@ export function AgentsPage() {
             key={selectedChannelId}
             agent={channelLead}
             channelId={selectedChannelId}
-            onOpenAgentSettings={() => openSettings(channelLead.id)}
+            onOpenAgentSettings={handleOpenChannelLeadSettings}
           />
         ) : selectedAgent ? (
           <AgentDashboard
             agent={selectedAgent}
-            onBackToChat={() => void openLatestDirect(selectedAgent.id)}
+            onBackToChat={handleBackToChat}
           />
         ) : resolvingDefault ? (
           <div className="agents-quiet-fallback" />

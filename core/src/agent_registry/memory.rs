@@ -389,6 +389,42 @@ impl AgentMemoryStore {
         .context("failed to bump agent memory strength")?;
         Ok(())
     }
+
+    /// Delete one `agent_memory` entry by its ID.
+    pub fn delete(&self, id: &str) -> Result<bool> {
+        let db = self.storage.conn();
+        let deleted = db
+            .execute("DELETE FROM agent_memory WHERE id = ?1", rusqlite::params![id])
+            .context("failed to delete agent memory record")?;
+        Ok(deleted > 0)
+    }
+
+    /// Delete all `agent_memory` entries belonging to a specific `memory_key`.
+    pub fn clear_for_key(&self, memory_key: &str) -> Result<usize> {
+        let db = self.storage.conn();
+        let deleted = db
+            .execute(
+                "DELETE FROM agent_memory WHERE memory_key = ?1",
+                rusqlite::params![memory_key],
+            )
+            .context("failed to clear agent memory records")?;
+        Ok(deleted)
+    }
+
+    /// Delete legacy self-polluted rows containing raw channel prompt wrappers.
+    pub fn purge_polluted_entries(&self) -> Result<usize> {
+        let db = self.storage.conn();
+        let deleted = db
+            .execute(
+                "DELETE FROM agent_memory
+                 WHERE content LIKE '%<channel_turn_context>%'
+                    OR content LIKE '%Budgets remaining:%'
+                    OR content LIKE '%Your persona memory:%'",
+                [],
+            )
+            .context("failed to purge polluted agent memory records")?;
+        Ok(deleted)
+    }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────

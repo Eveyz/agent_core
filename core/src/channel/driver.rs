@@ -396,7 +396,8 @@ impl ChannelDriver {
             speaker.name.clone(),
             members.to_vec(),
             room.clone(),
-        );
+        )
+        .with_allow_handoff(turn.depth < super::MAX_HANDOFF_DEPTH && members.len() > 1);
 
         let brain = (self.brain_provider)();
         let permission_config =
@@ -422,7 +423,11 @@ impl ChannelDriver {
                 record_history: true,
                 orchestration_context: Some(static_orchestration),
                 swarm_context: None,
-                channel_tool_context: Some(channel_tool_ctx.clone()),
+                channel_tool_context: if members.len() > 1 {
+                    Some(channel_tool_ctx.clone())
+                } else {
+                    None
+                },
                 projected_messages: Some(projected.history),
                 projected_system_context: Some(projected.trusted_system_context),
                 projected_trailing_context: trailing_context,

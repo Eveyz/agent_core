@@ -17,7 +17,6 @@ use crate::types::Message;
 use super::coordinate::MemberProfile;
 use super::projection::{ProjectedTurnInput, causal_entries, project_enriched};
 use super::speakers::{
-    DISCUSSION_MAX_ROUNDS, mentioned_member_ids, order_round_speakers, resolve_responders,
     speaker_plan_classified_with_history, strip_outcome_from_messages, visible_turn_text,
 };
 use super::store::{
@@ -226,6 +225,9 @@ pub struct AgentTurnLedger {
     /// Optional explicit delegated task from `handoff_to(target_agent, task, artifacts)`.
     #[serde(default)]
     pub objective: String,
+    /// Handoff chain depth (`0` for user-triggered turns, incremented per `handoff_to`, capped at `MAX_HANDOFF_DEPTH`).
+    #[serde(default)]
+    pub depth: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -683,7 +685,8 @@ impl ChannelRoom {
     }
 
     /// Structured handoff from `handoff_to(target_agent, task, artifacts)`:
-    /// appends a visible `DelegationCard` and queues a turn with the explicit task objective.
+    /// enforces hard DAG depth & per-agent turn caps, appends a visible `DelegationCard`
+    /// only when scheduled, and queues a turn with the explicit task objective.
     pub fn enqueue_handoff_turn(
         &self,
         run_id: &str,
@@ -700,19 +703,41 @@ impl ChannelRoom {
         if channel.member(to_agent_id).is_none() {
             bail!("agent '{to_agent_id}' is not a member of this channel");
         }
-        let _ = self.store.append_entry(
-            &run.channel_id,
-            Some(run_id),
-            ChannelEntryType::DelegationCard,
-            from_agent_id,
-            serde_json::json!({
-                "from_agent_id": from_agent_id,
-                "to_agent_id": to_agent_id,
-                "text": task,
-                "artifacts": artifacts,
-            }),
+        let turns = load_turns(&self.storage, run_id)?;
+        let caller_depth = turns
+            .iter()
+            .rev()
+            .find(|t| t.agent_id == from_agent_id && t.status == AgentTurnStatus::Running)
+            .or_else(|| turns.iter().rev().find(|t| t.agent_id == from_agent_id))
+            .map(|t| t.depth)
+            .unwrap_or(0);
+        let next_depth = caller_depth.saturating_add(1);
+        if next_depth > super::MAX_HANDOFF_DEPTH {
+            return Ok(false);
+        }
+        let enqueued = enqueue_turn_with_objective_and_depth(
+            &self.storage,
+            &run,
+            to_agent_id,
+            true,
+            task,
+            next_depth,
         )?;
-        enqueue_turn_with_objective(&self.storage, &run, to_agent_id, true, task)
+        if enqueued {
+            let _ = self.store.append_entry(
+                &run.channel_id,
+                Some(run_id),
+                ChannelEntryType::DelegationCard,
+                from_agent_id,
+                serde_json::json!({
+                    "from_agent_id": from_agent_id,
+                    "to_agent_id": to_agent_id,
+                    "text": task,
+                    "artifacts": artifacts,
+                }),
+            )?;
+        }
+        Ok(enqueued)
     }
 
     /// Claim the next batch of turns ready to execute for `run_id`.
@@ -884,7 +909,7 @@ impl ChannelRoom {
         let now = self.clock.now_rfc3339();
         match output {
             SpeakerOutput::Reply { text, messages } => {
-                let (text, messages, mention_text) = visible_speaker_output(text, messages);
+                let (text, messages, _mention_text) = visible_speaker_output(text, messages);
                 self.record_speaker_post(
                     run_id,
                     &run.channel_id,
@@ -894,7 +919,6 @@ impl ChannelRoom {
                     true,
                     &messages,
                 )?;
-                self.enqueue_mentioned_speakers(&run, agent_id, &mention_text)?;
             }
             SpeakerOutput::Pass => {
                 update_turn(
@@ -909,7 +933,7 @@ impl ChannelRoom {
                 self.clear_live_agent(&run.channel_id, agent_id);
             }
             SpeakerOutput::ChangesRequested { text, messages } => {
-                let (text, messages, mention_text) = visible_speaker_output(text, messages);
+                let (text, messages, _mention_text) = visible_speaker_output(text, messages);
                 self.record_speaker_post(
                     run_id,
                     &run.channel_id,
@@ -920,10 +944,9 @@ impl ChannelRoom {
                     &messages,
                 )?;
                 enqueue_rework(&self.storage, &run)?;
-                self.enqueue_mentioned_speakers(&run, agent_id, &mention_text)?;
             }
             SpeakerOutput::Blocked { text, messages } => {
-                let (text, messages, mention_text) = visible_speaker_output(text, messages);
+                let (text, messages, _mention_text) = visible_speaker_output(text, messages);
                 self.record_speaker_post(
                     run_id,
                     &run.channel_id,
@@ -934,7 +957,6 @@ impl ChannelRoom {
                     &messages,
                 )?;
                 enqueue_rework(&self.storage, &run)?;
-                self.enqueue_mentioned_speakers(&run, agent_id, &mention_text)?;
             }
             SpeakerOutput::Fail { error } => {
                 let error = super::user_facing_run_error(&error);
@@ -974,7 +996,7 @@ impl ChannelRoom {
             set_current_speaker(&self.storage, run_id, &next.agent_id, &now)?;
             mark_turn_running(&self.storage, &next.id, &now)?;
             Ok(self.store.run(run_id)?)
-        } else if self.continue_discussion_round(&run)? {
+        } else if self.maybe_enqueue_lead_synthesis(&run)? {
             let now = self.clock.now_rfc3339();
             if let Some(next) = next_queued_turn(&self.storage, run_id)? {
                 set_current_speaker(&self.storage, run_id, &next.agent_id, &now)?;
@@ -992,82 +1014,51 @@ impl ChannelRoom {
         }
     }
 
-    fn enqueue_mentioned_speakers(
-        &self,
-        run: &ChannelRun,
-        speaker_id: &str,
-        text: &str,
-    ) -> Result<()> {
-        let channel = self.store.get(&run.channel_id)?;
-        let members: Vec<MemberProfile> = channel
-            .members
-            .iter()
-            .map(|member| {
-                crate::agent_registry::get(&self.storage, &member.agent_id)
-                    .map(|agent| MemberProfile::from_def(&agent))
-                    .unwrap_or_else(|_| MemberProfile::from_id(&member.agent_id))
-            })
-            .collect();
+    /// When Lead fanned out to 2+ distinct specialists via `handoff_to`, schedule one
+    /// final Lead synthesis turn at `MAX_HANDOFF_DEPTH` (handoffs disabled) so the user
+    /// receives a unified wrap-up without risking another delegation loop.
+    fn maybe_enqueue_lead_synthesis(&self, run: &ChannelRun) -> Result<bool> {
         let plan = speaker_plan_of(run);
-        let required = plan.mode != super::ChannelRunMode::Discussion;
-        for agent_id in mentioned_member_ids(text, &members) {
-            if agent_id == speaker_id {
-                continue;
-            }
-            enqueue_turn(&self.storage, run, &agent_id, required)?;
-        }
-        Ok(())
-    }
-
-    fn continue_discussion_round(&self, run: &ChannelRun) -> Result<bool> {
-        let mut plan = speaker_plan_of(run);
-        if plan.mode != super::ChannelRunMode::Discussion {
+        if plan.mode != super::ChannelRunMode::SingleOwner {
             return Ok(false);
         }
-        if plan.rounds_completed + 1 >= DISCUSSION_MAX_ROUNDS {
+        let lead = if run.lead_at_start.is_empty() {
+            run.lead_agent_id.as_str()
+        } else {
+            run.lead_at_start.as_str()
+        };
+        if lead.is_empty() {
             return Ok(false);
         }
         let turns = load_turns(&self.storage, &run.id)?;
-        let wave = turns
+        let lead_turns = turns
             .iter()
-            .filter(|turn| turn.ordinal >= plan.wave_start_ordinal)
-            .collect::<Vec<_>>();
-        if wave.is_empty()
-            || !wave
-                .iter()
-                .any(|turn| turn.status == AgentTurnStatus::Completed)
-        {
+            .filter(|t| t.agent_id == lead)
+            .count();
+        // Only synthesize if Lead started the run (1 turn so far) and hasn't already wrapped up.
+        if lead_turns != 1 {
             return Ok(false);
         }
-        let channel = self.store.get(&run.channel_id)?;
-        let members: Vec<MemberProfile> = channel
-            .members
+        let delegated_specialists: HashSet<&str> = turns
             .iter()
-            .map(|member| {
-                crate::agent_registry::get(&self.storage, &member.agent_id)
-                    .map(|agent| MemberProfile::from_def(&agent))
-                    .unwrap_or_else(|_| MemberProfile::from_id(&member.agent_id))
+            .filter(|t| {
+                t.agent_id != lead
+                    && t.depth >= 1
+                    && t.status == AgentTurnStatus::Completed
             })
+            .map(|t| t.agent_id.as_str())
             .collect();
-        let texts = self.store.texts_since_last_user(&run.channel_id)?;
-        let responders = order_round_speakers(
-            &resolve_responders(&members, &texts),
-            plan.rounds_completed + 1,
-        );
-        let next_ordinal = turns.iter().map(|turn| turn.ordinal).max().unwrap_or(-1) + 1;
-        plan.rounds_completed += 1;
-        plan.wave_start_ordinal = next_ordinal;
-        let mut enqueued = 0u32;
-        for agent_id in responders {
-            if enqueue_turn(&self.storage, run, &agent_id, false)? {
-                enqueued += 1;
-            }
-        }
-        if enqueued == 0 {
+        if delegated_specialists.len() < 2 {
             return Ok(false);
         }
-        save_speaker_plan(&self.storage, &run.id, &plan)?;
-        Ok(true)
+        enqueue_turn_with_objective_and_depth(
+            &self.storage,
+            run,
+            lead,
+            true,
+            "All delegated specialists have reported above. Synthesize their findings into one clear, unified conclusion for the user. Do not delegate further.",
+            super::MAX_HANDOFF_DEPTH,
+        )
     }
 
     pub fn recover_interrupted(&self) -> Result<Vec<String>> {
@@ -1507,14 +1498,15 @@ impl ChannelRoom {
     }
 
     fn mark_read(&self, channel_id: &str, sequence: i64) -> Result<CommandOutcome> {
-        let now = self.clock.now_rfc3339();
+        // Advancing read state must never touch `updated_at` — reading a channel
+        // is not new message activity and must not reshuffle sidebar order.
         {
             let db = self.storage.conn();
             db.execute(
                 "UPDATE agent_conversations
-                 SET last_read_sequence = MAX(last_read_sequence, ?1), updated_at = ?2
-                 WHERE id = ?3",
-                params![sequence, now, channel_id],
+                 SET last_read_sequence = MAX(last_read_sequence, ?1)
+                 WHERE id = ?2",
+                params![sequence, channel_id],
             )?;
         }
         let last_read = last_read_sequence(&self.storage, channel_id)?;
@@ -1598,7 +1590,7 @@ impl ChannelRoom {
     }
 
     fn list_item(&self, channel: &Channel) -> Result<ChannelListItem> {
-        let last = self.store.last_entry_preview(&channel.id)?;
+        let last = self.store.last_entry_summary(&channel.id)?;
         let last_read = last_read_sequence(&self.storage, &channel.id)?;
         let unread_count = self.store.unread_count(&channel.id, last_read)?;
         let executing = self.store.active_run(&channel.id)?;
@@ -1609,7 +1601,7 @@ impl ChannelRoom {
                 ChannelRunStatus::WaitingApproval | ChannelRunStatus::WaitingInput
             )
         });
-        let (last_author, last_entry_preview) = last.unwrap_or_default();
+        let (last_author, last_entry_preview, last_activity_at) = last.unwrap_or_default();
         Ok(ChannelListItem {
             channel_id: channel.id.clone(),
             title: super::resolved_title(channel, &self.storage),
@@ -1622,7 +1614,7 @@ impl ChannelRoom {
                 .collect(),
             last_entry_preview,
             last_author,
-            last_activity_at: channel.updated_at.clone(),
+            last_activity_at,
             unread_count,
             run_state: executing
                 .map(|run| run.status.as_str().to_string())
@@ -1829,13 +1821,14 @@ fn insert_run_row(
     plan_json: &str,
     participants_json: &str,
 ) -> rusqlite::Result<usize> {
+    let max_turns = (channel.members.len() as i64 + 3).clamp(4, super::CHANNEL_RUN_MAX_TURNS as i64);
     tx.execute(
         "INSERT INTO channel_runs
          (id, channel_id, lead_agent_id, status, goal, max_messages, messages_used,
           max_turns, turns_used, max_hops, hops_used, summary, error, workspace_id,
           created_at, updated_at, completed_at, request_entry_id, queue_position,
           current_speaker, speaker_plan_json, lead_at_start, participants_json, outcome_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, 32, 0, 16, 0, 12, 0, '', '', '', ?6, ?6, NULL,
+         VALUES (?1, ?2, ?3, ?4, ?5, 32, 0, ?11, 0, 12, 0, '', '', '', ?6, ?6, NULL,
                  ?7, ?8, '', ?9, ?3, ?10, '')",
         params![
             id,
@@ -1848,6 +1841,7 @@ fn insert_run_row(
             queue_position,
             plan_json,
             participants_json,
+            max_turns,
         ],
     )
 }
@@ -1884,8 +1878,9 @@ fn insert_turns_tx(
     Ok(first_id)
 }
 
-const MAX_IMPLEMENTER_CYCLES: usize = 3;
-const MAX_MENTION_TURNS_PER_AGENT: usize = 2;
+const MAX_IMPLEMENTER_CYCLES: usize = 2;
+const MAX_LEAD_TURNS_PER_RUN: usize = 2;
+const MAX_SPECIALIST_TURNS_PER_RUN: usize = 1;
 
 fn visible_speaker_output(
     text: String,
@@ -1906,31 +1901,17 @@ fn speaker_plan_of(run: &ChannelRun) -> super::SpeakerPlan {
     serde_json::from_str(&run.speaker_plan_json).unwrap_or_default()
 }
 
-fn save_speaker_plan(storage: &Storage, run_id: &str, plan: &super::SpeakerPlan) -> Result<()> {
-    let json = serde_json::to_string(plan).unwrap_or_else(|_| "{}".to_string());
-    storage.conn().execute(
-        "UPDATE channel_runs SET speaker_plan_json = ?1 WHERE id = ?2",
-        params![json, run_id],
-    )?;
-    Ok(())
-}
-
-fn enqueue_turn(
-    storage: &Storage,
-    run: &ChannelRun,
-    agent_id: &str,
-    required: bool,
-) -> Result<bool> {
-    enqueue_turn_with_objective(storage, run, agent_id, required, "")
-}
-
-fn enqueue_turn_with_objective(
+fn enqueue_turn_with_objective_and_depth(
     storage: &Storage,
     run: &ChannelRun,
     agent_id: &str,
     required: bool,
     objective: &str,
+    depth: u8,
 ) -> Result<bool> {
+    if depth > super::MAX_HANDOFF_DEPTH {
+        return Ok(false);
+    }
     let turns = load_turns(storage, &run.id)?;
     if turns.len() as u32 >= run.max_turns {
         return Ok(false);
@@ -1944,11 +1925,15 @@ fn enqueue_turn_with_objective(
     }) {
         return Ok(false);
     }
-    let plan = speaker_plan_of(run);
-    let per_agent_cap = if plan.mode == super::ChannelRunMode::Discussion {
-        DISCUSSION_MAX_ROUNDS as usize
+    let lead = if run.lead_at_start.is_empty() {
+        run.lead_agent_id.as_str()
     } else {
-        MAX_MENTION_TURNS_PER_AGENT
+        run.lead_at_start.as_str()
+    };
+    let per_agent_cap = if agent_id == lead {
+        MAX_LEAD_TURNS_PER_RUN
+    } else {
+        MAX_SPECIALIST_TURNS_PER_RUN
     };
     let finished = turns
         .iter()
@@ -1968,8 +1953,8 @@ fn enqueue_turn_with_objective(
     let db = storage.conn();
     db.execute(
         "INSERT INTO channel_agent_turns
-         (id, run_id, agent_id, ordinal, required, status, started_at, completed_at, agent_post_id, error, objective)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', NULL, NULL, NULL, '', ?6)",
+         (id, run_id, agent_id, ordinal, required, status, started_at, completed_at, agent_post_id, error, objective, depth)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'queued', NULL, NULL, NULL, '', ?6, ?7)",
         params![
             id,
             run.id,
@@ -1977,6 +1962,7 @@ fn enqueue_turn_with_objective(
             ordinal,
             i64::from(required),
             objective,
+            i64::from(depth),
         ],
     )?;
     Ok(true)
@@ -2027,7 +2013,7 @@ fn load_turns(storage: &Storage, run_id: &str) -> Result<Vec<AgentTurnLedger>> {
     let db = storage.conn();
     let mut statement = db.prepare(
         "SELECT id, run_id, agent_id, ordinal, required, status, started_at, completed_at,
-                agent_post_id, error, objective
+                agent_post_id, error, objective, depth
          FROM channel_agent_turns WHERE run_id = ?1 ORDER BY ordinal ASC",
     )?;
     let turns = statement
@@ -2056,6 +2042,7 @@ fn load_turns(storage: &Storage, run_id: &str) -> Result<Vec<AgentTurnLedger>> {
                 agent_post_id: row.get(8)?,
                 error: row.get(9)?,
                 objective: row.get::<_, String>(10).unwrap_or_default(),
+                depth: row.get::<_, i64>(11).unwrap_or(0).clamp(0, u8::MAX as i64) as u8,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2075,7 +2062,12 @@ fn recall_agent_channel_memory(storage: &Storage, agent_id: &str, query: &str) -
         .unwrap_or_default()
         .into_iter()
         .map(|record| record.content.trim().to_string())
-        .filter(|text| !text.is_empty())
+        .filter(|text| {
+            !text.is_empty()
+                && !text.contains("<channel_turn_context>")
+                && !text.contains("Budgets remaining:")
+                && !text.contains("Your persona memory:")
+        })
         .collect()
 }
 

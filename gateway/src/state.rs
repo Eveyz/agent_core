@@ -4,9 +4,8 @@ use crate::error::ApiError;
 use crate::store::AgentStore;
 use agent_core::memory::storage::Storage;
 use agent_core::{
-    ActiveAgentRuns, AgentMode, Brain, ChannelDriver, ChannelRoom, ModelIntentClassifier,
-    NoopChannelEventSink, RoomExecutor, RunManager, SessionManager, WorkspaceLeaseManager,
-    coordinator_model_key,
+    ActiveAgentRuns, AgentMode, Brain, ChannelDriver, ChannelRoom, NoopChannelEventSink,
+    RoomExecutor, RunManager, SessionManager, WorkspaceLeaseManager,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -107,28 +106,8 @@ impl AppState {
                     active_agent_runs: self.active_agent_runs.clone(),
                     workspace_leases: self.channel_workspace_leases.clone(),
                 });
-                let brain_for_coord = self.brain_snapshot.clone();
-                let room = ChannelRoom::new(storage, executor).with_intent_classifier(Arc::new(
-                    ModelIntentClassifier::new(move |input| {
-                        let brain = brain_for_coord.read().clone();
-                        let config = brain.config();
-                        let model = if let Some(key) =
-                            coordinator_model_key(input, config.coordinator_model.as_deref())
-                        {
-                            config
-                                .get_model(&key)
-                                .cloned()
-                                .or_else(|| config.default_model().ok().cloned())
-                        } else {
-                            config.default_model().ok().cloned()
-                        }
-                        .ok_or_else(|| anyhow::anyhow!("no model configured for coordinator"))?;
-                        let mut client = agent_core::client::OpenAIClient::new(model);
-                        client.set_temperature(0.0);
-                        client.set_max_tokens(256);
-                        Ok(client)
-                    }),
-                ));
+                // Deterministic Lead-first / explicit-Roundtable routing (no hidden LLM classifier).
+                let room = ChannelRoom::new(storage, executor);
                 let _ = room.recover_interrupted();
                 room
             })

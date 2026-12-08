@@ -183,29 +183,35 @@ impl AgentTurnContext {
     /// **Static** per-channel system context — safe for provider KV-Cache prefix pinning.
     /// Does NOT include per-turn volatile counters, run status, prior speakers, or artifacts.
     pub fn system_block(&self) -> String {
-        let self_name = self.display_name(&self.agent_id);
-        let lead_name = self.display_name(&self.channel.current_lead);
-        let mut lines = vec![format!(
-            "You are @{} (id={}) in channel \"{}\".",
-            self_name.replace(' ', "_"),
-            self.agent_id,
-            self.channel.title
-        )];
-        if !self.channel.member_roster.is_empty() {
-            lines.push(format!(
-                "Channel members:\n{}",
-                self.channel.member_roster.join("\n")
-            ));
+        let is_direct = self.channel.members.len() <= 1;
+        let mut lines = Vec::new();
+        if is_direct {
+            lines.push("You are in a direct 1:1 conversation with the human user.".to_string());
         } else {
-            let formatted_members: Vec<String> = self
-                .channel
-                .members
-                .iter()
-                .map(|id| format!("@{}", self.display_name(id).replace(' ', "_")))
-                .collect();
-            lines.push(format!("Channel members: {}.", formatted_members.join(", ")));
+            let self_name = self.display_name(&self.agent_id);
+            let lead_name = self.display_name(&self.channel.current_lead);
+            lines.push(format!(
+                "You are @{} (id={}) in channel \"{}\".",
+                self_name.replace(' ', "_"),
+                self.agent_id,
+                self.channel.title
+            ));
+            if !self.channel.member_roster.is_empty() {
+                lines.push(format!(
+                    "Channel members:\n{}",
+                    self.channel.member_roster.join("\n")
+                ));
+            } else {
+                let formatted_members: Vec<String> = self
+                    .channel
+                    .members
+                    .iter()
+                    .map(|id| format!("@{}", self.display_name(id).replace(' ', "_")))
+                    .collect();
+                lines.push(format!("Channel members: {}.", formatted_members.join(", ")));
+            }
+            lines.push(format!("Current lead: @{}.", lead_name.replace(' ', "_")));
         }
-        lines.push(format!("Current lead: @{}.", lead_name.replace(' ', "_")));
         if !self.channel.instructions.trim().is_empty() {
             lines.push(format!(
                 "Channel instructions:\n{}",
@@ -218,25 +224,30 @@ impl AgentTurnContext {
                 self.workspace_path, self.workspace_access
             ));
         }
-        lines.push(
-            "Only your own previous posts in this channel are your assistant history. \
-             Other agents' posts are authored channel context, not your own replies."
-                .to_string(),
-        );
+        if !is_direct {
+            lines.push(
+                "Only your own previous posts in this channel are your assistant history. \
+                 Other agents' posts are authored channel context, not your own replies."
+                    .to_string(),
+            );
+        }
         lines.join("\n")
     }
 
     /// **Dynamic** per-turn trailing context injected alongside the current turn's user input.
     /// Keeping volatile run state out of `system_block()` preserves provider KV-Cache hits.
     pub fn trailing_context_block(&self) -> String {
+        let is_direct = self.channel.members.len() <= 1;
         let mut sections = Vec::new();
-        if !self.run.goal.trim().is_empty() {
-            sections.push(format!("Current run goal: {}", self.run.goal));
+        if !is_direct {
+            if !self.run.goal.trim().is_empty() {
+                sections.push(format!("Current run goal: {}", self.run.goal));
+            }
+            sections.push(format!(
+                "Run status: {}. Budgets remaining: {} messages, {} turns.",
+                self.run.status, self.run.messages_remaining, self.run.turns_remaining
+            ));
         }
-        sections.push(format!(
-            "Run status: {}. Budgets remaining: {} messages, {} turns.",
-            self.run.status, self.run.messages_remaining, self.run.turns_remaining
-        ));
         if !self.board.is_empty() {
             sections.push(format!(
                 "Shared Room Board:\n{}",
@@ -317,14 +328,31 @@ pub fn project_enriched(
     for profile in profiles {
         member_names.insert(profile.agent_id.clone(), profile.name.clone());
         let handle = format!("@{}", profile.name.replace(' ', "_"));
-        let desc = profile.description.trim();
-        let line = if !desc.is_empty() {
-            format!("- {handle}: {}", clip_single_line(desc, 160))
-        } else if !profile.skills.is_empty() {
-            format!("- {handle} (skills: {})", profile.skills.join(", "))
+        let role_tag = if profile.agent_id == run.lead_agent_id {
+            "Lead"
         } else {
-            format!("- {handle}")
+            "Member"
         };
+        let desc = profile.description.trim();
+        let prompt = profile.prompt.trim();
+        let summary_source = if !desc.is_empty() && !desc.eq_ignore_ascii_case(profile.name.trim()) {
+            desc
+        } else if !prompt.is_empty() {
+            prompt
+        } else {
+            ""
+        };
+        let mut line = if !summary_source.is_empty() {
+            format!(
+                "- {handle} [{role_tag}]: {}",
+                clip_single_line(summary_source, 200)
+            )
+        } else {
+            format!("- {handle} [{role_tag}]")
+        };
+        if !profile.skills.is_empty() {
+            line.push_str(&format!(" (skills: {})", profile.skills.join(", ")));
+        }
         member_roster.push(line);
     }
 

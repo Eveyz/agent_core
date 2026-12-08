@@ -137,6 +137,12 @@ pub struct CustomAgentRunResult {
     pub transcript_ref: Option<String>,
     pub model_used: String,
     #[serde(default)]
+    pub token_input: u64,
+    #[serde(default)]
+    pub token_output: u64,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
     pub messages: Vec<crate::types::Message>,
 }
 
@@ -281,6 +287,54 @@ impl CustomAgentRunner {
         }
 
         let mut subagent_config = super::build_subagent_config(&agent);
+        let effective_skills = if let Some(ref skill_manager) = self.brain.skill_manager {
+            skill_manager
+                .lock()
+                .resolve_subagent_skills(&agent.skills, Some(&session_id))
+        } else {
+            agent.skills.clone()
+        };
+        subagent_config.skills = effective_skills.clone();
+
+        // Prepend a clean self-awareness identity card (name, description, bound skills,
+        // team channels, and built-in self tools) so every agent knows who it is.
+        let agent_channels = super::list_agent_channels(&self.storage, &agent.id);
+        let identity_block = super::format_agent_identity_block(
+            &agent,
+            &effective_skills,
+            &agent_channels,
+            agent.memory_enabled > 0,
+        );
+        if subagent_config.system_prompt.trim().is_empty() {
+            subagent_config.system_prompt = identity_block;
+        } else {
+            subagent_config.system_prompt = format!(
+                "{identity_block}\n\n{}",
+                subagent_config.system_prompt
+            );
+        }
+
+        // Inject shared read-only global user profile (`~/.agverse/agverse.md`) plus
+        // this agent's own curated persona notebook (`~/.agverse/agents/<id>/memory.md`).
+        let global_profile =
+            std::fs::read_to_string(crate::paths::get_global_agverse_md_path()).ok();
+        let agent_memory_path = crate::paths::agent_memory_md_path(&agent.id);
+        let own_memory = if agent.memory_enabled > 0 {
+            super::read_agent_memory_at(&agent_memory_path).ok()
+        } else {
+            None
+        };
+        let memory_prompt = super::format_agent_memory_prompt(
+            global_profile.as_deref(),
+            own_memory.as_deref(),
+            agent.memory_enabled > 0,
+        );
+        if !memory_prompt.is_empty() {
+            if !subagent_config.system_prompt.trim().is_empty() {
+                subagent_config.system_prompt.push_str("\n\n");
+            }
+            subagent_config.system_prompt.push_str(&memory_prompt);
+        }
         subagent_config.working_dir = working_dir.clone().map(Into::into);
         if let Some(ref wd) = subagent_config.working_dir {
             subagent_config.transcript_root = Some(crate::paths::transcripts_dir_for_workspace(wd));
@@ -289,9 +343,13 @@ impl CustomAgentRunner {
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
         {
-            let skip_work_contract = orchestration_context
+            let is_direct_room = projected_system_context
                 .as_deref()
-                .is_some_and(|value| value.contains("You are a member of a shared group channel."));
+                .is_some_and(|value| value.contains("direct 1:1 conversation"));
+            let skip_work_contract = is_direct_room
+                || orchestration_context
+                    .as_deref()
+                    .is_some_and(|value| value.contains("You are a member of a shared group channel."));
             if !skip_work_contract {
                 subagent_config.system_prompt.push_str("\n\n");
                 subagent_config
@@ -307,14 +365,6 @@ impl CustomAgentRunner {
             subagent_config.system_prompt.push_str("\n\n");
             subagent_config.system_prompt.push_str(&context);
         }
-        let effective_skills = if let Some(ref skill_manager) = self.brain.skill_manager {
-            skill_manager
-                .lock()
-                .resolve_subagent_skills(&agent.skills, Some(&session_id))
-        } else {
-            agent.skills.clone()
-        };
-        subagent_config.skills = effective_skills.clone();
         subagent_config.system_prompt = SkillManager::inject_skill_content_into(
             self.brain.skill_manager.as_ref(),
             &effective_skills,
@@ -327,6 +377,11 @@ impl CustomAgentRunner {
         } else {
             ToolRegistry::from_names(&agent.tools)
         };
+        // Isolate custom agents from the main Chat's global recall/archival/core memory
+        // so an agent can NEVER read unrelated normal/project Chat messages or mutate
+        // global core memory. Custom agents use their own `get_my_history` and
+        // `save_agent_note` tools instead.
+        registry.remove_all(crate::tools::GLOBAL_CHAT_MEMORY_TOOLS);
         let approval_routing = approval_resolver
             .clone()
             .map(ApprovalRouting::Run)
@@ -367,6 +422,21 @@ impl CustomAgentRunner {
         if let Some(channel_tool_context) = channel_tool_context {
             crate::register_channel_tools(&mut registry, channel_tool_context);
         }
+        // Always equip custom agents with read-only access to their own activity history.
+        super::register_agent_history_tool(
+            &mut registry,
+            self.storage.clone(),
+            agent.id.clone(),
+            agent.name.clone(),
+        );
+        if agent.memory_enabled > 0 {
+            super::register_agent_memory_tool(
+                &mut registry,
+                agent.id.clone(),
+                agent.name.clone(),
+                agent_memory_path,
+            );
+        }
 
         let effective_input = match projected_trailing_context
             .as_deref()
@@ -377,14 +447,10 @@ impl CustomAgentRunner {
             None => input.clone(),
         };
 
-        let memory = if agent.memory_enabled > 0 {
-            Some(Arc::new(build_agent_memory_store(
-                &self.brain,
-                self.storage.clone(),
-            )))
-        } else {
-            None
-        };
+        // Curated per-agent memory now lives in `~/.agverse/agents/<id>/memory.md`
+        // (injected cleanly above and maintained via `save_agent_note`), rather than
+        // auto-dumping raw chat/channel prompts into `agent_memory`.
+        let memory: Option<Arc<AgentMemoryStore>> = None;
         let mut history_guard = AgentRunHistoryGuard {
             storage: self.storage.clone(),
             entry: AgentHistoryEntry {
@@ -498,6 +564,8 @@ impl CustomAgentRunner {
         };
         history_guard.entry.iterations_used = result.iterations_used as u32;
         history_guard.entry.success = result.success;
+        history_guard.entry.token_input = result.token_input as i64;
+        history_guard.entry.token_output = result.token_output as i64;
         history_guard.entry.process_time_ms = elapsed_ms;
         if record_history {
             let entry = history_guard.entry.clone();
@@ -514,6 +582,9 @@ impl CustomAgentRunner {
             iterations_used: result.iterations_used,
             transcript_ref,
             model_used: model_config.model_id,
+            token_input: result.token_input,
+            token_output: result.token_output,
+            latency_ms: elapsed_ms.max(0) as u64,
             messages: transcript_after_last_user(&subagent.full_messages()),
         })
     }
@@ -569,6 +640,8 @@ fn require_swarm_working_dir(working_dir: Option<&str>) -> Result<String> {
     Ok(cwd.to_string())
 }
 
+// Helper kept only for legacy tests or archival tools if needed later.
+#[allow(dead_code)]
 fn build_agent_memory_store(brain: &Brain, storage: Storage) -> AgentMemoryStore {
     if let Some(model) = brain.embedding_model() {
         return AgentMemoryStore::new(storage, model);

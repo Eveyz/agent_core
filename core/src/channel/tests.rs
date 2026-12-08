@@ -247,7 +247,7 @@ fn projection_omits_the_current_request_already_appended_to_the_timeline() {
 }
 
 #[test]
-fn unaddressed_team_with_a_reviewer_runs_work_then_review() {
+fn unaddressed_team_defaults_to_lead_first() {
     let (_directory, store) = store_with_agents();
     let channel = store
         .create(CreateChannel {
@@ -258,13 +258,13 @@ fn unaddressed_team_with_a_reviewer_runs_work_then_review() {
         })
         .expect("team");
     let plan = speaker_plan(&channel, &[]).expect("plan");
-    assert_eq!(plan.agent_ids, ["coder", "reviewer"]);
-    assert!(plan.optional_reply);
-    assert_eq!(plan.mode, ChannelRunMode::WorkThenReview);
+    assert_eq!(plan.agent_ids, ["coder"]);
+    assert!(!plan.optional_reply);
+    assert_eq!(plan.mode, ChannelRunMode::SingleOwner);
 }
 
 #[test]
-fn mentions_invite_those_members_who_may_pass() {
+fn mentions_route_directly_to_named_members() {
     let (_directory, store) = store_with_agents();
     let channel = store
         .create(CreateChannel {
@@ -276,8 +276,8 @@ fn mentions_invite_those_members_who_may_pass() {
         .expect("team");
     let plan = speaker_plan(&channel, &["reviewer".into()]).expect("plan");
     assert_eq!(plan.agent_ids, ["reviewer"]);
-    assert!(plan.optional_reply);
-    assert_eq!(plan.mode, ChannelRunMode::Discussion);
+    assert!(!plan.optional_reply);
+    assert_eq!(plan.mode, ChannelRunMode::SingleOwner);
 }
 
 #[test]

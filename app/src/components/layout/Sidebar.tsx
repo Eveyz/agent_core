@@ -55,6 +55,12 @@ const NewChannelModal = lazy(() =>
   import("../ui/NewChannelModal").then((m) => ({ default: m.NewChannelModal })),
 );
 
+function parseActivityTimestamp(iso?: string | null): number {
+  if (!iso) return 0;
+  const ts = Date.parse(iso);
+  return Number.isFinite(ts) ? ts : 0;
+}
+
 function channelsListSignature(items: ChannelListItem[]): string {
   return items
     .map(
@@ -544,10 +550,10 @@ export const Sidebar = memo(function Sidebar({
     return [...agents].sort((a, b) => {
       const ca = directChannelByAgentId.get(a.id);
       const cb = directChannelByAgentId.get(b.id);
-      const ta = ca?.last_activity_at ? Date.parse(ca.last_activity_at) : 0;
-      const tb = cb?.last_activity_at ? Date.parse(cb.last_activity_at) : 0;
+      const ta = parseActivityTimestamp(ca?.last_activity_at);
+      const tb = parseActivityTimestamp(cb?.last_activity_at);
       if (tb !== ta) return tb - ta;
-      return a.name.localeCompare(b.name);
+      return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
     });
   }, [agents, directChannelByAgentId]);
 
@@ -762,6 +768,7 @@ export const Sidebar = memo(function Sidebar({
                         key={channel.channel_id}
                         className={`sidebar-agent-contact ${isActive ? "active" : ""}`}
                         onClick={() => openChannel(channel)}
+                        aria-current={isActive ? "page" : undefined}
                         aria-label={`${t("sidebar.openChannel")} ${title}`}
                       >
                         <ChannelMark size="sm" />
@@ -866,6 +873,7 @@ export const Sidebar = memo(function Sidebar({
                         <button
                           type="button"
                           className="sidebar-agent-row-main"
+                          aria-current={isActive ? "page" : undefined}
                           onClick={() => {
                             if (direct) {
                               openChannel(direct);

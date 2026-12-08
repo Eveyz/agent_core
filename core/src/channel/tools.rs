@@ -46,6 +46,8 @@ pub struct ChannelToolContext {
     pub members: Vec<MemberProfile>,
     pub room: ChannelRoom,
     pub signals: Arc<Mutex<ChannelTurnSignals>>,
+    /// False at max handoff depth or on Lead's final synthesis turn to prevent loops.
+    pub allow_handoff: bool,
 }
 
 impl ChannelToolContext {
@@ -65,7 +67,13 @@ impl ChannelToolContext {
             members,
             room,
             signals: Arc::new(Mutex::new(ChannelTurnSignals::default())),
+            allow_handoff: true,
         }
+    }
+
+    pub fn with_allow_handoff(mut self, allow: bool) -> Self {
+        self.allow_handoff = allow;
+        self
     }
 
     pub fn snapshot_signals(&self) -> ChannelTurnSignals {
@@ -86,7 +94,9 @@ impl ChannelToolContext {
 }
 
 pub fn register_channel_tools(registry: &mut ToolRegistry, ctx: ChannelToolContext) {
-    registry.register(Box::new(HandoffToTool { ctx: ctx.clone() }));
+    if ctx.allow_handoff && ctx.members.len() > 1 {
+        registry.register(Box::new(HandoffToTool { ctx: ctx.clone() }));
+    }
     registry.register(Box::new(PassTurnTool { ctx: ctx.clone() }));
     registry.register(Box::new(UpdateRoomBoardTool { ctx }));
 }
@@ -103,8 +113,9 @@ impl Tool for HandoffToTool {
 
     fn description(&self) -> &str {
         "Hand off a specific sub-task, question, or review request to another member of this channel. \
-         The platform creates a visible delegation card and schedules their turn automatically (multiple \
-         read-only teammates can run in parallel)."
+         Writing @Name in plain text does NOT summon a teammate — call this tool when you genuinely need \
+         a specialist to act (bounded to max handoff depth 2; multiple read-only teammates can run in parallel). \
+         Make `task` self-contained with all concrete inputs (URLs, IDs, findings, workspace file paths) the teammate needs."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -127,7 +138,7 @@ impl Tool for HandoffToTool {
                 },
                 "task": {
                     "type": "string",
-                    "description": "Concrete task, question, or verification request for the teammate."
+                    "description": "Self-contained task brief for the teammate: include concrete inputs (URLs/ASINs/IDs, key findings, constraints, or workspace paths) so they can act immediately without asking for missing context."
                 },
                 "artifacts": {
                     "type": "array",
@@ -213,8 +224,9 @@ impl Tool for HandoffToTool {
             ))
         } else {
             Ok(format!(
-                "Delegation note recorded for @{} ({to_agent_id}); they are already queued or reached their turn budget for this run.",
-                to_agent_name
+                "Could not schedule @{} ({to_agent_id}): they are already queued, already spoke in this run, or the maximum handoff depth ({}) was reached. Conclude with your findings so control returns to the user.",
+                to_agent_name,
+                super::MAX_HANDOFF_DEPTH
             ))
         }
     }

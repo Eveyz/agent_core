@@ -131,12 +131,88 @@ export function groupBlocksIntoItems(blocks: TurnBlock[]): TurnRenderItem[] {
     return hasThinking || i.data.toolBlocks.length > 0;
   });
 
-  const lastIter = cleaned.slice().reverse().find((i) => i.type === 'iteration');
+  // Deduplicate adjacent no-tool retry echoes (e.g. when a model regenerates
+  // the same thinking or intermediate prose after a blocked premature Final).
+  // Keep the latest copy; reset across any real tool call, error, or notice.
+  const droppedIndices = new Set<number>();
+  let lastNoToolIterIdx = -1;
+  let lastNoToolAssistantIdx = -1;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const item = cleaned[i];
+    if (item.type === 'iteration') {
+      if (item.data.toolBlocks.length > 0) {
+        lastNoToolIterIdx = -1;
+        lastNoToolAssistantIdx = -1;
+        continue;
+      }
+      const currThink = item.data.thinkingBlock?.text ?? '';
+      if (lastNoToolIterIdx >= 0 && currThink.trim()) {
+        const prevItem = cleaned[lastNoToolIterIdx];
+        if (
+          prevItem.type === 'iteration' &&
+          prevItem.data.thinkingBlock &&
+          !prevItem.data.thinkingBlock.isStreaming &&
+          isNearDuplicateText(prevItem.data.thinkingBlock.text, currThink)
+        ) {
+          droppedIndices.add(lastNoToolIterIdx);
+        }
+      }
+      lastNoToolIterIdx = i;
+    } else if (item.type === 'assistant') {
+      const currText = item.data.text ?? '';
+      if (lastNoToolAssistantIdx >= 0 && currText.trim()) {
+        const prevItem = cleaned[lastNoToolAssistantIdx];
+        if (
+          prevItem.type === 'assistant' &&
+          !prevItem.data.isStreaming &&
+          isNearDuplicateText(prevItem.data.text, currText)
+        ) {
+          droppedIndices.add(lastNoToolAssistantIdx);
+        }
+      }
+      lastNoToolAssistantIdx = i;
+    } else {
+      lastNoToolIterIdx = -1;
+      lastNoToolAssistantIdx = -1;
+    }
+  }
+
+  const deduped = droppedIndices.size > 0
+    ? cleaned.filter((_, idx) => !droppedIndices.has(idx))
+    : cleaned;
+
+  const lastIter = deduped.slice().reverse().find((i) => i.type === 'iteration');
   if (lastIter && lastIter.type === 'iteration') {
     lastIter.data.isLast = true;
   }
 
-  return cleaned;
+  return deduped;
+}
+
+function normalizeForDedup(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ').slice(0, 1500);
+}
+
+/** True when two non-trivial text blocks are identical or share >=75% char-trigram overlap. */
+function isNearDuplicateText(aRaw: string, bRaw: string): boolean {
+  const a = normalizeForDedup(aRaw);
+  const b = normalizeForDedup(bRaw);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const minLen = Math.min(a.length, b.length);
+  const maxLen = Math.max(a.length, b.length);
+  if (minLen < 32 || minLen / maxLen < 0.7) return false;
+  const gramsA = new Set<string>();
+  for (let i = 0; i <= a.length - 3; i++) gramsA.add(a.slice(i, i + 3));
+  const gramsB = new Set<string>();
+  for (let i = 0; i <= b.length - 3; i++) gramsB.add(b.slice(i, i + 3));
+  let intersection = 0;
+  for (const g of gramsA) {
+    if (gramsB.has(g)) intersection++;
+  }
+  const union = gramsA.size + gramsB.size - intersection;
+  return union > 0 && intersection / union >= 0.75;
 }
 
 /** Progress narrations that are punctuation-only (e.g. stray "." after tool_calls). */

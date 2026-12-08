@@ -206,28 +206,53 @@ fn build_chat_completions_body_with_base_url(
         .iter()
         .any(|m| m.metadata.is_some() || m.model.is_some());
     // Strip `<think>` tags from historical completed turns (strictly before the
-    // latest User message) so multi-turn wire bytes stay stable:
+    // latest User message) and from prose-only assistant turns followed by later
+    // messages (such as an execution-phase nudge) so multi-turn wire bytes stay
+    // stable and raw `<think>` blocks are never re-fed inside `content`:
     // - Tool-calling assistant messages sent as `{ reasoning_content, content: visible }`
     //   during Turn N keep the exact same `content: visible` on Turn N+1 instead of
     //   flipping to `<think>…</think>\nvisible` (which invalidates prefix KV cache).
-    // - Final assistant replies do not re-feed old CoT tokens on later turns.
-    let has_historical_thinking = last_user_idx.is_some_and(|u| {
-        messages.iter().take(u).any(|m| {
-            m.role == Role::Assistant
-                && m.content.as_deref().is_some_and(|c| c.contains("<think>"))
-        })
+    // - Final / blocked prose assistant replies do not re-feed old CoT tokens on later turns.
+    let has_historical_thinking = messages.iter().enumerate().any(|(idx, m)| {
+        if m.role != Role::Assistant {
+            return false;
+        }
+        let has_think = m.content.as_deref().is_some_and(|c| c.contains("<think>"));
+        if !has_think {
+            return false;
+        }
+        let before_last_user = last_user_idx.is_some_and(|u| idx < u);
+        let prose_only_followed =
+            !m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) && idx + 1 < messages.len();
+        before_last_user || prose_only_followed
+    });
+    // Mid-conversation system nudges immediately after a prose-only assistant
+    // message (no tool_calls) leave many OpenAI-compatible / vLLM / NVIDIA NIM
+    // chat templates without a user turn boundary, causing models to regenerate
+    // the prior assistant response. Normalize those to `role: "user"` on the wire.
+    let has_post_prose_system = messages.windows(2).any(|pair| {
+        pair[0].role == Role::Assistant
+            && !pair[0].tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+            && pair[1].role == Role::System
     });
     let api_messages = if has_images
         || has_active_reasoning_tools
         || has_non_wire_fields
         || has_historical_thinking
         || has_non_leading_system
+        || has_post_prose_system
     {
         let mut out: Vec<Value> = Vec::with_capacity(messages.len());
         for (idx, msg) in messages.iter().enumerate() {
-            if has_non_leading_system
+            let after_prose_assistant = msg.role == Role::System
+                && out.last().is_some_and(|prev| {
+                    prev.get("role").and_then(Value::as_str) == Some("assistant")
+                        && prev.get("tool_calls").is_none()
+                });
+            if (has_non_leading_system
                 && msg.role == Role::System
-                && first_non_system.is_some_and(|first| idx > first)
+                && first_non_system.is_some_and(|first| idx > first))
+                || after_prose_assistant
             {
                 let text = msg.content.as_deref().unwrap_or("");
                 if text.is_empty() {
@@ -259,7 +284,10 @@ fn build_chat_completions_body_with_base_url(
             }
             let include_reasoning =
                 emit_reasoning_content && last_user_idx.is_some_and(|u| idx > u);
-            let strip_historical_think = last_user_idx.is_some_and(|u| idx < u);
+            let is_prose_only_assistant = msg.role == Role::Assistant
+                && !msg.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+            let strip_historical_think = last_user_idx.is_some_and(|u| idx < u)
+                || (is_prose_only_assistant && idx + 1 < messages.len());
             out.push(chat_completions_message_value(
                 msg,
                 has_images,
@@ -1598,5 +1626,37 @@ mod tests {
             first_url,
             format!("data:{mime};base64,{b64}")
         );
+    }
+
+    #[test]
+    fn post_prose_system_nudge_strips_think_and_inserts_user_turn_boundary() {
+        let msgs = vec![
+            Message::system("Leading static prompt"),
+            Message::user("Continue the plan"),
+            Message::assistant("<think>long chain of thought</think>\n# Outline\ncontent"),
+            Message::system("[System] Execution phase is `execute` with incomplete step `1`."),
+            Message::system("<context_injection>\nphase: execute\n</context_injection>"),
+        ];
+        let body = build_chat_completions_body_with_base_url(
+            Some("https://integrate.api.nvidia.com/v1"),
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            &msgs,
+            &[],
+            true,
+            None,
+            None,
+            false,
+        );
+        let api_msgs = body["messages"].as_array().unwrap();
+        assert_eq!(api_msgs[2]["role"], "assistant");
+        assert_eq!(api_msgs[2]["content"], "# Outline\ncontent");
+        assert_eq!(api_msgs[3]["role"], "user");
+        assert!(
+            api_msgs[3]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Execution phase")
+        );
+        assert_eq!(api_msgs[4]["role"], "system");
     }
 }

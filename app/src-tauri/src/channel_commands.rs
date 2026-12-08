@@ -250,6 +250,153 @@ pub async fn delete_agent(state: State<'_, AppState>, id: String) -> Result<(), 
 }
 
 #[tauri::command]
+pub async fn get_agent_persona_memory(
+    agent_id: String,
+) -> Result<agent_core::agent_registry::AgentPersonaMemoryView, String> {
+    tokio::task::spawn_blocking(move || build_persona_memory_view(&agent_id))
+        .await
+        .map_err(|e| format!("get_agent_persona_memory task failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_agent_persona_memory(
+    agent_id: String,
+    content: String,
+) -> Result<agent_core::agent_registry::AgentPersonaMemoryView, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = agent_core::paths::agent_memory_md_path(&agent_id);
+        agent_core::agent_registry::write_agent_memory_at(&path, &content)?;
+        build_persona_memory_view(&agent_id)
+    })
+    .await
+    .map_err(|e| format!("save_agent_persona_memory task failed: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn restore_agent_persona_memory_backup(
+    agent_id: String,
+) -> Result<agent_core::agent_registry::AgentPersonaMemoryView, String> {
+    tokio::task::spawn_blocking(move || {
+        let path = agent_core::paths::agent_memory_md_path(&agent_id);
+        agent_core::agent_registry::restore_agent_memory_backup_at(&path)?;
+        build_persona_memory_view(&agent_id)
+    })
+    .await
+    .map_err(|e| format!("restore_agent_persona_memory_backup task failed: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn reorganize_agent_persona_memory(
+    state: State<'_, AppState>,
+    agent_id: String,
+) -> Result<serde_json::Value, String> {
+    let storage = state.storage.clone();
+    let aid_for_def = agent_id.clone();
+    let def = tokio::task::spawn_blocking(move || {
+        agent_core::agent_registry::get(&storage, &aid_for_def)
+    })
+    .await
+    .map_err(|e| format!("load agent failed: {e}"))?
+    .map_err(|e| e.to_string())?;
+
+    let model = {
+        let rm = state.run_manager.lock().await;
+        let config = rm.brain().config();
+        let trimmed = def.model.trim();
+        if !trimmed.is_empty() {
+            config
+                .get_model(trimmed)
+                .cloned()
+                .or_else(|| config.default_model().ok().cloned())
+        } else {
+            config.default_model().ok().cloned()
+        }
+        .ok_or_else(|| "No model configured to reorganize agent memory.".to_string())?
+    };
+
+    let mut client = agent_core::client::OpenAIClient::new(model);
+    client.set_temperature(0.2);
+    let path = agent_core::paths::agent_memory_md_path(&agent_id);
+    let (_, before_chars, after_chars) = agent_core::agent_registry::reorganize_agent_memory_at(
+        &path, &def.name, &client,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let view = tokio::task::spawn_blocking(move || build_persona_memory_view(&agent_id))
+        .await
+        .map_err(|e| format!("reload persona memory failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    Ok(serde_json::json!({
+        "view": view,
+        "before_chars": before_chars,
+        "after_chars": after_chars,
+    }))
+}
+
+#[tauri::command]
+pub async fn delete_agent_memory_entry(
+    state: State<'_, AppState>,
+    entry_id: String,
+) -> Result<bool, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = agent_core::agent_registry::AgentMemoryStore::without_embedding(storage);
+        store.delete(&entry_id)
+    })
+    .await
+    .map_err(|e| format!("delete_agent_memory_entry task failed: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn clear_agent_legacy_memories(
+    state: State<'_, AppState>,
+    agent_id: String,
+) -> Result<usize, String> {
+    let storage = state.storage.clone();
+    tokio::task::spawn_blocking(move || {
+        let def = agent_core::agent_registry::get(&storage, &agent_id)?;
+        let store = agent_core::agent_registry::AgentMemoryStore::without_embedding(storage);
+        store.clear_for_key(def.memory_key())
+    })
+    .await
+    .map_err(|e| format!("clear_agent_legacy_memories task failed: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+fn build_persona_memory_view(
+    agent_id: &str,
+) -> anyhow::Result<agent_core::agent_registry::AgentPersonaMemoryView> {
+    let path = agent_core::paths::agent_memory_md_path(agent_id);
+    let content = agent_core::agent_registry::read_agent_memory_at(&path)?;
+    let has_backup = agent_core::agent_registry::backup_path_for(&path).exists();
+    let global_raw =
+        std::fs::read_to_string(agent_core::paths::get_global_agverse_md_path()).unwrap_or_default();
+    let global_preview = agent_core::memory::agverse_md::prepare_for_injection(
+        &global_raw,
+        &agent_core::memory::agverse_md::InjectOptions {
+            budget_chars: agent_core::agent_registry::SHARED_GLOBAL_PROFILE_BUDGET_CHARS,
+            pending_inject_max: 0,
+        },
+    );
+    Ok(agent_core::agent_registry::AgentPersonaMemoryView {
+        agent_id: agent_id.to_string(),
+        path: path.display().to_string(),
+        char_count: content.chars().count(),
+        budget_chars: agent_core::agent_registry::AGENT_MEMORY_BUDGET_CHARS,
+        content,
+        has_backup,
+        global_profile_chars: global_preview.chars().count(),
+        global_profile_preview: global_preview,
+    })
+}
+
+#[tauri::command]
 pub async fn search_agent_memory(
     state: State<'_, AppState>,
     agent_id: String,
@@ -810,6 +957,22 @@ pub async fn set_channel_lead(
     })
     .await
     .map_err(|error| format!("set channel lead task failed: {error}"))?
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn set_channel_collaboration_mode(
+    state: State<'_, AppState>,
+    channel_id: String,
+    mode: String,
+) -> Result<agent_core::Channel, String> {
+    let room = state.channel_room.clone();
+    tokio::task::spawn_blocking(move || {
+        room.store().set_collaboration_mode(&channel_id, &mode)?;
+        room.channel(&channel_id)
+    })
+    .await
+    .map_err(|error| format!("set channel collaboration mode task failed: {error}"))?
     .map_err(|error| error.to_string())
 }
 

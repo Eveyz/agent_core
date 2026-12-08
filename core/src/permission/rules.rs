@@ -163,6 +163,34 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
             DangerLevel::ReadOnly,
             ApprovalLevel::Allow,
         ),
+        // ── Per-agent self-awareness & personal notebook tools ────────
+        // Strictly scoped to this agent's own activity history and `memory.md`.
+        (
+            ToolPermissionPattern::simple("get_my_history"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
+        (
+            ToolPermissionPattern::simple("save_agent_note"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
+        // ── Channel native collaboration tools (bounded, no host writes) ─
+        (
+            ToolPermissionPattern::simple("handoff_to"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
+        (
+            ToolPermissionPattern::simple("pass_turn"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
+        (
+            ToolPermissionPattern::simple("update_room_board"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
         // ── Human clarification (pre-work gate) ──────────────────────
         (
             ToolPermissionPattern::simple("ask_user"),
@@ -183,6 +211,16 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
         ),
         (
             ToolPermissionPattern::simple("todo_read"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
+        (
+            ToolPermissionPattern::simple("todo_update"),
+            DangerLevel::ReadWrite,
+            ApprovalLevel::Allow,
+        ),
+        (
+            ToolPermissionPattern::simple("subagent_transcript"),
             DangerLevel::ReadOnly,
             ApprovalLevel::Allow,
         ),
@@ -293,6 +331,31 @@ pub fn default_rules() -> Vec<super::PermissionRule> {
             action_pattern: None,
             level: ApprovalLevel::Allow,
         },
+        super::PermissionRule {
+            tool_pattern: "get_my_history".to_string(),
+            action_pattern: None,
+            level: ApprovalLevel::Allow,
+        },
+        super::PermissionRule {
+            tool_pattern: "save_agent_note".to_string(),
+            action_pattern: None,
+            level: ApprovalLevel::Allow,
+        },
+        super::PermissionRule {
+            tool_pattern: "handoff_to".to_string(),
+            action_pattern: None,
+            level: ApprovalLevel::Allow,
+        },
+        super::PermissionRule {
+            tool_pattern: "pass_turn".to_string(),
+            action_pattern: None,
+            level: ApprovalLevel::Allow,
+        },
+        super::PermissionRule {
+            tool_pattern: "update_room_board".to_string(),
+            action_pattern: None,
+            level: ApprovalLevel::Allow,
+        },
     ]
 }
 
@@ -379,5 +442,31 @@ mod tests {
             .expect("repl rule");
         assert_eq!(repl.1, DangerLevel::System);
         assert_eq!(repl.2, ApprovalLevel::Ask);
+    }
+
+    #[test]
+    fn test_agent_self_and_channel_tools_auto_allowed_in_standard_mode() {
+        let mut policy = super::super::PermissionPolicy::with_builtin_defaults()
+            .with_mode(super::super::PermissionMode::Standard);
+        for tool in [
+            "get_my_history",
+            "save_agent_note",
+            "handoff_to",
+            "pass_turn",
+            "update_room_board",
+            "todo_update",
+            "subagent_transcript",
+        ] {
+            let decision = policy.check(tool, "{}", None, None, None);
+            assert!(
+                matches!(decision, super::super::PermissionDecision::Allow),
+                "expected '{tool}' to be auto-allowed in Standard mode, got {decision:?}"
+            );
+        }
+        // Dangerous / mutating host tools must still prompt in Standard mode.
+        assert!(matches!(
+            policy.check("write_file", r#"{"path":"a.txt"}"#, None, Some("a.txt"), None),
+            super::super::PermissionDecision::Ask(..)
+        ));
     }
 }

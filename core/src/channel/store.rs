@@ -74,9 +74,17 @@ impl ChannelStore {
     pub fn list(&self, project_id: &str) -> Result<Vec<Channel>> {
         let db = self.storage.read_conn();
         let mut statement = db.prepare_cached(
-            "SELECT id FROM agent_conversations
-             WHERE project_id = ?1
-             ORDER BY updated_at DESC, id DESC",
+            "SELECT ac.id FROM agent_conversations AS ac
+             WHERE ac.project_id = ?1
+             ORDER BY
+               COALESCE(
+                 (SELECT ce.created_at FROM channel_entries AS ce
+                  WHERE ce.channel_id = ac.id
+                  ORDER BY ce.sequence DESC
+                  LIMIT 1),
+                 ac.created_at
+               ) DESC,
+               ac.id DESC",
         )?;
         let ids = statement
             .query_map(params![project_id], |row| row.get::<_, String>(0))?
@@ -99,7 +107,15 @@ impl ChannelStore {
                      SELECT COUNT(*) FROM channel_memberships
                      WHERE channel_id = conversation.id
                    ) = 1
-                 ORDER BY conversation.updated_at DESC, conversation.id DESC
+                 ORDER BY
+                   COALESCE(
+                     (SELECT ce.created_at FROM channel_entries AS ce
+                      WHERE ce.channel_id = conversation.id
+                      ORDER BY ce.sequence DESC
+                      LIMIT 1),
+                     conversation.created_at
+                   ) DESC,
+                   conversation.id DESC
                  LIMIT 1",
                 params![agent_id, project_id],
                 |row| row.get(0),
@@ -581,21 +597,38 @@ impl ChannelStore {
         Ok(entries)
     }
 
-    /// Fetch `(author, text)` of the latest entry via index seek + SQLite `json_extract`,
-    /// avoiding deserializing historical entries or embedded tool transcripts.
-    pub fn last_entry_preview(&self, channel_id: &str) -> Result<Option<(String, String)>> {
+    /// Fetch `(author, text, created_at)` of the latest entry via index seek + SQLite
+    /// `json_extract`, avoiding deserializing historical entries or embedded tool transcripts.
+    pub fn last_entry_summary(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<(String, String, String)>> {
         let db = self.storage.read_conn();
         db.query_row(
-            "SELECT author, COALESCE(json_extract(payload, '$.text'), '')
+            "SELECT author, COALESCE(json_extract(payload, '$.text'), ''), created_at
              FROM channel_entries
              WHERE channel_id = ?1
              ORDER BY sequence DESC
              LIMIT 1",
             params![channel_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Fetch `(author, text)` of the latest entry via index seek + SQLite `json_extract`,
+    /// avoiding deserializing historical entries or embedded tool transcripts.
+    pub fn last_entry_preview(&self, channel_id: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .last_entry_summary(channel_id)?
+            .map(|(author, text, _)| (author, text)))
     }
 
     /// Count unread user-visible entries via an indexed SQL aggregate instead of
@@ -705,6 +738,40 @@ impl ChannelStore {
             params![json, now, channel_id],
         )?;
         Ok(())
+    }
+
+    /// Collaboration mode for this channel (`lead` or `roundtable`).
+    pub fn collaboration_mode(&self, channel_id: &str) -> Result<String> {
+        let db = self.storage.read_conn();
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT collaboration_mode FROM agent_conversations WHERE id = ?1",
+                params![channel_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(match raw.as_deref().map(str::trim) {
+            Some("roundtable") => "roundtable".to_string(),
+            _ => "lead".to_string(),
+        })
+    }
+
+    /// Update channel collaboration mode (`lead` | `roundtable`) without touching `updated_at`.
+    pub fn set_collaboration_mode(&self, channel_id: &str, mode: &str) -> Result<String> {
+        let normalized = match mode.trim().to_ascii_lowercase().as_str() {
+            "roundtable" | "discussion" => "roundtable",
+            "lead" | "lead_first" | "single_owner" | "" => "lead",
+            other => bail!("unknown channel collaboration mode '{other}'"),
+        };
+        let db = self.storage.conn();
+        let changed = db.execute(
+            "UPDATE agent_conversations SET collaboration_mode = ?1 WHERE id = ?2",
+            params![normalized, channel_id],
+        )?;
+        if changed == 0 {
+            bail!("channel '{channel_id}' not found");
+        }
+        Ok(normalized.to_string())
     }
 
     /// Workspace binding mode for this channel (`isolated` scratch or `project` root).
@@ -1085,7 +1152,7 @@ pub(crate) fn load_channel(db: &rusqlite::Connection, channel_id: &str) -> Resul
     let row = db
         .query_row(
             "SELECT id, agent_id, project_id, session_id, unread_count, created_at, updated_at,
-                    title, instructions
+                    title, instructions, COALESCE(NULLIF(collaboration_mode, ''), 'lead')
              FROM agent_conversations WHERE id = ?1",
             params![channel_id],
             |row| {
@@ -1099,6 +1166,7 @@ pub(crate) fn load_channel(db: &rusqlite::Connection, channel_id: &str) -> Resul
                     updated_at: row.get(6)?,
                     title: row.get(7)?,
                     instructions: row.get(8)?,
+                    collaboration_mode: row.get(9)?,
                     members: Vec::new(),
                 })
             },

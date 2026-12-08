@@ -23,6 +23,9 @@ export function ChannelSettingsModal({
 }) {
   const [title, setTitle] = useState(channel.title);
   const [instructions, setInstructions] = useState(channel.instructions);
+  const [collaborationMode, setCollaborationMode] = useState<"lead" | "roundtable">(
+    channel.collaboration_mode === "roundtable" ? "roundtable" : "lead",
+  );
   const [workspaceMode, setWorkspaceMode] = useState<"isolated" | "project">("isolated");
   const [artifacts, setArtifacts] = useState<ChannelArtifact[]>([]);
   const [saving, setSaving] = useState(false);
@@ -35,9 +38,12 @@ export function ChannelSettingsModal({
     if (!isOpen) return;
     setTitle(channel.title);
     setInstructions(channel.instructions);
+    setCollaborationMode(
+      channel.collaboration_mode === "roundtable" ? "roundtable" : "lead",
+    );
     setSaving(false);
     setError(null);
-  }, [channel.instructions, channel.title, isOpen]);
+  }, [channel.collaboration_mode, channel.instructions, channel.title, isOpen]);
 
   const requestClose = useCallback(async () => {
     if (dirty) {
@@ -83,6 +89,31 @@ export function ChannelSettingsModal({
       })
       .catch(() => undefined);
   }, [channel.id, isOpen, loadArtifacts]);
+
+  const changeCollaborationMode = useCallback(
+    async (mode: "lead" | "roundtable") => {
+      setError(null);
+      setStatus(null);
+      try {
+        const updated = await invoke<Channel>("set_channel_collaboration_mode", {
+          channelId: channel.id,
+          mode,
+        });
+        setCollaborationMode(
+          updated.collaboration_mode === "roundtable" ? "roundtable" : "lead",
+        );
+        onUpdated(updated);
+        setStatus(
+          mode === "roundtable"
+            ? "Roundtable mode: every member shares 1 round per message, then returns control to you."
+            : "Lead-managed mode: Lead responds by default and explicitly delegates via handoff_to.",
+        );
+      } catch (reason) {
+        setError(String(reason));
+      }
+    },
+    [channel.id, onUpdated],
+  );
 
   const changeWorkspaceMode = useCallback(
     async (mode: "isolated" | "project") => {
@@ -364,6 +395,30 @@ export function ChannelSettingsModal({
               )}
             </div>
           </section>
+        </div>
+
+        <div className="channel-workspace-mode">
+          <label className="new-project-label" htmlFor="channel-collaboration-mode-select">
+            Collaboration Mode
+          </label>
+          <select
+            id="channel-collaboration-mode-select"
+            className="dialog-input"
+            value={collaborationMode}
+            onChange={(event) =>
+              void changeCollaborationMode(
+                event.target.value === "roundtable" ? "roundtable" : "lead",
+              )
+            }
+            disabled={saving}
+          >
+            <option value="lead">
+              Lead-managed (Recommended) — Lead responds &amp; delegates via handoff_to
+            </option>
+            <option value="roundtable">
+              Roundtable (1 round) — Every member speaks once per message, no auto-loops
+            </option>
+          </select>
         </div>
 
         {channel.project_id && channel.project_id !== "__adhoc_chat__" && (

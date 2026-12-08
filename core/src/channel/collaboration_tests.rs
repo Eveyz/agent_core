@@ -225,7 +225,7 @@ fn other_agent_post_is_not_assistant_history() {
 #[test]
 fn debugger_receives_review_assignment_not_original_assignment() {
     let (_directory, store) = store_with_coder_and_debugger();
-    let channel = store
+    let mut channel = store
         .create(CreateChannel {
             title: "pandas lab".into(),
             project_id: "__adhoc_chat__".into(),
@@ -233,6 +233,7 @@ fn debugger_receives_review_assignment_not_original_assignment() {
             lead_agent_id: "coder".into(),
         })
         .unwrap();
+    channel.instructions = "work then review".into();
     let plan = speaker_plan(&channel, &[]).unwrap();
     let mode = resolve_run_mode(&channel, &plan);
     assert_eq!(mode, ChannelRunMode::WorkThenReview);
@@ -401,7 +402,7 @@ fn discussion_mode_keeps_group_chat_assignments() {
 }
 
 #[test]
-fn unaddressed_team_with_reviewer_is_work_then_review() {
+fn unaddressed_team_defaults_to_lead_even_with_reviewer() {
     let (_directory, store) = store_with_coder_and_debugger();
     let channel = store
         .create(CreateChannel {
@@ -412,8 +413,8 @@ fn unaddressed_team_with_reviewer_is_work_then_review() {
         })
         .unwrap();
     let plan = speaker_plan(&channel, &[]).unwrap();
-    assert_eq!(plan.agent_ids, ["coder", "debugger"]);
-    assert_eq!(plan.mode, ChannelRunMode::WorkThenReview);
+    assert_eq!(plan.agent_ids, ["coder"]);
+    assert_eq!(plan.mode, ChannelRunMode::SingleOwner);
 }
 
 #[test]

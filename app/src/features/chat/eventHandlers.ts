@@ -82,6 +82,37 @@ function pushMessageStart(blocks: AnyBlock[], messageId: string | undefined): vo
   });
 }
 
+function pruneSupersededRetryPartials(blocks: AnyBlock[], messageId?: string): void {
+  if (!messageId || blocks.length < 2) return;
+  for (const kind of ['thinking', 'assistant'] as const) {
+    let currentIdx = -1;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.type === kind && b.message_id === messageId) {
+        currentIdx = i;
+        break;
+      }
+    }
+    if (currentIdx <= 0) continue;
+    const current = blocks[currentIdx];
+    if (current.type !== kind) continue;
+    const currNorm = current.text.trim().replace(/\s+/g, ' ');
+    if (currNorm.length < 16) continue;
+
+    for (let i = currentIdx - 1; i >= 0; i--) {
+      const prev = blocks[i];
+      if (prev.type === 'tool') break;
+      if (prev.type !== kind || !prev._retryPartial || prev.message_id === messageId) continue;
+      const prevNorm = prev.text.trim().replace(/\s+/g, ' ');
+      const prefixLen = Math.min(32, prevNorm.length, currNorm.length);
+      if (prefixLen >= 16 && currNorm.slice(0, prefixLen) === prevNorm.slice(0, prefixLen)) {
+        blocks.splice(i, 1);
+        currentIdx -= 1;
+      }
+    }
+  }
+}
+
 function applyMessageUpdate(
   thinkBuffers: Record<string, string>,
   blocks: AnyBlock[],
@@ -94,6 +125,7 @@ function applyMessageUpdate(
   clearRecoverableNotices(blocks);
   const processed = processThinkBuffer(thinkBuffers, thinkKey, delta);
   appendDeltaToBlocks(blocks, processed, messageId);
+  pruneSupersededRetryPartials(blocks, messageId);
 }
 
 function applyMessageEnd(
@@ -593,14 +625,24 @@ export function handleNotice(
 ): void {
   const turn = getActiveTurn(state, sessionId);
   if (turn && turn.type === 'turn' && turn.blocks) {
-    closeStreamingBlock(turn.blocks);
-
     // Nested retry layers (SSE restart vs recovery engine) emit different
     // codes for the same user-facing situation — keep one connection banner.
     const isConnectionRetry =
       code === 'model_retry' ||
       code === 'model_stream_retry' ||
       /Failed to connect to remote model/i.test(message);
+
+    if (isConnectionRetry) {
+      for (let i = turn.blocks.length - 1; i >= 0; i--) {
+        const b = turn.blocks[i];
+        if ((b.type === 'thinking' || b.type === 'assistant') && b.isStreaming) {
+          b._retryPartial = true;
+        } else if (b.type === 'tool') {
+          break;
+        }
+      }
+    }
+    closeStreamingBlock(turn.blocks);
 
     if (isConnectionRetry) {
       for (let i = turn.blocks.length - 1; i >= 0; i--) {

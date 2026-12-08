@@ -64,6 +64,7 @@ export interface Channel {
   lead_agent_id: string;
   session_id: string;
   instructions: string;
+  collaboration_mode?: 'lead' | 'roundtable' | string;
   unread_count: number;
   created_at: string;
   updated_at: string;

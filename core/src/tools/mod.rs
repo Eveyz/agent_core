@@ -514,6 +514,21 @@ pub fn build_tool_by_name(name: &str) -> Option<Box<dyn Tool>> {
     }
 }
 
+/// Global main-chat memory tools backed by the user's normal/project Chat
+/// `recall_memory`, `archival_memory`, and `core_memory`. Custom agents MUST NOT
+/// inherit these — each custom agent is isolated to its own `get_my_history`
+/// and `save_agent_note` (`memory.md`) tools.
+pub const GLOBAL_CHAT_MEMORY_TOOLS: &[&str] = &[
+    "core_memory_read",
+    "core_memory_append",
+    "core_memory_replace",
+    "conversation_search",
+    "conversation_search_date",
+    "archival_memory_insert",
+    "archival_memory_search",
+    "archival_memory_delete",
+];
+
 pub fn register_memory_tools(registry: &mut ToolRegistry, memory: Arc<Mutex<MemoryManager>>) {
     registry.register(Box::new(core_memory::CoreMemoryReadTool::new(
         memory.clone(),
@@ -648,5 +663,26 @@ mod tests {
         let (defs3, tok3) = registry.tool_definitions_with_tokens();
         assert!(!Arc::ptr_eq(&defs1, &defs3), "mutation must invalidate cache");
         assert!(tok3 < tok1);
+    }
+
+    #[test]
+    fn global_chat_memory_tools_covers_every_registered_memory_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mem_tools.db");
+        let memory = Arc::new(Mutex::new(
+            MemoryManager::new(db_path.to_str().unwrap(), "", 4000, None).unwrap(),
+        ));
+        let mut registry = ToolRegistry::new();
+        register_memory_tools(&mut registry, memory);
+        assert!(
+            !registry.list_names().is_empty(),
+            "register_memory_tools should register global chat memory tools"
+        );
+        registry.remove_all(GLOBAL_CHAT_MEMORY_TOOLS);
+        assert!(
+            registry.list_names().is_empty(),
+            "GLOBAL_CHAT_MEMORY_TOOLS must strip every tool added by register_memory_tools, left: {:?}",
+            registry.list_names()
+        );
     }
 }

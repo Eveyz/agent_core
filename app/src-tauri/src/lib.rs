@@ -48,6 +48,8 @@ pub(crate) struct AppState {
     >,
     /// Durable draft/compiler/catalog service used by `/workflow` Runs.
     workflow_authoring: Arc<agent_core::workflow::runtime::WorkflowAuthoringService>,
+    /// Interactive tool-approval broker for desktop workflow Studio test runs.
+    workflow_approval_resolver: agent_core::runtime::ApprovalResolver,
     /// Rollback switch for run-scoped `@CustomAgent` planning.
     agent_mentions_enabled: bool,
     /// MCP client manager — connects to configured MCP servers.
@@ -2799,9 +2801,10 @@ async fn list_workflow_library(
         manager.permissions()
     };
     tokio::task::spawn_blocking(move || {
+        let _ = authoring.migrate_legacy_workflows_once(&permission);
         if let (Some(project_id), Some(workspace)) = (project_id.as_deref(), workspace.as_deref()) {
             authoring
-                .sync_project_library(project_id, workspace, &permission)
+                .sync_project_library_if_changed(project_id, workspace, &permission)
                 .map_err(|error| error.to_string())?;
         }
         authoring
@@ -2967,6 +2970,284 @@ async fn publish_legacy_workflow_for_chat(
     })
     .await
     .map_err(|error| format!("publish legacy workflow task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn create_studio_workflow(
+    state: State<'_, AppState>,
+    draft: agent_core::workflow::runtime::WorkflowDraftSpec,
+    scope: Option<String>,
+    project_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::workflow::runtime::WorkflowLibraryEntry, String> {
+    use agent_core::workflow::runtime::WorkflowScope;
+    let target_scope = match scope.as_deref().unwrap_or("user") {
+        "project" => match (
+            project_id.filter(|v| !v.trim().is_empty()),
+            workspace.filter(|v| !v.trim().is_empty()),
+        ) {
+            (Some(project_id), Some(workspace)) => WorkflowScope::Project {
+                project_id,
+                workspace,
+            },
+            _ => WorkflowScope::User,
+        },
+        _ => WorkflowScope::User,
+    };
+    let permission = {
+        let manager = state.run_manager.lock().await;
+        manager.permissions()
+    };
+    let authoring = state.workflow_authoring.clone();
+    tokio::task::spawn_blocking(move || {
+        authoring
+            .create_studio_workflow(draft, target_scope, &permission)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("create studio workflow task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn save_studio_workflow(
+    state: State<'_, AppState>,
+    workflow_id: String,
+    draft: agent_core::workflow::runtime::WorkflowDraftSpec,
+    scope: Option<String>,
+    project_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::workflow::runtime::WorkflowLibraryEntry, String> {
+    use agent_core::workflow::runtime::WorkflowScope;
+    let new_scope = match scope.as_deref() {
+        Some("user") => Some(WorkflowScope::User),
+        Some("project") => Some(WorkflowScope::Project {
+            project_id: project_id
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| "project_id is required for a project workflow".to_string())?,
+            workspace: workspace
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| "workspace is required for a project workflow".to_string())?,
+        }),
+        _ => None,
+    };
+    let permission = {
+        let manager = state.run_manager.lock().await;
+        manager.permissions()
+    };
+    let authoring = state.workflow_authoring.clone();
+    tokio::task::spawn_blocking(move || {
+        authoring
+            .save_studio_workflow(&workflow_id, draft, new_scope, &permission)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("save studio workflow task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn validate_studio_workflow(
+    state: State<'_, AppState>,
+    draft: agent_core::workflow::runtime::WorkflowDraftSpec,
+) -> Result<agent_core::workflow::ValidationResult, String> {
+    let permission = {
+        let manager = state.run_manager.lock().await;
+        manager.permissions()
+    };
+    let authoring = state.workflow_authoring.clone();
+    tokio::task::spawn_blocking(move || Ok(authoring.validate_draft(&draft, &permission)))
+        .await
+        .map_err(|error| format!("validate studio workflow task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn rename_studio_workflow(
+    state: State<'_, AppState>,
+    workflow_id: String,
+    name: String,
+    description: Option<String>,
+) -> Result<agent_core::workflow::runtime::WorkflowLibraryEntry, String> {
+    let permission = {
+        let manager = state.run_manager.lock().await;
+        manager.permissions()
+    };
+    let authoring = state.workflow_authoring.clone();
+    tokio::task::spawn_blocking(move || {
+        authoring
+            .rename_workflow(&workflow_id, name, description, &permission)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("rename studio workflow task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn duplicate_studio_workflow(
+    state: State<'_, AppState>,
+    workflow_id: String,
+    new_name: Option<String>,
+    scope: Option<String>,
+    project_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::workflow::runtime::WorkflowLibraryEntry, String> {
+    use agent_core::workflow::runtime::WorkflowScope;
+    let target_scope = match scope.as_deref() {
+        Some("user") => Some(WorkflowScope::User),
+        Some("project") => match (
+            project_id.filter(|v| !v.trim().is_empty()),
+            workspace.filter(|v| !v.trim().is_empty()),
+        ) {
+            (Some(project_id), Some(workspace)) => Some(WorkflowScope::Project {
+                project_id,
+                workspace,
+            }),
+            _ => None,
+        },
+        _ => None,
+    };
+    let permission = {
+        let manager = state.run_manager.lock().await;
+        manager.permissions()
+    };
+    let authoring = state.workflow_authoring.clone();
+    tokio::task::spawn_blocking(move || {
+        authoring
+            .duplicate_workflow(&workflow_id, new_name, target_scope, &permission)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("duplicate studio workflow task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn run_studio_workflow(
+    state: State<'_, AppState>,
+    workflow_id: String,
+    draft: Option<agent_core::workflow::runtime::WorkflowDraftSpec>,
+    input: Option<serde_json::Value>,
+    session_id: Option<String>,
+    project_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::workflow::runtime::StartReceipt, String> {
+    use agent_core::workflow::runtime::{RunScope, StartRun, WorkflowRuntime, WorkflowSource};
+    let permission_ceiling = {
+        let manager = state.run_manager.lock().await;
+        manager.permissions()
+    };
+    let authoring = state.workflow_authoring.clone();
+    let wid = workflow_id.clone();
+    let perm_clone = permission_ceiling.clone();
+    let spec = tokio::task::spawn_blocking(move || {
+        let target_draft = match draft {
+            Some(d) => d,
+            None => authoring
+                .get_library_entry(&wid)?
+                .workflow
+                .ok_or_else(|| anyhow::anyhow!("workflow '{wid}' has no editable draft"))?,
+        };
+        authoring.compile(&target_draft, &perm_clone)
+    })
+    .await
+    .map_err(|error| format!("compile studio workflow task failed: {error}"))?
+    .map_err(|error| error.to_string())?;
+
+    let resolved_session = session_id
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let resolved_workspace = workspace.filter(|v| !v.trim().is_empty()).unwrap_or_default();
+    let resolved_project = project_id.filter(|v| !v.trim().is_empty()).unwrap_or_default();
+
+    state
+        .workflow_runtime
+        .start(StartRun {
+            request_id: format!("studio-run:{workflow_id}:{}", uuid::Uuid::new_v4()),
+            source: WorkflowSource::Inline(spec),
+            input: input.unwrap_or_else(|| serde_json::json!({})),
+            scope: RunScope {
+                session_id: resolved_session,
+                continuation_key: workflow_id,
+                project_id: resolved_project,
+                workspace: resolved_workspace,
+                permission_ceiling: Some(permission_ceiling),
+                trigger: "workflow_studio".to_string(),
+                ..Default::default()
+            },
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn send_workflow_signal(
+    state: State<'_, AppState>,
+    run_id: String,
+    signal_name: String,
+    payload: Option<serde_json::Value>,
+) -> Result<agent_core::workflow::runtime::CommandReceipt, String> {
+    use agent_core::workflow::runtime::{RunId, WorkflowCommand, WorkflowRuntime};
+    state
+        .workflow_runtime
+        .command(
+            &RunId(run_id),
+            WorkflowCommand::Signal {
+                command_id: uuid::Uuid::new_v4().to_string(),
+                name: signal_name,
+                payload: payload.unwrap_or_else(|| serde_json::json!({ "approved": true })),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn pause_workflow_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<agent_core::workflow::runtime::CommandReceipt, String> {
+    use agent_core::workflow::runtime::{RunId, WorkflowCommand, WorkflowRuntime};
+    state
+        .workflow_runtime
+        .command(
+            &RunId(run_id),
+            WorkflowCommand::Pause {
+                command_id: uuid::Uuid::new_v4().to_string(),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn resume_workflow_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<agent_core::workflow::runtime::CommandReceipt, String> {
+    use agent_core::workflow::runtime::{RunId, WorkflowCommand, WorkflowRuntime};
+    state
+        .workflow_runtime
+        .command(
+            &RunId(run_id),
+            WorkflowCommand::Resume {
+                command_id: uuid::Uuid::new_v4().to_string(),
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn resolve_workflow_tool_approval(
+    state: State<'_, AppState>,
+    prompt_id: String,
+    choice: String,
+) -> Result<bool, String> {
+    let parsed = match choice.as_str() {
+        "allow" | "allow_once" => ApprovalChoice::AllowOnce,
+        "allow_session" => ApprovalChoice::AllowSession,
+        "allow_always" | "allow_persistent" => ApprovalChoice::AllowPersistent,
+        "deny_persistent" => ApprovalChoice::DenyPersistent,
+        _ => ApprovalChoice::Deny,
+    };
+    Ok(state.workflow_approval_resolver.resolve(&prompt_id, parsed))
 }
 
 #[tauri::command]
@@ -3553,11 +3834,69 @@ pub fn run() {
                 format!("desktop-{}", uuid::Uuid::new_v4()),
             )
             .with_swarm(swarm_coordinator.clone()));
+            let workflow_approval_resolver = agent_core::runtime::ApprovalResolver::new();
+            let workflow_stream_app = app.handle().clone();
+            let workflow_state_app = app.handle().clone();
+            // Coalesce high-frequency LLM token chunks on the Rust side (32ms cadence)
+            // so parallel agent streams never flood WKWebView with hundreds of IPC calls/sec.
+            let (workflow_stream_tx, mut workflow_stream_rx) =
+                tokio::sync::mpsc::unbounded_channel::<
+                    agent_core::workflow::runtime::WorkflowNodeStreamEvent,
+                >();
+            tauri::async_runtime::spawn(async move {
+                let mut pending: Vec<agent_core::workflow::runtime::WorkflowNodeStreamEvent> =
+                    Vec::new();
+                let mut tick =
+                    tokio::time::interval(std::time::Duration::from_millis(32));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        maybe_evt = workflow_stream_rx.recv() => {
+                            let Some(evt) = maybe_evt else {
+                                if !pending.is_empty() {
+                                    let _ = workflow_stream_app.emit("workflow-stream-batch", &pending);
+                                }
+                                break;
+                            };
+                            let urgent = evt.kind == "approval_required";
+                            let coalesceable = evt.kind == "text" || evt.kind == "thinking";
+                            if coalesceable {
+                                if let Some(existing) = pending.iter_mut().rev().find(|prev| {
+                                    prev.run_id == evt.run_id
+                                        && prev.node_key == evt.node_key
+                                        && prev.attempt == evt.attempt
+                                        && prev.kind == evt.kind
+                                }) {
+                                    existing.content.push_str(&evt.content);
+                                } else {
+                                    pending.push(evt);
+                                }
+                            } else {
+                                pending.push(evt);
+                            }
+                            if urgent && !pending.is_empty() {
+                                let batch = std::mem::take(&mut pending);
+                                let _ = workflow_stream_app.emit("workflow-stream-batch", &batch);
+                            }
+                        }
+                        _ = tick.tick() => {
+                            if !pending.is_empty() {
+                                let batch = std::mem::take(&mut pending);
+                                let _ = workflow_stream_app.emit("workflow-stream-batch", &batch);
+                            }
+                        }
+                    }
+                }
+            });
             let workflow_activities =
                 agent_core::workflow::runtime::ActivityRegistry::new([Arc::new(
                     agent_core::workflow::runtime::CustomAgentActivityAdapter::new(
                         custom_agent_runner,
-                    ),
+                    )
+                    .with_interactive_approval_resolver(workflow_approval_resolver.clone())
+                    .with_stream_listener(Arc::new(move |event| {
+                        let _ = workflow_stream_tx.send(event);
+                    })),
                 )
                     as Arc<dyn agent_core::workflow::runtime::ActivityAdapter>])
                 .expect("Failed to build workflow activity registry");
@@ -3566,9 +3905,18 @@ pub fn run() {
                     .expect("Failed to initialize durable workflow storage"),
             );
             let workflow_runtime = Arc::new(
-                agent_core::workflow::runtime::DurableWorkflowRuntime::new(
+                agent_core::workflow::runtime::DurableWorkflowRuntime::new_with_listener(
                     workflow_store.clone(),
                     workflow_activities,
+                    Some(Arc::new(move |snapshot, events| {
+                        let _ = workflow_state_app.emit(
+                            "workflow-state-event",
+                            serde_json::json!({
+                                "snapshot": snapshot,
+                                "events": events,
+                            }),
+                        );
+                    })),
                 ),
             );
             let workflow_authoring = Arc::new(
@@ -3578,6 +3926,15 @@ pub fn run() {
                 )
                 .expect("Failed to initialize workflow authoring storage"),
             );
+            {
+                let migrate_authoring = workflow_authoring.clone();
+                let migrate_perms = run_manager.brain().config().permissions.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(error) = migrate_authoring.migrate_legacy_workflows_once(&migrate_perms) {
+                        eprintln!("[workflow] legacy migration warning: {error}");
+                    }
+                });
+            }
             let agent_mentions_enabled = std::env::var("AGENT_CORE_AGENT_MENTIONS")
                 .map(|value| !matches!(value.as_str(), "0" | "false" | "off"))
                 .unwrap_or(true);
@@ -3585,35 +3942,13 @@ pub fn run() {
             let brain_snapshot =
                 Arc::new(parking_lot::RwLock::new(run_manager.brain().clone()));
             let run_manager = Arc::new(AsyncMutex::new(run_manager));
-            let brain_for_coord = brain_snapshot.clone();
+            // Deterministic Lead-first / explicit-Roundtable routing (no hidden LLM classifier).
             let channel_room = agent_core::ChannelRoom::new(
                 storage.clone(),
                 Arc::new(channel_commands::AppDriveExecutor {
                     app: app.handle().clone(),
                 }),
-            )
-            .with_intent_classifier(Arc::new(agent_core::ModelIntentClassifier::new(
-                move |input| {
-                    let brain = brain_for_coord.read().clone();
-                    let config = brain.config();
-                    let model = if let Some(key) = agent_core::coordinator_model_key(
-                        input,
-                        config.coordinator_model.as_deref(),
-                    ) {
-                        config
-                            .get_model(&key)
-                            .cloned()
-                            .or_else(|| config.default_model().ok().cloned())
-                    } else {
-                        config.default_model().ok().cloned()
-                    }
-                    .ok_or_else(|| anyhow::anyhow!("no model configured for channel coordinator"))?;
-                    let mut client = agent_core::client::OpenAIClient::new(model);
-                    client.set_temperature(0.0);
-                    client.set_max_tokens(256);
-                    Ok(client)
-                },
-            )));
+            );
             let recovered_room = channel_room.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 if let Err(error) = recovered_room.recover_interrupted() {
@@ -3638,6 +3973,7 @@ pub fn run() {
                 agent_conversation_runtime,
                 workflow_runtime: workflow_runtime.clone(),
                 workflow_authoring,
+                workflow_approval_resolver,
                 agent_mentions_enabled,
                 mcp_manager,
                 mcp_tool_defs,
@@ -3761,9 +4097,19 @@ pub fn run() {
             channel_commands::import_channel_paths, channel_commands::apply_channel_back,
             channel_commands::get_channel_room_board, channel_commands::get_channel_workspace_mode,
             channel_commands::set_channel_workspace_mode,
+            channel_commands::set_channel_collaboration_mode,
+            channel_commands::get_agent_persona_memory, channel_commands::save_agent_persona_memory,
+            channel_commands::restore_agent_persona_memory_backup,
+            channel_commands::reorganize_agent_persona_memory,
+            channel_commands::delete_agent_memory_entry,
+            channel_commands::clear_agent_legacy_memories,
             channel_commands::open_agent_channel,
             channel_commands::observe_agent_swarm, channel_commands::command_agent_swarm,
             validate_workflow,
+            create_studio_workflow, save_studio_workflow, validate_studio_workflow,
+            rename_studio_workflow, duplicate_studio_workflow, run_studio_workflow,
+            send_workflow_signal, pause_workflow_run, resume_workflow_run,
+            resolve_workflow_tool_approval,
             list_workflow_library, get_workflow_library_entry,
             list_workflow_revision_history, list_runtime_workflow_runs,
             save_workflow_library_draft, publish_workflow_revision,

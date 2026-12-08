@@ -50,8 +50,14 @@ pub use workspace_lease::{
 
 /// Defaults for one ChannelRun. The workspace lease must not use a tighter cap.
 pub const CHANNEL_RUN_MAX_MESSAGES: u32 = 32;
-pub const CHANNEL_RUN_MAX_TURNS: u32 = 16;
+pub const CHANNEL_RUN_MAX_TURNS: u32 = 10;
 pub const CHANNEL_RUN_MAX_HOPS: u8 = 12;
+/// Hard DAG depth cap for `handoff_to` chains (`Lead(0) -> Specialist(1) -> Specialist(2)`).
+pub const MAX_HANDOFF_DEPTH: u8 = 2;
+
+pub fn default_collaboration_mode() -> String {
+    "lead".to_string()
+}
 
 /// Map executor failures onto Channel-facing copy. Users never see "swarm".
 pub fn user_facing_run_error(error: impl std::fmt::Display) -> String {
@@ -295,6 +301,8 @@ pub struct Channel {
     pub lead_agent_id: String,
     pub session_id: String,
     pub instructions: String,
+    #[serde(default = "default_collaboration_mode")]
+    pub collaboration_mode: String,
     pub unread_count: u32,
     pub created_at: String,
     pub updated_at: String,

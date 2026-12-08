@@ -41,6 +41,7 @@ pub enum ActivityOutcome {
     },
     Suspended {
         signal: String,
+        prompt: String,
     },
     OutcomeUnknown {
         reason: String,

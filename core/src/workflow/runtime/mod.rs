@@ -22,10 +22,10 @@ pub use activity::{
     RecoveryDisposition,
 };
 pub use authoring::{
-    AgentBinding, ApplyWorkflowDraft, DraftStep, InlineAgentBlueprint, PublishWorkflowDraft,
-    PublishedWorkflowReceipt, SaveWorkflowDraft, WorkflowAuthoringService, WorkflowDraftReceipt,
-    WorkflowDraftRecord, WorkflowDraftSpec, WorkflowLibraryEntry, WorkflowLifecycle,
-    WorkflowRuntimeRunSummary, WorkflowScope, WorkflowSourceKind,
+    AgentBinding, ApplyWorkflowDraft, DraftStep, DraftStepKind, InlineAgentBlueprint,
+    PublishWorkflowDraft, PublishedWorkflowReceipt, SaveWorkflowDraft, WorkflowAuthoringService,
+    WorkflowDraftReceipt, WorkflowDraftRecord, WorkflowDraftSpec, WorkflowLibraryEntry,
+    WorkflowLifecycle, WorkflowRuntimeRunSummary, WorkflowScope, WorkflowSourceKind,
 };
 pub use authoring_tool::{
     WorkflowApplyDraftTool, WorkflowCatalogTool, WorkflowPreviewTool, WorkflowPublishTool,
@@ -33,8 +33,9 @@ pub use authoring_tool::{
 };
 pub use custom_agent::{
     AgentHandoff, CUSTOM_AGENT_ACTIVITY_KIND, CustomAgentActivityAdapter, FrozenCustomAgentConfig,
+    WorkflowNodeStreamEvent, WorkflowStreamListener,
 };
-pub use engine::{DurableWorkflowRuntime, WorkflowRuntime};
+pub use engine::{DurableWorkflowRuntime, WorkflowRuntime, WorkflowStateListener};
 pub use legacy::LegacyWorkflowCompiler;
 pub use mention::{
     AgentMention, MentionManifest, MentionPlan, MentionTask, MentionWorkflowCompiler,

@@ -1,20 +1,20 @@
-import { useRef, useEffect } from "react";
+import { memo, useEffect, useRef } from 'react';
 import {
-  ReactFlow,
   Background,
   Controls,
   MiniMap,
-  type Node,
-  type Edge,
-  type Connection,
-  type NodeTypes,
-  type NodeChange,
-  type EdgeChange,
+  ReactFlow,
   useReactFlow,
-} from "@xyflow/react";
-import { nodeTypes } from "./nodes";
-import type { NodeType } from "../../features/workflow/types";
-import "./WorkflowCanvas.css";
+  type Connection,
+  type Edge,
+  type EdgeChange,
+  type Node,
+  type NodeChange,
+  type NodeTypes,
+} from '@xyflow/react';
+import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
+import { studioNodeTypes } from './nodes';
+import type { DraftStepKind } from '../../features/workflow/types';
 
 interface WorkflowCanvasProps {
   nodes: Node[];
@@ -25,10 +25,17 @@ interface WorkflowCanvasProps {
   onNodeClick: (_: unknown, node: Node) => void;
   onEdgeClick: (_: unknown, edge: Edge) => void;
   onPaneClick: () => void;
-  onDropNode: (node: Node) => void;
+  onDropBlock: (
+    payload: { kind: DraftStepKind; agentId?: string },
+    position: { x: number; y: number },
+  ) => void;
+  onQuickAddFirst: () => void;
 }
 
-export function WorkflowCanvas({
+const FIT_VIEW_OPTIONS = { padding: 0.28, maxZoom: 1.05 } as const;
+const DELETE_KEY_CODES = ['Backspace', 'Delete'];
+
+export const WorkflowCanvas = memo(function WorkflowCanvas({
   nodes,
   edges,
   onNodesChange,
@@ -37,14 +44,14 @@ export function WorkflowCanvas({
   onNodeClick,
   onEdgeClick,
   onPaneClick,
-  onDropNode
+  onDropBlock,
+  onQuickAddFirst,
 }: WorkflowCanvasProps) {
   const { screenToFlowPosition } = useReactFlow();
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Store latest callback in a ref so the native listener always sees the current version
-  const onDropNodeRef = useRef(onDropNode);
-  onDropNodeRef.current = onDropNode;
+  const onDropRef = useRef(onDropBlock);
+  onDropRef.current = onDropBlock;
   const screenToFlowRef = useRef(screenToFlowPosition);
   screenToFlowRef.current = screenToFlowPosition;
 
@@ -55,61 +62,50 @@ export function WorkflowCanvas({
     const handleDragOver = (e: globalThis.DragEvent) => {
       e.preventDefault();
       if (e.dataTransfer) {
-        e.dataTransfer.dropEffect = "move";
+        e.dataTransfer.dropEffect = 'copy';
       }
     };
 
     const handleDrop = (e: globalThis.DragEvent) => {
       e.preventDefault();
+      const raw =
+        e.dataTransfer?.getData('application/adk-workflow') ||
+        e.dataTransfer?.getData('text/plain');
+      if (!raw) return;
       try {
-        const dataStr =
-          e.dataTransfer?.getData("application/reactflow") ||
-          e.dataTransfer?.getData("text/plain");
-        if (!dataStr) {
-          return;
-        }
-
-        const payload = JSON.parse(dataStr);
-        const type = payload.type as NodeType | "agent";
-        if (!type) {
-          return;
-        }
-
-        const id = `${type}-${Date.now()}`;
-        const agentId = payload.agentId || "";
-        const agentName = payload.agentName || "";
-        const label =
-          agentName || type.charAt(0).toUpperCase() + type.slice(1);
-
-        const position = screenToFlowRef.current({
-          x: e.clientX,
-          y: e.clientY,
-        });
-
-        const newNode: Node = {
-          id,
-          type,
-          position,
-          data: { label, nodeType: type, agentId, config: {} },
-        };
-
-        onDropNodeRef.current(newNode);
-      } catch (err) {
-        console.error("Failed to parse dropped node data", err);
+        const parsed = JSON.parse(raw) as { kind?: DraftStepKind; agentId?: string };
+        if (!parsed.kind) return;
+        const pos = screenToFlowRef.current({ x: e.clientX, y: e.clientY });
+        onDropRef.current({ kind: parsed.kind, agentId: parsed.agentId }, pos);
+      } catch {
+        // Ignore non-workflow drop payloads
       }
     };
 
-    el.addEventListener("dragover", handleDragOver);
-    el.addEventListener("drop", handleDrop);
-
+    el.addEventListener('dragover', handleDragOver);
+    el.addEventListener('drop', handleDrop);
     return () => {
-      el.removeEventListener("dragover", handleDragOver);
-      el.removeEventListener("drop", handleDrop);
+      el.removeEventListener('dragover', handleDragOver);
+      el.removeEventListener('drop', handleDrop);
     };
   }, []);
 
   return (
-    <div className="workflow-canvas-container" ref={containerRef}>
+    <div className="wf-canvas-pane" ref={containerRef}>
+      {nodes.length === 0 && (
+        <div className="wf-canvas-empty-hint">
+          <span>Drag an ADK block from the left palette or start with your first agent.</span>
+          <button
+            type="button"
+            className="wf-toolbar-btn primary"
+            onClick={onQuickAddFirst}
+          >
+            <PlusIcon size={14} aria-hidden="true" />
+            Add First LLM Agent
+          </button>
+        </div>
+      )}
+
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -119,18 +115,20 @@ export function WorkflowCanvas({
         onNodeClick={onNodeClick}
         onEdgeClick={onEdgeClick}
         onPaneClick={onPaneClick}
-        nodeTypes={nodeTypes as unknown as NodeTypes}
+        nodeTypes={studioNodeTypes as unknown as NodeTypes}
         fitView
+        fitViewOptions={FIT_VIEW_OPTIONS}
+        deleteKeyCode={DELETE_KEY_CODES}
       >
-        <Background color="var(--border-color, var(--overlay-0_1))" gap={20} />
-        <Controls className="workflow-canvas-controls" />
+        <Background color="var(--border-strong)" gap={22} size={1} />
+        <Controls />
         <MiniMap
-          className="workflow-canvas-minimap"
-          nodeColor="rgba(59, 130, 246, 0.4)"
-          maskColor="rgba(0, 0, 0, 0.4)"
+          pannable
+          zoomable
+          nodeColor="var(--accent)"
+          maskColor="rgba(0, 0, 0, 0.14)"
         />
       </ReactFlow>
     </div>
   );
-}
-
+});

@@ -39,8 +39,9 @@ impl Default for SpeakerPlan {
     }
 }
 
-/// Bounded room-talk rounds, matching Grok Bot's group orchestrator.
-pub const DISCUSSION_MAX_ROUNDS: u32 = 3;
+/// Single bounded wave per user message — control always returns to the human
+/// instead of snowballing into unsolicited follow-up rounds.
+pub const DISCUSSION_MAX_ROUNDS: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTurnAssignment {
@@ -512,24 +513,30 @@ pub fn static_channel_orchestration(
         }
         ChannelRunMode::Discussion => {
             let guidance = if optional_reply {
-                "Reply only if you have something useful to add that earlier speakers did not cover. \
+                "Give one focused contribution if you have something useful to add that earlier speakers did not cover. \
                  Otherwise call `pass_turn` (or reply `(pass)` if tools are unavailable)."
             } else {
-                "Reply in your own voice, as a teammate in this conversation."
+                "Give one focused contribution in your own voice from your role's perspective. \
+                 After this wave completes, control returns directly to the human."
             };
             format!(
                 "{}\n\nYou are {speaker_name} in group channel \"{channel_title}\". People here: {members}, plus the human.\n\
                  {guidance}\n\
-                 Use `handoff_to(target_agent, task, artifacts)` (or write `@TheirName`) to hand work to a teammate, \
-                 and `update_room_board` to record shared decisions or findings.",
+                 Plain-text `@Name` mentions do NOT summon teammates; only call `handoff_to(target_agent, task, artifacts)` if explicit follow-up work is needed, \
+                 and use `update_room_board` to record shared decisions or findings.",
                 super::coordinate::ROOM_TALK_CONTRACT
             )
         }
+        ChannelRunMode::SingleOwner if member_names.len() > 1 => format!(
+            "You are {speaker_name}, coordinating this turn in channel \"{channel_title}\". Members: {members}.\n\
+             - Check each teammate's capability card under `Channel members` before deciding whether to handle the request yourself or delegate.\n\
+             - If you can answer or complete the user's request cleanly yourself, do so concisely — the turn ends immediately after you.\n\
+             - If specialized teammate work is genuinely needed, call `handoff_to(target_agent, task, artifacts)` with a self-contained brief (include concrete inputs like URLs/ASINs/IDs, key upstream findings, and workspace file paths so the teammate can start immediately). Keep your own reply brief and let the specialist deliver their detailed work. \
+             Writing `@TheirName` in text is only a mention and does NOT summon them.\n\
+             - Do not over-delegate simple questions or bounce tasks in loops. Use `update_room_board` to track shared decisions or artifacts."
+        ),
         ChannelRunMode::SingleOwner => format!(
-            "You are {speaker_name} in channel \"{channel_title}\". Members: {members}.\n\
-             Reply in your own voice and complete the request. \
-             Use `handoff_to(target_agent, task, artifacts)` if you want a teammate to help or review, \
-             and `update_room_board` to persist shared notes or artifacts."
+            "You are {speaker_name}. Reply naturally in your own voice and complete the user's request concisely."
         ),
     }
 }

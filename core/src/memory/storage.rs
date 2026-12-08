@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 const READ_POOL_SIZE: usize = 4;
 
 #[derive(Clone)]
@@ -283,6 +283,9 @@ impl Storage {
         if user_version < 3 {
             storage.migrate_v3_indexes()?;
         }
+        if user_version < 4 {
+            storage.migrate_v4_channel_collaboration()?;
+        }
         if user_version < CURRENT_SCHEMA_VERSION {
             storage
                 .db
@@ -323,6 +326,37 @@ impl Storage {
                  ON prompts(status) WHERE status = 'running';
              CREATE INDEX IF NOT EXISTS idx_channel_entries_type
                  ON channel_entries(channel_id, entry_type, sequence DESC);",
+        )?;
+        Ok(())
+    }
+
+    /// Schema v4: ensure Lead-first/Roundtable channel collaboration columns and
+    /// DAG handoff depth exist on pre-existing v3 databases (which skip `< 2`).
+    fn migrate_v4_channel_collaboration(&self) -> Result<()> {
+        self.add_column_if_not_exists(
+            "agent_conversations",
+            "room_board_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.add_column_if_not_exists(
+            "agent_conversations",
+            "workspace_mode",
+            "TEXT NOT NULL DEFAULT 'isolated'",
+        )?;
+        self.add_column_if_not_exists(
+            "agent_conversations",
+            "collaboration_mode",
+            "TEXT NOT NULL DEFAULT 'lead'",
+        )?;
+        self.add_column_if_not_exists(
+            "channel_agent_turns",
+            "objective",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.add_column_if_not_exists(
+            "channel_agent_turns",
+            "depth",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         Ok(())
     }
@@ -1263,6 +1297,16 @@ impl Storage {
             "objective",
             "TEXT NOT NULL DEFAULT ''",
         )?;
+        self.add_column_if_not_exists(
+            "channel_agent_turns",
+            "depth",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        self.add_column_if_not_exists(
+            "agent_conversations",
+            "collaboration_mode",
+            "TEXT NOT NULL DEFAULT 'lead'",
+        )?;
         Ok(())
     }
 
@@ -1597,5 +1641,51 @@ mod tests {
             plan_recall.contains("idx_recall_session_created"),
             "expected idx_recall_session_created in plan: {plan_recall}"
         );
+    }
+
+    #[test]
+    fn schema_v4_migrates_existing_v3_channel_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_v3.db");
+        {
+            // Create a full DB, then strip the v4 columns and downgrade user_version to 3
+            // to simulate an authentic pre-v4 user database.
+            let initial = Storage::new(db_path.to_str().unwrap()).unwrap();
+            initial
+                .conn()
+                .execute_batch(
+                    "ALTER TABLE agent_conversations DROP COLUMN collaboration_mode;
+                     ALTER TABLE channel_agent_turns DROP COLUMN depth;
+                     PRAGMA user_version = 3;",
+                )
+                .unwrap();
+        }
+
+        let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
+        let db = storage.read_conn();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        let conv_cols: Vec<String> = db
+            .prepare("PRAGMA table_info(agent_conversations)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(conv_cols.iter().any(|c| c == "collaboration_mode"));
+        assert!(conv_cols.iter().any(|c| c == "workspace_mode"));
+
+        let turn_cols: Vec<String> = db
+            .prepare("PRAGMA table_info(channel_agent_turns)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(turn_cols.iter().any(|c| c == "depth"));
+        assert!(turn_cols.iter().any(|c| c == "objective"));
     }
 }

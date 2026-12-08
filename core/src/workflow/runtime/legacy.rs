@@ -145,6 +145,7 @@ impl LegacyWorkflowCompiler {
                                 agent,
                                 permission,
                                 record_history: true,
+                                output_schema: None,
                             })?,
                         },
                         inputs,
@@ -155,9 +156,17 @@ impl LegacyWorkflowCompiler {
             };
             nodes.push(NodeSpec {
                 key: NodeKey(node.id.clone()),
+                label: node.label.clone(),
                 kind,
                 inputs,
                 after: dependencies,
+                output_key: node
+                    .config
+                    .get("output_key")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                when: None,
                 retry: RetryPolicy::default(),
                 timeout_ms: node
                     .config

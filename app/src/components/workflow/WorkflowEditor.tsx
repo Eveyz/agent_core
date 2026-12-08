@@ -1,68 +1,431 @@
-import { useCallback, useEffect, useState, useMemo, useRef } from "react";
-import { useStore } from "react-redux";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useStore } from 'react-redux';
 import {
-  applyNodeChanges,
-  applyEdgeChanges,
   addEdge,
+  applyEdgeChanges,
+  applyNodeChanges,
   ReactFlowProvider,
-  type Node,
-  type Edge,
-  type NodeChange,
-  type EdgeChange,
   type Connection,
-} from "@xyflow/react";
-import "@xyflow/react/dist/style.css";
-import type { RootState } from "../../store";
-import { useAppDispatch, useAppSelector } from "../../hooks/useAppDispatch";
+  type Edge,
+  type EdgeChange,
+  type Node,
+  type NodeChange,
+} from '@xyflow/react';
+import '@xyflow/react/dist/style.css';
+import SettingsIcon from 'lucide-react/dist/esm/icons/sliders-horizontal.mjs';
+import PlayIcon from 'lucide-react/dist/esm/icons/play.mjs';
+import HistoryIcon from 'lucide-react/dist/esm/icons/history.mjs';
+import XIcon from 'lucide-react/dist/esm/icons/x.mjs';
+import type { RootState } from '../../store';
+import { useAppDispatch, useAppSelector } from '../../hooks/useAppDispatch';
+import { fetchAgents } from '../../features/agents/agentSlice';
+import type { AgentDef } from '../../features/agents/types';
 import {
-  saveWorkflow,
-  runWorkflow,
-  fetchWorkflows,
-  createWorkflow,
-  setActiveWorkflow,
-  updateActiveWorkflowNodes,
-  setInspectedNodeId,
-  setNodes,
-  setEdges,
-  setSelectedNodeId,
+  addStudioStep,
+  applyCanvasEdges,
+  applyCanvasNodes,
+  autoLayoutCanvas,
+  cancelWorkflowRun,
+  clearWorkflowError,
+  createStudioWorkflow,
+  deleteStudioStep,
+  deleteStudioWorkflow,
+  duplicateStudioWorkflow,
+  exitToHub,
+  fetchWorkflowHistory,
+  fetchWorkflowLibrary,
+  hydrateWorkflowRun,
+  openStudioWorkflow,
+  publishStudioWorkflow,
+  resolveWorkflowToolApproval,
+  runStudioWorkflow,
+  saveStudioWorkflow,
+  sendWorkflowSignal,
+  setInspectorTab,
   setSelectedEdgeId,
-  setShowRunView,
-  addNode,
-  deleteNode,
-  updateNodeData,
-  updateEdgeData,
-} from "../../features/workflow/workflowSlice";
-import { fetchAgents } from "../../features/agents/agentSlice";
-import type { WorkflowDef, WorkflowLibraryEntry } from "../../features/workflow/types";
-import { EdgeConfigPanel } from "./EdgeConfigPanel";
-import { WorkflowRunView } from "./WorkflowRunView";
-import { invoke } from "@tauri-apps/api/core";
-import { rfToNodeDef, rfToEdgeDef } from "../../features/workflow/converters";
-import "./WorkflowEditor.css";
-
-// ── Components ──────────────────────────────────────────────────────────
-import { WorkflowToolbar } from "./WorkflowToolbar";
-import { WorkflowSidebar } from "./WorkflowSidebar";
-import { WorkflowCanvas } from "./WorkflowCanvas";
-import { NodePropertiesPanel } from "./NodePropertiesPanel";
-import { NodeInspectorDrawer } from "./NodeInspectorDrawer";
-import { RuntimeWorkflowDetail } from "./RuntimeWorkflowDetail";
-
-// ── Conversion helpers ──────────────────────────────────────────────
-// Now inside converters.ts
+  setSelectedNodeId,
+  updateDraftMeta,
+  updateStudioStep,
+  validateStudioWorkflow,
+  type InspectorTab,
+} from '../../features/workflow/workflowSlice';
+import {
+  reactFlowToDraft,
+  type StudioNodeData,
+} from '../../features/workflow/converters';
+import {
+  createBlankDraft,
+  createDefaultStep,
+} from '../../features/workflow/templates';
+import { useWorkflowEventListener } from '../../features/workflow/useWorkflowEventListener';
+import type {
+  DraftStep,
+  DraftStepKind,
+  WorkflowDraftSpec,
+  WorkflowLibraryEntry,
+  WorkflowTemplate,
+} from '../../features/workflow/types';
+import { StudioCanvasActionsContext } from './nodes';
+import { WorkflowHub } from './WorkflowHub';
+import { WorkflowToolbar } from './WorkflowToolbar';
+import { BlockPalette } from './BlockPalette';
+import { WorkflowCanvas } from './WorkflowCanvas';
+import { StepConfigPanel } from './StepConfigPanel';
+import { TestRunSandbox } from './TestRunSandbox';
+import { RunHistoryPanel } from './RunHistoryPanel';
+import './WorkflowStudio.css';
 
 interface WorkflowEditorProps {
   onContinueInChat?: (entry: WorkflowLibraryEntry) => void;
 }
 
+const INSPECTOR_TABS: Array<{
+  id: InspectorTab;
+  label: string;
+  Icon: typeof SettingsIcon;
+}> = [
+  { id: 'config', label: 'Config', Icon: SettingsIcon },
+  { id: 'run', label: 'Test & Run', Icon: PlayIcon },
+  { id: 'history', label: 'History', Icon: HistoryIcon },
+];
+
+/**
+ * Tiny isolated subscriber for the "Test & Run" tab approval badge.
+ * Returns a primitive count so WorkflowEditor never subscribes to runSnapshot or pendingToolApprovals.
+ */
+const RunTabApprovalBadge = memo(function RunTabApprovalBadge() {
+  const count = useAppSelector((s) => {
+    let waiting = 0;
+    const statuses = s.workflow.nodeStatusById;
+    for (const key in statuses) {
+      if (statuses[key] === 'waiting') waiting += 1;
+    }
+    return s.workflow.pendingToolApprovals.length + waiting;
+  });
+  if (count <= 0) return null;
+  return <span className="wf-badge draft">{count}</span>;
+});
+
+/**
+ * Isolated canvas wrapper that subscribes to nodes, edges, and nodeStatusById.
+ * - Passes `nodes` directly without cloning `node.data` (zero node re-renders on streaming!)
+ * - Computes `displayEdges` in O(N + E) keyed on `graphStructureVersion` + `nodeStatusById`
+ *   (zero edge recalculations during 60fps node dragging!).
+ */
+const ConnectedWorkflowCanvas = memo(function ConnectedWorkflowCanvas({
+  onNodesChange,
+  onEdgesChange,
+  onConnect,
+  onNodeClick,
+  onEdgeClick,
+  onPaneClick,
+  onDropBlock,
+  onQuickAddFirst,
+  onQuickAddNext,
+  onQuickAddParallel,
+}: {
+  onNodesChange: (changes: NodeChange[]) => void;
+  onEdgesChange: (changes: EdgeChange[]) => void;
+  onConnect: (params: Connection) => void;
+  onNodeClick: (_: unknown, node: Node) => void;
+  onEdgeClick: (_: unknown, edge: Edge) => void;
+  onPaneClick: () => void;
+  onDropBlock: (
+    payload: { kind: DraftStepKind; agentId?: string },
+    position: { x: number; y: number },
+  ) => void;
+  onQuickAddFirst: () => void;
+  onQuickAddNext: (sourceKey: string) => void;
+  onQuickAddParallel: (sourceKey: string) => void;
+}) {
+  const store = useStore<RootState>();
+  const nodes = useAppSelector((s) => s.workflow.nodes);
+  const edges = useAppSelector((s) => s.workflow.edges);
+  const graphStructureVersion = useAppSelector((s) => s.workflow.graphStructureVersion);
+  const nodeStatusById = useAppSelector((s) => s.workflow.nodeStatusById);
+
+  const canvasActions = useMemo(
+    () => ({ onQuickAddNext, onQuickAddParallel }),
+    [onQuickAddNext, onQuickAddParallel],
+  );
+
+  // Recomputed ONLY on structural edits (add/delete/updateStep), never during 60fps drag!
+  const routerNodeIds = useMemo(() => {
+    const ids = new Set<string>();
+    const currentNodes = store.getState().workflow.nodes;
+    for (const n of currentNodes) {
+      if ((n.data as StudioNodeData | undefined)?.step?.kind === 'router') {
+        ids.add(n.id);
+      }
+    }
+    return ids;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [graphStructureVersion, store]);
+
+  const displayEdges: Edge[] = useMemo(() => {
+    return edges.map((edge) => {
+      const isRouterEdge = routerNodeIds.has(edge.source);
+      const targetStatus = nodeStatusById[edge.target];
+      const sourceStatus = nodeStatusById[edge.source];
+      const isRunningEdge = sourceStatus === 'succeeded' && targetStatus === 'running';
+      const isSkippedEdge = targetStatus === 'skipped';
+      return {
+        ...edge,
+        animated: isRunningEdge,
+        style: {
+          stroke: isRunningEdge
+            ? 'var(--warning)'
+            : isSkippedEdge
+              ? 'var(--border-default)'
+              : isRouterEdge
+                ? 'var(--warning)'
+                : 'var(--border-strong)',
+          strokeWidth: isRunningEdge ? 2.5 : 1.75,
+          strokeDasharray: isRouterEdge || isSkippedEdge ? '5 4' : undefined,
+          opacity: isSkippedEdge ? 0.45 : 1,
+        },
+      };
+    });
+  }, [edges, nodeStatusById, routerNodeIds]);
+
+  return (
+    <StudioCanvasActionsContext.Provider value={canvasActions}>
+      <WorkflowCanvas
+        nodes={nodes}
+        edges={displayEdges}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        onConnect={onConnect}
+        onNodeClick={onNodeClick}
+        onEdgeClick={onEdgeClick}
+        onPaneClick={onPaneClick}
+        onDropBlock={onDropBlock}
+        onQuickAddFirst={onQuickAddFirst}
+      />
+    </StudioCanvasActionsContext.Provider>
+  );
+});
+
+/**
+ * Isolated Config inspector panel that only recomputes `allSteps` when
+ * `graphStructureVersion` changes — zero work during 60fps drags or streaming.
+ */
+const ConnectedStepConfigPanel = memo(function ConnectedStepConfigPanel({
+  entry,
+  draft,
+  agents,
+  isExecuting,
+  onUpdateStep,
+  onDeleteStep,
+  onUpdateDraftMeta,
+  onContinueInChat,
+  onRequestDeleteWorkflow,
+}: {
+  entry: WorkflowLibraryEntry;
+  draft: WorkflowDraftSpec;
+  agents: AgentDef[];
+  isExecuting: boolean;
+  onUpdateStep: (prevKey: string, nextStep: DraftStep) => void;
+  onDeleteStep: (key: string) => void;
+  onUpdateDraftMeta: (
+    updates: Partial<Pick<WorkflowDraftSpec, 'name' | 'description' | 'trust_mode' | 'policy'>>,
+  ) => void;
+  onContinueInChat?: (entry: WorkflowLibraryEntry) => void;
+  onRequestDeleteWorkflow: () => void;
+}) {
+  const store = useStore<RootState>();
+  const graphStructureVersion = useAppSelector((s) => s.workflow.graphStructureVersion);
+  const selectedNodeId = useAppSelector((s) => s.workflow.selectedNodeId);
+  const edges = useAppSelector((s) => s.workflow.edges);
+
+  const allSteps: DraftStep[] = useMemo(() => {
+    const state = store.getState().workflow;
+    return reactFlowToDraft(draft, state.nodes, state.edges).steps;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, graphStructureVersion, store]);
+
+  const selectedStep: DraftStep | null = useMemo(() => {
+    if (!selectedNodeId) return null;
+    const found = store.getState().workflow.nodes.find((n) => n.id === selectedNodeId);
+    return (found?.data as StudioNodeData | undefined)?.step ?? null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedNodeId, graphStructureVersion, store]);
+
+  return (
+    <StepConfigPanel
+      entry={entry}
+      draft={draft}
+      allSteps={allSteps}
+      edges={edges}
+      selectedStep={selectedStep}
+      agents={agents}
+      isExecuting={isExecuting}
+      onUpdateStep={onUpdateStep}
+      onDeleteStep={onDeleteStep}
+      onUpdateDraftMeta={onUpdateDraftMeta}
+      onContinueInChat={onContinueInChat}
+      onRequestDeleteWorkflow={onRequestDeleteWorkflow}
+    />
+  );
+});
+
+const ConnectedTestRunSandbox = memo(function ConnectedTestRunSandbox({
+  draft,
+  isActive,
+  onSelectNode,
+  projects,
+  selectedProjectId,
+  onChangeProjectId,
+  testPrompt,
+  onChangeTestPrompt,
+  onRun,
+  onStop,
+  onSendApproval,
+  onResolveToolApproval,
+}: {
+  draft: WorkflowDraftSpec;
+  isActive: boolean;
+  onSelectNode: (key: string) => void;
+  projects: Array<{ id: string; name: string; path: string }>;
+  selectedProjectId: string;
+  onChangeProjectId: (projectId: string) => void;
+  testPrompt: string;
+  onChangeTestPrompt: (value: string) => void;
+  onRun: () => void;
+  onStop: () => void;
+  onSendApproval: (
+    runId: string,
+    signalName: string,
+    approved: boolean,
+    feedback: string,
+  ) => void;
+  onResolveToolApproval: (
+    promptId: string,
+    choice: 'allow_once' | 'allow_session' | 'deny',
+  ) => void;
+}) {
+  const store = useStore<RootState>();
+  const graphStructureVersion = useAppSelector((s) => s.workflow.graphStructureVersion);
+
+  const allSteps: DraftStep[] = useMemo(() => {
+    const state = store.getState().workflow;
+    return reactFlowToDraft(draft, state.nodes, state.edges).steps;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, graphStructureVersion, store]);
+
+  return (
+    <TestRunSandbox
+      steps={allSteps}
+      isActive={isActive}
+      onSelectNode={onSelectNode}
+      projects={projects}
+      selectedProjectId={selectedProjectId}
+      onChangeProjectId={onChangeProjectId}
+      testPrompt={testPrompt}
+      onChangeTestPrompt={onChangeTestPrompt}
+      onRun={onRun}
+      onStop={onStop}
+      onSendApproval={onSendApproval}
+      onResolveToolApproval={onResolveToolApproval}
+    />
+  );
+});
+
 export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
+  useWorkflowEventListener();
+
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
 
+  const library = useAppSelector((s) => s.workflow.library);
+  const loadingLibrary = useAppSelector((s) => s.workflow.loadingLibrary);
+  const saving = useAppSelector((s) => s.workflow.saving);
+  const publishing = useAppSelector((s) => s.workflow.publishing);
+  const error = useAppSelector((s) => s.workflow.error);
+  const statusBanner = useAppSelector((s) => s.workflow.statusBanner);
+
+  const activeWorkflowId = useAppSelector((s) => s.workflow.activeWorkflowId);
+  const activeEntry = useAppSelector((s) => s.workflow.activeEntry);
+  const draft = useAppSelector((s) => s.workflow.draft);
+  const dirty = useAppSelector((s) => s.workflow.dirty);
+  const inspectorTab = useAppSelector((s) => s.workflow.inspectorTab);
+  const isExecuting = useAppSelector((s) => s.workflow.isExecuting);
+
+  const agents = useAppSelector((s) => s.agents.agents);
+  const activeProjectId = useAppSelector((s) => s.project.activeProjectId);
+  const activeSessionId = useAppSelector((s) => s.project.activeSessionId);
+  const projects = useAppSelector((s) => s.project.projects);
+
+  const [showPalette, setShowPalette] = useState(true);
+  const [testPromptsByWorkflow, setTestPromptsByWorkflow] = useState<Record<string, string>>({});
+  const [runProjectId, setRunProjectId] = useState<string>(activeProjectId ?? '');
+  const [pendingDelete, setPendingDelete] = useState<WorkflowLibraryEntry | null>(null);
+  const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  const deleteTitleId = useId();
+  const tabIdPrefix = useId();
+
+  const activeWorkspace = useMemo(
+    () => projects.find((p) => p.id === activeProjectId)?.path ?? null,
+    [projects, activeProjectId],
+  );
+
+  useEffect(() => {
+    if (activeProjectId && !runProjectId) {
+      setRunProjectId(activeProjectId);
+    }
+  }, [activeProjectId, runProjectId]);
+
+  useEffect(() => {
+    void dispatch(fetchAgents());
+  }, [dispatch]);
+
+  useEffect(() => {
+    void dispatch(
+      fetchWorkflowLibrary({
+        projectId: activeProjectId,
+        workspace: activeWorkspace,
+      }),
+    );
+  }, [dispatch, activeProjectId, activeWorkspace]);
+
+  useEffect(() => {
+    if (activeWorkflowId) {
+      void dispatch(fetchWorkflowHistory(activeWorkflowId));
+    }
+  }, [dispatch, activeWorkflowId, isExecuting]);
+
+  // Open/close native <dialog> for delete confirmation cleanly
+  useEffect(() => {
+    const dialog = deleteDialogRef.current;
+    if (!dialog) return;
+    if (pendingDelete && !dialog.open) {
+      dialog.showModal();
+    } else if (!pendingDelete && dialog.open) {
+      dialog.close();
+    }
+  }, [pendingDelete]);
+
+  // Compute canonical current draft from live ReactFlow nodes & edges
+  const buildCurrentDraft = useCallback(() => {
+    const state = store.getState().workflow;
+    if (!state.draft) return null;
+    return reactFlowToDraft(state.draft, state.nodes, state.edges);
+  }, [store]);
+
+  // ── Canvas Interaction Handlers (NO ghost dirty on dimensions/select!) ──
   const handleNodesChange = useCallback(
     (changes: NodeChange[]) => {
       const current = store.getState().workflow.nodes;
-      dispatch(setNodes(applyNodeChanges(changes, current)));
+      const next = applyNodeChanges(changes, current);
+      const structural = changes.some((c) => c.type === 'remove' || c.type === 'add');
+      const moved = changes.some((c) => c.type === 'position' && c.dragging === false);
+      dispatch(
+        applyCanvasNodes({
+          nodes: next,
+          markDirty: structural || moved,
+          structural,
+        }),
+      );
     },
     [dispatch, store],
   );
@@ -70,375 +433,617 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
   const handleEdgesChange = useCallback(
     (changes: EdgeChange[]) => {
       const current = store.getState().workflow.edges;
-      dispatch(setEdges(applyEdgeChanges(changes, current)));
+      const next = applyEdgeChanges(changes, current);
+      const structural = changes.some((c) => c.type === 'remove' || c.type === 'add');
+      dispatch(applyCanvasEdges({ edges: next, markDirty: structural, structural }));
     },
     [dispatch, store],
   );
 
   const handleConnect = useCallback(
     (params: Connection) => {
+      if (!params.source || !params.target || params.source === params.target) return;
       const current = store.getState().workflow.edges;
-      dispatch(setEdges(addEdge({ ...params, animated: true }, current)));
+      const next = addEdge(
+        {
+          ...params,
+          id: `${params.source}->${params.target}`,
+          animated: false,
+        },
+        current,
+      );
+      dispatch(applyCanvasEdges({ edges: next, markDirty: true, structural: true }));
     },
     [dispatch, store],
   );
-  const activeWorkflow = useAppSelector((s) => s.workflow.activeWorkflow);
-  const agents = useAppSelector((s) => s.agents.agents);
-  const isExecuting = useAppSelector((s) => s.workflow.isExecuting);
-  const isReduxDirty = useAppSelector((s) => s.workflow.dirty);
-  const workflows = useAppSelector((s) => s.workflow.workflows);
-  const activeNodeResults = useAppSelector((s) => s.workflow.activeNodeResults);
-  const inspectedNodeId = useAppSelector((s) => s.workflow.inspectedNodeId);
-  const activeProjectId = useAppSelector((s) => s.project.activeProjectId);
-  const activeSessionId = useAppSelector((s) => s.project.activeSessionId);
-  const projects = useAppSelector((s) => s.project.projects);
-  
-  const nodes = useAppSelector((s) => s.workflow.nodes);
-  const edges = useAppSelector((s) => s.workflow.edges);
-  const selectedNodeId = useAppSelector((s) => s.workflow.selectedNodeId);
-  const selectedEdgeId = useAppSelector((s) => s.workflow.selectedEdgeId);
-  const showRunView = useAppSelector((s) => s.workflow.showRunView);
 
-  const [wfName, setWfName] = useState("");
-  const [validationMsg, setValidationMsg] = useState<string | null>(null);
-  const [nameFocusKey, setNameFocusKey] = useState(0);
-  const [creatingWorkflow, setCreatingWorkflow] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
-  const [isPublishing, setIsPublishing] = useState(false);
-  const [libraryEntries, setLibraryEntries] = useState<WorkflowLibraryEntry[]>([]);
-  const [activeLibraryId, setActiveLibraryId] = useState<string>();
-  const activeLibraryEntry = libraryEntries.find((entry) => entry.workflow_id === activeLibraryId);
-  const workspace = projects.find((project) => project.id === activeProjectId)?.path;
+  // Clicking a node ONLY selects it (never pops a full-screen overlay!).
+  const handleNodeClick = useCallback(
+    (_: unknown, node: Node) => {
+      dispatch(setSelectedNodeId(node.id));
+    },
+    [dispatch],
+  );
 
-  const refreshLibrary = useCallback(async () => {
-    try {
-      const entries = await invoke<WorkflowLibraryEntry[]>("list_workflow_library", {
-        projectId: activeProjectId,
-        workspace: workspace ?? null,
-        includeWorkflow: true,
-      });
-      setLibraryEntries(entries);
-    } catch (error) {
-      setCreateError(`Failed to load workflow library: ${error}`);
-    }
-  }, [activeProjectId, workspace]);
+  const handleEdgeClick = useCallback(
+    (_: unknown, edge: Edge) => {
+      dispatch(setSelectedEdgeId(edge.id));
+    },
+    [dispatch],
+  );
 
-  const dirty = isReduxDirty || (activeWorkflow && wfName !== activeWorkflow.name) || false;
-
-  useEffect(() => {
-    dispatch(fetchWorkflows());
-    dispatch(fetchAgents());
-  }, [dispatch]);
-
-  useEffect(() => {
-    void refreshLibrary();
-  }, [refreshLibrary]);
-
-  // Only reset the title when switching to a different workflow.
-  useEffect(() => {
-    if (activeWorkflow) {
-      setWfName(activeWorkflow.name);
-    } else {
-      setWfName("");
-    }
-  }, [activeWorkflow?.id]);
-
-  // Sync back to Redux for save (debounced to avoid drag stutter)
-  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const activeWorkflowId = activeWorkflow?.id;
-  useEffect(() => {
-    if (!activeWorkflowId || isExecuting) return;
-    if (nodes.length === 0 && edges.length === 0) return;
-
-    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-    syncTimerRef.current = setTimeout(() => {
-      dispatch(updateActiveWorkflowNodes({
-        nodes: nodes.map(n => rfToNodeDef(n, activeWorkflowId)),
-        edges: edges.map(e => rfToEdgeDef(e, activeWorkflowId))
-      }));
-    }, 500);
-
-    return () => {
-      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-    };
-  }, [nodes, edges, activeWorkflowId, dispatch, isExecuting]);
-
-  // Bug 1 Fix: Automatically open Inspector Drawer on failure
-  useEffect(() => {
-    if (isExecuting) {
-      const failedNodeId = Object.keys(activeNodeResults).find(
-        (id) => activeNodeResults[id].status === "failed"
-      );
-      if (failedNodeId && inspectedNodeId !== failedNodeId) {
-        dispatch(setInspectedNodeId(failedNodeId));
-        dispatch(setSelectedNodeId(failedNodeId)); 
-      }
-    }
-  }, [isExecuting, activeNodeResults, inspectedNodeId, dispatch]);
-
-  // Inject runtime statuses directly before passing to canvas
-  const displayNodes = useMemo(() => {
-    return nodes.map(n => {
-      if (activeNodeResults[n.id]) {
-        return { ...n, data: { ...n.data, status: activeNodeResults[n.id].status } };
-      }
-      return n;
-    });
-  }, [nodes, activeNodeResults]);
-
-  const displayWorkflows = useMemo(() => {
-    return workflows.map((w) => {
-      if (activeWorkflow && w.id === activeWorkflow.id) {
-        return { ...w, name: wfName || w.name };
-      }
-      return w;
-    });
-  }, [workflows, activeWorkflow, wfName]);
-
-  const handleSave = async () => {
-    if (!activeWorkflow) return;
-    const nodeDefs = nodes.map((n) => rfToNodeDef(n, activeWorkflow.id));
-    const edgeDefs = edges.map((e) => rfToEdgeDef(e, activeWorkflow.id));
-    return dispatch(saveWorkflow({
-      id: activeWorkflow.id,
-      name: wfName || activeWorkflow.name,
-      nodes: nodeDefs,
-      edges: edgeDefs,
-      trust_mode: activeWorkflow.trust_mode,
-      max_concurrent: activeWorkflow.max_concurrent,
-      on_node_failure: activeWorkflow.on_node_failure,
-    })).unwrap();
-  };
-
-  const validateActiveWorkflow = async () => {
-    if (!activeWorkflow) return null;
-    const nodeDefs = nodes.map((n) => rfToNodeDef(n, activeWorkflow.id));
-    const edgeDefs = edges.map((e) => rfToEdgeDef(e, activeWorkflow.id));
-    const result = await invoke<{
-      valid: boolean;
-      issues: { severity: string; code: string; message: string }[];
-    }>("validate_workflow", { nodes: nodeDefs, edges: edgeDefs });
-    if (result.valid) {
-      const warnings = result.issues.filter((issue) => issue.severity === "warning");
-      setValidationMsg(warnings.length > 0 ? `Valid (${warnings.length} warning(s))` : "Valid");
-    } else {
-      const errors = result.issues.filter((issue) => issue.severity === "error");
-      setValidationMsg(`${errors.length} error(s): ${errors.map((error) => error.message).join("; ")}`);
-    }
-    return result;
-  };
-
-  const handleValidate = async () => {
-    try {
-      await validateActiveWorkflow();
-    } catch (error) {
-      setValidationMsg(`Validation failed: ${error}`);
-    }
-  };
-
-  const handleRun = async () => {
-    const workflowId = activeWorkflow?.id;
-    if (!workflowId) return;
-
-    if (dirty) {
-      try {
-        await handleSave();
-      } catch (e) {
-        setCreateError(`Failed to save before run: ${e}`);
-        return;
-      }
-    }
-
-    dispatch(runWorkflow({ workflowId, input: { task: "Run workflow" } }));
-  };
-
-  const handleNewWorkflow = async () => {
-    setCreateError(null);
-    setCreatingWorkflow(true);
-    try {
-      const action = await dispatch(createWorkflow({ name: "New Workflow" }));
-      if (createWorkflow.fulfilled.match(action)) {
-        setWfName("New Workflow");
-        setNameFocusKey((k) => k + 1);
-      } else if (createWorkflow.rejected.match(action)) {
-        setCreateError(action.error.message ?? "Failed to create workflow");
-      }
-    } finally {
-      setCreatingWorkflow(false);
-    }
-  };
-
-  const selectWorkflow = (wf: WorkflowDef) => {
-    setActiveLibraryId(undefined);
-    dispatch(setActiveWorkflow(wf));
-  };
-
-  const selectLibrary = (entry: WorkflowLibraryEntry) => {
-    setActiveLibraryId(entry.workflow_id);
-    dispatch(setActiveWorkflow(null));
-    dispatch(setSelectedNodeId(null));
-    dispatch(setSelectedEdgeId(null));
-    dispatch(setInspectedNodeId(null));
-  };
-
-  const publishLegacy = async () => {
-    if (!activeWorkflow) return;
-    if (!activeProjectId || !workspace) {
-      setCreateError("Select a project before publishing a canvas workflow.");
-      return;
-    }
-    setCreateError(null);
-    setIsPublishing(true);
-    try {
-      const validation = await validateActiveWorkflow();
-      if (!validation?.valid) {
-        setCreateError("Publishing stopped because the canvas workflow has validation errors.");
-        return;
-      }
-      if (dirty) {
-        await handleSave();
-      }
-      const receipt = await invoke<{ revision_number: number }>("publish_legacy_workflow_for_chat", {
-        legacyWorkflowId: activeWorkflow.id,
-        projectId: activeProjectId,
-        workspace,
-      });
-      await refreshLibrary();
-      setValidationMsg(`Published revision ${receipt.revision_number} for chat reuse`);
-    } catch (error) {
-      setCreateError(`Canvas publish failed: ${error}`);
-    } finally {
-      setIsPublishing(false);
-    }
-  };
-
-  const handleNodeClick = useCallback((_: unknown, node: Node) => { 
-    dispatch(setSelectedNodeId(node.id)); 
-    dispatch(setSelectedEdgeId(null));
-    dispatch(setInspectedNodeId(node.id));
-  }, [dispatch]);
-  
-  const handleEdgeClick = useCallback((_: unknown, edge: Edge) => { 
-    dispatch(setSelectedEdgeId(edge.id)); 
-    dispatch(setSelectedNodeId(null));
-    dispatch(setInspectedNodeId(null));
-  }, [dispatch]);
-  
   const handlePaneClick = useCallback(() => {
     dispatch(setSelectedNodeId(null));
     dispatch(setSelectedEdgeId(null));
-    dispatch(setInspectedNodeId(null));
   }, [dispatch]);
 
-  const handleUpdateNode = useCallback((nodeId: string, data: any) => {
-    dispatch(updateNodeData({ nodeId, data }));
-  }, [dispatch]);
+  const getExistingKeys = useCallback(
+    () => new Set(store.getState().workflow.nodes.map((n) => n.id)),
+    [store],
+  );
 
-  const handleDeleteNode = useCallback((nodeId: string) => {
-    dispatch(deleteNode(nodeId));
-  }, [dispatch]);
+  const handleQuickAddKind = useCallback(
+    (kind: DraftStepKind) => {
+      const state = store.getState().workflow;
+      const existing = getExistingKeys();
+      const parentId =
+        state.selectedNodeId ?? state.nodes[state.nodes.length - 1]?.id ?? null;
+      const step = createDefaultStep(kind, existing, {
+        after: parentId ? [parentId] : [],
+      });
+      dispatch(
+        addStudioStep({
+          step,
+          connectFrom: parentId ? [parentId] : [],
+        }),
+      );
+    },
+    [dispatch, getExistingKeys, store],
+  );
 
-  const selectedNode = nodes.find((n) => n.id === selectedNodeId);
-  const selectedEdge = edges.find((e) => e.id === selectedEdgeId);
+  const handleQuickAddAgent = useCallback(
+    (agent: AgentDef) => {
+      const state = store.getState().workflow;
+      const existing = getExistingKeys();
+      const parentId =
+        state.selectedNodeId ?? state.nodes[state.nodes.length - 1]?.id ?? null;
+      const step = createDefaultStep('agent', existing, {
+        savedAgent: agent,
+        after: parentId ? [parentId] : [],
+      });
+      dispatch(
+        addStudioStep({
+          step,
+          connectFrom: parentId ? [parentId] : [],
+        }),
+      );
+    },
+    [dispatch, getExistingKeys, store],
+  );
+
+  const handleQuickAddNextFromNode = useCallback(
+    (sourceKey: string) => {
+      const existing = getExistingKeys();
+      const step = createDefaultStep('agent', existing, {
+        after: [sourceKey],
+      });
+      dispatch(addStudioStep({ step, connectFrom: [sourceKey] }));
+    },
+    [dispatch, getExistingKeys],
+  );
+
+  const handleQuickAddParallelFromNode = useCallback(
+    (siblingKey: string) => {
+      const state = store.getState().workflow;
+      const existing = getExistingKeys();
+      const sibling = state.nodes.find((n) => n.id === siblingKey);
+      const parentEdges = state.edges
+        .filter((e) => e.target === siblingKey)
+        .map((e) => e.source);
+      const step = createDefaultStep('agent', existing, {
+        label: 'Parallel Agent',
+        after: parentEdges,
+      });
+      const position = sibling
+        ? { x: sibling.position.x + 310, y: sibling.position.y }
+        : undefined;
+      dispatch(
+        addStudioStep({
+          step,
+          position,
+          connectFrom: parentEdges,
+        }),
+      );
+    },
+    [dispatch, getExistingKeys, store],
+  );
+
+  const handleDropBlock = useCallback(
+    (
+      payload: { kind: DraftStepKind; agentId?: string },
+      position: { x: number; y: number },
+    ) => {
+      const existing = getExistingKeys();
+      const savedAgent = payload.agentId
+        ? agents.find((a) => a.id === payload.agentId)
+        : undefined;
+      const step = createDefaultStep(payload.kind, existing, { savedAgent });
+      dispatch(addStudioStep({ step, position }));
+    },
+    [agents, dispatch, getExistingKeys],
+  );
+
+  // ── Lifecycle Actions ────────────────────────────────────────────
+  const handleSave = useCallback(async () => {
+    if (!activeWorkflowId) return null;
+    const synced = buildCurrentDraft();
+    if (!synced) return null;
+    return dispatch(
+      saveStudioWorkflow({
+        workflowId: activeWorkflowId,
+        draft: synced,
+      }),
+    ).unwrap();
+  }, [activeWorkflowId, buildCurrentDraft, dispatch]);
+
+  const handleValidate = useCallback(async () => {
+    const synced = buildCurrentDraft();
+    if (!synced) return null;
+    return dispatch(validateStudioWorkflow(synced)).unwrap();
+  }, [buildCurrentDraft, dispatch]);
+
+  const handlePublish = useCallback(async () => {
+    if (!activeWorkflowId) return;
+    const synced = buildCurrentDraft();
+    if (!synced) return;
+    const validationResult = await dispatch(validateStudioWorkflow(synced)).unwrap();
+    if (!validationResult.valid) return;
+    const saved = await dispatch(
+      saveStudioWorkflow({
+        workflowId: activeWorkflowId,
+        draft: synced,
+      }),
+    ).unwrap();
+    await dispatch(
+      publishStudioWorkflow({
+        workflowId: saved.workflow_id,
+        draftId: saved.draft_id,
+        expectedVersion: saved.draft_version,
+      }),
+    ).unwrap();
+  }, [activeWorkflowId, buildCurrentDraft, dispatch]);
+
+  const currentTestPrompt = activeWorkflowId
+    ? testPromptsByWorkflow[activeWorkflowId] ?? ''
+    : '';
+
+  const handleRun = useCallback(async () => {
+    if (!activeWorkflowId) return;
+    const synced = buildCurrentDraft();
+    if (!synced) return;
+
+    // Validate & auto-save before running so history & definitions stay consistent
+    const validationResult = await dispatch(validateStudioWorkflow(synced)).unwrap();
+    if (!validationResult.valid) return;
+
+    if (store.getState().workflow.dirty) {
+      await dispatch(
+        saveStudioWorkflow({
+          workflowId: activeWorkflowId,
+          draft: synced,
+        }),
+      ).unwrap();
+    }
+
+    const promptText =
+      (testPromptsByWorkflow[activeWorkflowId] ?? '').trim() ||
+      'Execute this workflow and produce a concise result.';
+
+    // Allow users to enter raw JSON object OR plain natural-language text
+    let inputPayload: unknown = { task: promptText };
+    if (promptText.startsWith('{') && promptText.endsWith('}')) {
+      try {
+        inputPayload = JSON.parse(promptText);
+      } catch {
+        inputPayload = { task: promptText };
+      }
+    }
+
+    const selectedProject = projects.find((p) => p.id === runProjectId);
+
+    void dispatch(
+      runStudioWorkflow({
+        workflowId: activeWorkflowId,
+        draft: synced,
+        input: inputPayload,
+        sessionId: activeSessionId,
+        projectId: selectedProject?.id ?? null,
+        workspace: selectedProject?.path ?? null,
+      }),
+    );
+  }, [
+    activeSessionId,
+    activeWorkflowId,
+    buildCurrentDraft,
+    dispatch,
+    projects,
+    runProjectId,
+    store,
+    testPromptsByWorkflow,
+  ]);
+
+  const handleStop = useCallback(() => {
+    const runId = store.getState().workflow.activeRunId;
+    if (runId) {
+      void dispatch(cancelWorkflowRun(runId));
+    }
+  }, [dispatch, store]);
+
+  const handleQuickAddFirst = useCallback(
+    () => handleQuickAddKind('agent'),
+    [handleQuickAddKind],
+  );
+
+  const handleTogglePalette = useCallback(() => setShowPalette((v) => !v), []);
+  const handleBackToHub = useCallback(() => dispatch(exitToHub()), [dispatch]);
+  const handleAutoLayout = useCallback(() => dispatch(autoLayoutCanvas()), [dispatch]);
+  const handleNameChange = useCallback(
+    (name: string) => dispatch(updateDraftMeta({ name })),
+    [dispatch],
+  );
+  const handleToolbarValidate = useCallback(() => void handleValidate(), [handleValidate]);
+  const handleToolbarSave = useCallback(() => void handleSave(), [handleSave]);
+  const handleToolbarPublish = useCallback(() => void handlePublish(), [handlePublish]);
+  const handleToolbarRun = useCallback(() => {
+    dispatch(setInspectorTab('run'));
+    void handleRun();
+  }, [dispatch, handleRun]);
+  const handleSandboxRun = useCallback(() => void handleRun(), [handleRun]);
+  const handleSelectNode = useCallback(
+    (key: string) => dispatch(setSelectedNodeId(key)),
+    [dispatch],
+  );
+  const handleUpdateStep = useCallback(
+    (prevKey: string, nextStep: DraftStep) =>
+      dispatch(updateStudioStep({ prevKey, step: nextStep })),
+    [dispatch],
+  );
+  const handleDeleteStep = useCallback(
+    (key: string) => dispatch(deleteStudioStep(key)),
+    [dispatch],
+  );
+  const handleUpdateDraftMeta = useCallback(
+    (
+      updates: Partial<
+        Pick<WorkflowDraftSpec, 'name' | 'description' | 'trust_mode' | 'policy'>
+      >,
+    ) => dispatch(updateDraftMeta(updates)),
+    [dispatch],
+  );
+  const handleRequestDeleteActive = useCallback(() => {
+    if (activeEntry) setPendingDelete(activeEntry);
+  }, [activeEntry]);
+  const handleChangeTestPrompt = useCallback(
+    (val: string) => {
+      if (!activeWorkflowId) return;
+      setTestPromptsByWorkflow((prev) => ({
+        ...prev,
+        [activeWorkflowId]: val,
+      }));
+    },
+    [activeWorkflowId],
+  );
+  const handleSendApproval = useCallback(
+    (runId: string, signalName: string, approved: boolean, feedback: string) => {
+      void dispatch(
+        sendWorkflowSignal({
+          runId,
+          signalName,
+          payload: { approved, feedback },
+        }),
+      );
+    },
+    [dispatch],
+  );
+  const handleResolveToolApproval = useCallback(
+    (promptId: string, choice: 'allow_once' | 'allow_session' | 'deny') => {
+      void dispatch(resolveWorkflowToolApproval({ promptId, choice }));
+    },
+    [dispatch],
+  );
+  const handleRefreshHistory = useCallback(() => {
+    if (activeWorkflowId) void dispatch(fetchWorkflowHistory(activeWorkflowId));
+  }, [activeWorkflowId, dispatch]);
+  const handleSelectRun = useCallback(
+    (runId: string) => void dispatch(hydrateWorkflowRun(runId)),
+    [dispatch],
+  );
+
+  const handleCreateBlank = useCallback(() => {
+    void dispatch(
+      createStudioWorkflow({
+        draft: createBlankDraft(),
+        projectId: activeProjectId,
+        workspace: activeWorkspace,
+      }),
+    );
+  }, [activeProjectId, activeWorkspace, dispatch]);
+
+  const handleCreateFromTemplate = useCallback(
+    (tpl: WorkflowTemplate) => {
+      void dispatch(
+        createStudioWorkflow({
+          draft: structuredClone(tpl.draft),
+          projectId: activeProjectId,
+          workspace: activeWorkspace,
+        }),
+      );
+    },
+    [activeProjectId, activeWorkspace, dispatch],
+  );
+
+  const handleOpenWorkflow = useCallback(
+    (id: string) => {
+      void dispatch(openStudioWorkflow(id));
+    },
+    [dispatch],
+  );
+
+  const handleDuplicateWorkflow = useCallback(
+    (entry: WorkflowLibraryEntry) => {
+      void dispatch(
+        duplicateStudioWorkflow({
+          workflowId: entry.workflow_id,
+          projectId: activeProjectId,
+          workspace: activeWorkspace,
+        }),
+      );
+    },
+    [activeProjectId, activeWorkspace, dispatch],
+  );
+
+  const handleConfirmDelete = async () => {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    setPendingDelete(null);
+    await dispatch(
+      deleteStudioWorkflow({
+        workflowId: target.workflow_id,
+        expectedVersion: target.draft_version,
+      }),
+    );
+  };
+
+  // Keyboard navigation for Inspector tablist
+  const handleTabKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      const nextIdx =
+        (idx + (e.key === 'ArrowRight' ? 1 : -1) + INSPECTOR_TABS.length) %
+        INSPECTOR_TABS.length;
+      const nextTab = INSPECTOR_TABS[nextIdx];
+      dispatch(setInspectorTab(nextTab.id));
+      document.getElementById(`${tabIdPrefix}-tab-${nextTab.id}`)?.focus();
+    }
+  };
 
   return (
-    <div className="workflow-editor-container">
-      <WorkflowSidebar 
-        workflows={displayWorkflows} 
-        libraryEntries={libraryEntries}
-        activeWorkflowId={activeWorkflow?.id} 
-        activeLibraryId={activeLibraryId}
-        creatingWorkflow={creatingWorkflow}
-        onNewWorkflow={handleNewWorkflow} 
-        onSelectWorkflow={selectWorkflow} 
-        onSelectLibrary={selectLibrary}
-      />
-
-      <div className="workflow-editor-main">
-        {createError && (
-          <div className="workflow-create-error">{createError}</div>
-        )}
-        {!activeLibraryEntry && (
+    <div className="wf-root">
+      {/* ── Hub View vs Three-Pane Studio ── */}
+      {!activeWorkflowId || !draft || !activeEntry ? (
+        <>
+          {error && (
+            <div className="wf-status-bar error" role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                className="wf-icon-btn"
+                aria-label="Dismiss error"
+                onClick={() => dispatch(clearWorkflowError())}
+              >
+                <XIcon size={13} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+          <WorkflowHub
+            entries={library}
+            loading={loadingLibrary}
+            onCreateBlank={handleCreateBlank}
+            onCreateFromTemplate={handleCreateFromTemplate}
+            onOpenWorkflow={handleOpenWorkflow}
+            onDuplicateWorkflow={handleDuplicateWorkflow}
+            onRequestDelete={setPendingDelete}
+          />
+        </>
+      ) : (
+        <>
           <WorkflowToolbar
-            wfName={wfName}
-            setWfName={setWfName}
-            hasActiveWorkflow={!!activeWorkflow}
+            name={draft.name}
+            onNameChange={handleNameChange}
             dirty={dirty}
-            validationMsg={validationMsg}
-            nameFocusKey={nameFocusKey}
-            onSave={handleSave}
-            onValidate={handleValidate}
-            onPublish={publishLegacy}
-            onRun={handleRun}
-            onShowResults={() => dispatch(setShowRunView(true))}
-            isPublishing={isPublishing}
+            saving={saving}
+            publishing={publishing}
+            isExecuting={isExecuting}
+            latestRevision={activeEntry.latest_revision}
+            draftStatus={activeEntry.draft_status}
+            showPalette={showPalette}
+            onTogglePalette={handleTogglePalette}
+            onBackToHub={handleBackToHub}
+            onAutoLayout={handleAutoLayout}
+            onValidate={handleToolbarValidate}
+            onSave={handleToolbarSave}
+            onPublish={handleToolbarPublish}
+            onRun={handleToolbarRun}
+            onStop={handleStop}
           />
-        )}
 
-        {activeLibraryEntry ? (
-          <RuntimeWorkflowDetail
-            entry={activeLibraryEntry}
-            sessionId={activeSessionId ?? undefined}
-            projectId={activeProjectId ?? undefined}
-            workspace={workspace}
-            onChanged={refreshLibrary}
-            onContinueInChat={(entry) => onContinueInChat?.(entry)}
-          />
-        ) : activeWorkflow ? (
-          <ReactFlowProvider key={activeWorkflow.id}>
-            <WorkflowCanvas 
-              nodes={displayNodes}
-              edges={edges}
-              onNodesChange={handleNodesChange}
-              onEdgesChange={handleEdgesChange}
-              onConnect={handleConnect}
-              onNodeClick={handleNodeClick}
-              onEdgeClick={handleEdgeClick}
-              onPaneClick={handlePaneClick}
-              onDropNode={(node) => dispatch(addNode(node))}
-            />
-          </ReactFlowProvider>
-        ) : (
-          <div className="workflow-empty-state">
-            Select or create a workflow to begin.
+          {(error || statusBanner) && (
+            <div
+              className={`wf-status-bar ${error ? 'error' : statusBanner?.kind ?? 'info'}`}
+              role="status"
+            >
+              <span>{error ?? statusBanner?.message}</span>
+              <button
+                type="button"
+                className="wf-icon-btn"
+                aria-label="Dismiss status"
+                onClick={() => dispatch(clearWorkflowError())}
+              >
+                <XIcon size={13} aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          <div className="wf-studio-body">
+            {showPalette && (
+              <BlockPalette
+                agents={agents}
+                onQuickAddKind={handleQuickAddKind}
+                onQuickAddAgent={handleQuickAddAgent}
+              />
+            )}
+
+            <ReactFlowProvider key={activeWorkflowId}>
+              <ConnectedWorkflowCanvas
+                onNodesChange={handleNodesChange}
+                onEdgesChange={handleEdgesChange}
+                onConnect={handleConnect}
+                onNodeClick={handleNodeClick}
+                onEdgeClick={handleEdgeClick}
+                onPaneClick={handlePaneClick}
+                onDropBlock={handleDropBlock}
+                onQuickAddFirst={handleQuickAddFirst}
+                onQuickAddNext={handleQuickAddNextFromNode}
+                onQuickAddParallel={handleQuickAddParallelFromNode}
+              />
+            </ReactFlowProvider>
+
+            {/* ── Unified Right Inspector (Tabbed) ── */}
+            <aside className="wf-inspector" aria-label="Workflow Inspector">
+              <div
+                className="wf-tablist"
+                role="tablist"
+                aria-label="Inspector views"
+              >
+                {INSPECTOR_TABS.map(({ id, label, Icon }, idx) => {
+                  const selected = inspectorTab === id;
+                  return (
+                    <button
+                      key={id}
+                      id={`${tabIdPrefix}-tab-${id}`}
+                      type="button"
+                      role="tab"
+                      className="wf-tab"
+                      aria-selected={selected}
+                      tabIndex={selected ? 0 : -1}
+                      onClick={() => dispatch(setInspectorTab(id))}
+                      onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                    >
+                      <Icon size={13} aria-hidden="true" />
+                      <span>{label}</span>
+                      {id === 'run' && <RunTabApprovalBadge />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div
+                role="tabpanel"
+                aria-labelledby={`${tabIdPrefix}-tab-config`}
+                className="wf-tabpanel"
+                hidden={inspectorTab !== 'config'}
+              >
+                <ConnectedStepConfigPanel
+                  entry={activeEntry}
+                  draft={draft}
+                  agents={agents}
+                  isExecuting={isExecuting}
+                  onUpdateStep={handleUpdateStep}
+                  onDeleteStep={handleDeleteStep}
+                  onUpdateDraftMeta={handleUpdateDraftMeta}
+                  onContinueInChat={onContinueInChat}
+                  onRequestDeleteWorkflow={handleRequestDeleteActive}
+                />
+              </div>
+
+              <div
+                role="tabpanel"
+                aria-labelledby={`${tabIdPrefix}-tab-run`}
+                className="wf-tabpanel"
+                hidden={inspectorTab !== 'run'}
+              >
+                <ConnectedTestRunSandbox
+                  draft={draft}
+                  isActive={inspectorTab === 'run'}
+                  onSelectNode={handleSelectNode}
+                  projects={projects}
+                  selectedProjectId={runProjectId}
+                  onChangeProjectId={setRunProjectId}
+                  testPrompt={currentTestPrompt}
+                  onChangeTestPrompt={handleChangeTestPrompt}
+                  onRun={handleSandboxRun}
+                  onStop={handleStop}
+                  onSendApproval={handleSendApproval}
+                  onResolveToolApproval={handleResolveToolApproval}
+                />
+              </div>
+
+              <div
+                role="tabpanel"
+                aria-labelledby={`${tabIdPrefix}-tab-history`}
+                className="wf-tabpanel"
+                hidden={inspectorTab !== 'history'}
+              >
+                <RunHistoryPanel
+                  entry={activeEntry}
+                  onRefresh={handleRefreshHistory}
+                  onSelectRun={handleSelectRun}
+                  onContinueInChat={onContinueInChat}
+                />
+              </div>
+            </aside>
+          </div>
+        </>
+      )}
+
+      {/* ── Native Modal Confirmation Dialog for Destructive Deletion ── */}
+      <dialog
+        ref={deleteDialogRef}
+        className="wf-confirm-dialog"
+        aria-labelledby={deleteTitleId}
+        onCancel={(e) => {
+          e.preventDefault();
+          setPendingDelete(null);
+        }}
+      >
+        {pendingDelete && (
+          <div className="wf-dialog-body">
+            <h1 id={deleteTitleId} className="wf-dialog-title">
+              Delete &ldquo;{pendingDelete.name || 'Untitled Workflow'}&rdquo;?
+            </h1>
+            <p className="wf-dialog-text">
+              This permanently removes the workflow draft, all published revisions, and any synced project package.
+            </p>
+            <div className="wf-dialog-actions">
+              <button
+                type="button"
+                className="wf-toolbar-btn"
+                autoFocus
+                onClick={() => setPendingDelete(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="wf-toolbar-btn stop"
+                onClick={() => void handleConfirmDelete()}
+              >
+                Delete Permanently
+              </button>
+            </div>
           </div>
         )}
-      </div>
-
-      {!activeLibraryEntry && selectedNode && (
-        <NodePropertiesPanel 
-          selectedNode={selectedNode}
-          edges={edges}
-          nodes={nodes}
-          agents={agents}
-          isExecuting={isExecuting}
-          onUpdateNode={handleUpdateNode}
-          onDeleteNode={handleDeleteNode}
-        />
-      )}
-
-      {!activeLibraryEntry && selectedEdge && (
-        <EdgeConfigPanel
-          edge={selectedEdge}
-          onClose={() => dispatch(setSelectedEdgeId(null))}
-          onUpdate={(updates) => {
-            dispatch(updateEdgeData({ edgeId: selectedEdge.id, updates }));
-          }}
-        />
-      )}
-
-      {!activeLibraryEntry && showRunView && activeWorkflow && (
-        <WorkflowRunView workflowId={activeWorkflow.id} onClose={() => dispatch(setShowRunView(false))} />
-      )}
-
-      {!activeLibraryEntry && inspectedNodeId && (
-        <NodeInspectorDrawer 
-          nodeId={inspectedNodeId}
-          nodeLabel={(displayNodes.find(n => n.id === inspectedNodeId)?.data.label as string) || inspectedNodeId}
-          result={activeNodeResults[inspectedNodeId]}
-          onClose={() => dispatch(setInspectedNodeId(null))}
-        />
-      )}
+      </dialog>
     </div>
   );
 }

@@ -92,6 +92,38 @@ pub fn get_global_agverse_md_path() -> PathBuf {
     get_agverse_dir().join("agverse.md")
 }
 
+/// Root directory for per-agent persistent persona files: `~/.agverse/agents/`.
+pub fn agents_dir() -> PathBuf {
+    get_agverse_dir().join("agents")
+}
+
+/// One custom agent's private home directory: `~/.agverse/agents/<sanitized_id>/`.
+pub fn agent_dir(agent_id: &str) -> PathBuf {
+    let safe: String = agent_id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let folder = if safe.is_empty() {
+        "unknown".to_string()
+    } else {
+        safe
+    };
+    agents_dir().join(folder)
+}
+
+/// One custom agent's curated Markdown persona memory notebook:
+/// `~/.agverse/agents/<sanitized_id>/memory.md`.
+pub fn agent_memory_md_path(agent_id: &str) -> PathBuf {
+    agent_dir(agent_id).join("memory.md")
+}
+
 /// Session directory: `~/.agverse/sessions/<session_id>/`.
 pub fn session_dir(session_id: &str) -> PathBuf {
     get_agverse_dir().join("sessions").join(session_id)

@@ -1,3 +1,4 @@
+import { memo, useEffect, useRef } from "react";
 import type { AgentDef } from "../../../features/agents/types";
 import { AgentMonogram, ChannelMark } from "../AgentAvatar";
 
@@ -12,16 +13,30 @@ export interface MentionPickerProps {
   onChoose: (option: MentionOption) => void;
 }
 
-export function MentionPicker({
+export const MentionPicker = memo(function MentionPicker({
   options,
   selectedIndex,
   onSelectIndex,
   onChoose,
 }: MentionPickerProps) {
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const active = listRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (active && typeof active.scrollIntoView === "function") {
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }, [selectedIndex, options.length]);
+
   if (options.length === 0) return null;
 
   return (
-    <div className="agent-conversation-mentions" role="listbox" aria-label="Mention">
+    <div
+      ref={listRef}
+      className="agent-conversation-mentions"
+      role="listbox"
+      aria-label="Mention"
+    >
       <div className="agent-mentions-heading">Mention</div>
       {options.map((option, index) => (
         <button
@@ -44,4 +59,4 @@ export function MentionPicker({
       ))}
     </div>
   );
-}
+});

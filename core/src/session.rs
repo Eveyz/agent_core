@@ -4120,6 +4120,8 @@ mod tests {
             last_text: "Found 3 files matching pattern".to_string(),
             iterations_used: 2,
             success: true,
+            token_input: 0,
+            token_output: 0,
         };
         let id = mgr.save_subagent("sub-1", &result).unwrap();
         assert!(!id.is_empty());

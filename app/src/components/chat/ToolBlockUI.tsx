@@ -26,15 +26,15 @@ function tryFormatJson(text: string): string | null {
   }
 }
 
-interface TodoItem {
+export interface ParsedTodoItem {
   id: string;
   status: 'completed' | 'in_progress' | 'blocked' | 'pending';
   description: string;
 }
 
-interface ParsedTodoResult {
+export interface ParsedTodoResult {
   headerMessage?: string;
-  items: TodoItem[];
+  items: ParsedTodoItem[];
   summaryText?: string;
   totalCount: number;
   completedCount: number;
@@ -51,16 +51,16 @@ interface MemoryResult {
   metadata?: string;
 }
 
-function parseTodoResult(result: string): ParsedTodoResult | null {
+export function parseTodoResult(result: string): ParsedTodoResult | null {
   if (!result) return null;
   
   const lines = result.split('\n');
-  const items: TodoItem[] = [];
+  const items: ParsedTodoItem[] = [];
   let headerMessage = '';
   let summaryText = '';
   let inPlanSection = false;
   
-  for (let line of lines) {
+  for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     
@@ -81,7 +81,7 @@ function parseTodoResult(result: string): ParsedTodoResult | null {
       if (match) {
         items.push({
           id: match[2],
-          status: match[3] as TodoItem['status'],
+          status: match[3] as ParsedTodoItem['status'],
           description: match[4],
         });
       }
@@ -105,6 +105,12 @@ function parseTodoResult(result: string): ParsedTodoResult | null {
     totalCount: items.length,
     completedCount,
   };
+}
+
+function isRedundantTodoUpdateEcho(headerMessage?: string): boolean {
+  if (!headerMessage) return false;
+  const trimmed = headerMessage.trim();
+  return /^Todo '[^']+': ".*" updated to \w+$/s.test(trimmed);
 }
 
 function todoStatusIcon(status: string) {
@@ -151,18 +157,17 @@ function MemorySearchResults({ result }: { result: string }) {
 function TodoResultDisplay({ result }: { result: string }) {
   const { t } = useTranslation();
   if (result.trim().startsWith("No todo items.")) {
-    return <div className="tool-result-content" style={{ padding: '12px 16px', color: 'var(--text-muted)' }}>{t('chat.tools.noTodoItems')}</div>;
+    return <div className="todo-tool-empty">{t('chat.tools.noTodoItems')}</div>;
   }
   const parsed = parseTodoResult(result);
   if (!parsed) return <MarkdownContent content={result} plainText={true} />;
+  const showHeaderNote = Boolean(parsed.headerMessage && !isRedundantTodoUpdateEcho(parsed.headerMessage));
   return (
-    <div className="tool-result-content scrollable-markdown" style={{ padding: '12px 16px', borderRadius: 'var(--radius-lg)' }}>
-      {parsed.headerMessage && (
-        <div style={{ marginBottom: '12px', fontSize: '13px', color: 'var(--text-main)', fontWeight: 500, borderBottom: '1px solid var(--border-color)', paddingBottom: '8px' }}>
-          {parsed.headerMessage}
-        </div>
+    <div className="todo-tool-card scrollable-markdown">
+      {showHeaderNote && (
+        <div className="todo-tool-note">{parsed.headerMessage}</div>
       )}
-      <div className="todo-panel" style={{ margin: 0, background: 'transparent', border: 'none', padding: 0 }}>
+      <div className="todo-panel todo-panel-embedded">
         <div className="todo-header">
           <span className="todo-title">{t('chat.tools.currentPlan')}</span>
           <span className="todo-progress-text">{parsed.completedCount}/{parsed.totalCount}</span>

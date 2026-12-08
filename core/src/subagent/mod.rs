@@ -150,6 +150,8 @@ pub struct SubagentResult {
     pub last_text: String,
     pub iterations_used: usize,
     pub success: bool,
+    pub token_input: u64,
+    pub token_output: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -573,9 +575,11 @@ impl Subagent {
             }
         };
         let memory_fut = async {
-            if let Some(output) = persist_output {
-                self.persist_memory(task, output).await;
-            }
+            // Raw turn pairs are no longer dumped automatically into `agent_memory`
+            // (which previously polluted per-agent memory with `<channel_turn_context>`
+            // and raw greetings). Durable notes are written via `save_agent_note`
+            // into `~/.agverse/agents/<id>/memory.md`.
+            let _ = (task, persist_output);
         };
 
         tokio::join!(reap_fut, transcript_fut, memory_fut);
@@ -597,13 +601,8 @@ impl Subagent {
             anyhow::bail!("subagent cancelled");
         }
 
-        // PLAN-0009: inject relevant memories off the async worker thread before adding task.
-        self.inject_memory(task).await;
-
-        if self.is_cancelled() {
-            anyhow::bail!("subagent cancelled");
-        }
-
+        // Per-agent persona memory is injected once via `CustomAgentRunner` from
+        // `~/.agverse/agents/<id>/memory.md` (avoiding noisy double-injection here).
         self.append_conversation(Message::user_with_model(task, &self.client.model.model_id));
 
         emit_nested(
@@ -651,6 +650,8 @@ impl Subagent {
         let mut all_text = String::new();
         let mut last_text = String::new();
         let mut tool_call_count = 0;
+        let mut total_token_input: u64 = 0;
+        let mut total_token_output: u64 = 0;
         let mut loop_guard = LoopGuard::new();
         let policy = LoopPolicy::nested();
         let working_dir_str = self
@@ -741,7 +742,20 @@ impl Subagent {
             if collected.cache_usage.total() > 0 {
                 self.context
                     .calibrate_from_provider_usage(collected.cache_usage.total());
+                total_token_input = total_token_input.saturating_add(collected.cache_usage.total());
+            } else {
+                total_token_input =
+                    total_token_input.saturating_add(self.context.current_token_count() as u64);
             }
+            let turn_output_chars = collected.text.len()
+                + collected.thinking.len()
+                + collected
+                    .tool_calls
+                    .iter()
+                    .map(|tc| tc.function.name.len() + tc.function.arguments.len())
+                    .sum::<usize>();
+            total_token_output =
+                total_token_output.saturating_add(((turn_output_chars as u64) + 3) / 4);
 
             if self.is_cancelled() {
                 anyhow::bail!("subagent cancelled");
@@ -793,6 +807,8 @@ impl Subagent {
                     last_text,
                     iterations_used: iteration + 1,
                     success: true,
+                    token_input: total_token_input,
+                    token_output: total_token_output,
                 });
             }
 
@@ -986,6 +1002,8 @@ impl Subagent {
                         last_text,
                         iterations_used: iteration + 1,
                         success: false,
+                        token_input: total_token_input,
+                        token_output: total_token_output,
                     });
                 }
             }
@@ -1038,6 +1056,8 @@ impl Subagent {
             last_text,
             iterations_used: self.config.max_iterations,
             success: false,
+            token_input: total_token_input,
+            token_output: total_token_output,
         })
     }
 
@@ -1061,6 +1081,7 @@ impl Subagent {
     /// Inject relevant memories from the per-agent store into the context's
     /// active-memory segment (offloaded to `spawn_blocking` so SQLite/ONNX
     /// never blocks Tokio async worker threads).
+    #[allow(dead_code)]
     async fn inject_memory(&mut self, task: &str) {
         let (Some(store), Some(identity)) = (self.memory_store.clone(), self.memory_identity.clone())
         else {
@@ -1092,6 +1113,7 @@ impl Subagent {
     /// Persist the conversation turn (user task + assistant output) to the
     /// per-agent memory store off Tokio async worker threads using a single
     /// batched embedding call and single SQLite transaction.
+    #[allow(dead_code)]
     async fn persist_memory(&self, task: &str, output: &str) {
         let (Some(store), Some(identity)) = (self.memory_store.clone(), self.memory_identity.clone())
         else {

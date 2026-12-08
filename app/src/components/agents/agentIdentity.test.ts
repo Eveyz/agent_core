@@ -38,6 +38,18 @@ describe("agentAvatar helpers", () => {
     expect(cleanSidebarPreview("   Normal   reply\nwith lines   ", 20)).toBe("Normal reply with l…");
   });
 
+  it("strips inline Markdown syntax from sidebar previews without breaking snake_case", () => {
+    expect(cleanSidebarPreview("你好！我是**差评分析师**，专注评论洞察")).toBe(
+      "你好！我是差评分析师，专注评论洞察",
+    );
+    expect(cleanSidebarPreview("我是这个频道的 **coder / 实施工程师**")).toBe(
+      "我是这个频道的 coder / 实施工程师",
+    );
+    expect(cleanSidebarPreview("## Summary\n- Fixed `foo_bar_baz` via [PR #12](https://example.com)")).toBe(
+      "Summary Fixed foo_bar_baz via PR #12",
+    );
+  });
+
   it("extracts concise model tail", () => {
     expect(shortModelLabel("nividia/nvidia/nemotron-3.5-lightning-30b-a3b")).toBe(
       "nemotron-3.5-lightning-30b-a3b",
