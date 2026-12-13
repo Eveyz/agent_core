@@ -607,6 +607,10 @@ impl ReplTool {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        crate::permission::apply_env_scrubbing(
+            &mut cmd,
+            &crate::permission::OsSandboxSpec::default(),
+        );
         #[cfg(unix)]
         cmd.process_group(0);
 
@@ -770,6 +774,34 @@ async fn resolve_interpreter_async(
     interpreter: Option<&str>,
 ) -> Result<String> {
     if let Some(raw) = interpreter {
+        let base_name = std::path::Path::new(raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw)
+            .to_ascii_lowercase();
+        let base_stem = base_name.strip_suffix(".exe").unwrap_or(&base_name);
+        let allowed_interpreter = match language {
+            Language::Python => {
+                base_stem.starts_with("python")
+                    || base_stem.starts_with("pypy")
+                    || base_stem == "uv"
+            }
+            Language::Node => {
+                base_stem.starts_with("node")
+                    || base_stem == "bun"
+                    || base_stem == "deno"
+                    || base_stem == "tsx"
+            }
+        };
+        if !allowed_interpreter {
+            bail!(
+                "invalid {} interpreter '{}': binary name must be a recognized {} runtime",
+                language.as_str(),
+                raw,
+                language.as_str()
+            );
+        }
+
         let looks_like_path = raw.starts_with('.')
             || raw.starts_with('/')
             || raw.starts_with('~')

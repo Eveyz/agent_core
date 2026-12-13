@@ -215,12 +215,26 @@ export const LazyEntry = memo(function LazyEntry({
     };
   }, [entryId, onHeightChange, onReady, visible]);
 
+  // Only apply `content-visibility: auto` to non-pinned historical entries
+  // (never the active bottom/above-the-fold entries where `forceVisible` is true).
+  const deferOffscreenRendering = visible && !forceVisible;
+  const wrapperClassName = visible
+    ? deferOffscreenRendering
+      ? 'lazy-entry-mounted lazy-entry-deferred'
+      : 'lazy-entry-mounted'
+    : 'lazy-entry-placeholder';
+  const wrapperStyle = visible
+    ? deferOffscreenRendering
+      ? ({ '--entry-intrinsic-height': `${Math.round(measuredHeight.current)}px` } as React.CSSProperties)
+      : undefined
+    : { minHeight: measuredHeight.current };
+
   return (
     <div
       ref={wrapperRef}
       data-entry-id={entryId}
-      className={visible ? 'lazy-entry-mounted' : 'lazy-entry-placeholder'}
-      style={visible ? undefined : { minHeight: measuredHeight.current }}
+      className={wrapperClassName}
+      style={wrapperStyle}
     >
       {visible ? (
         <EntryRow

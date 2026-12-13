@@ -1,13 +1,17 @@
 //! Error recovery — retry, compact, escalate, or switch models.
 
+use crate::client::ModelCallError;
 use crate::error_recovery::RecoveryAction;
 use crate::runtime::event::RunEvent;
 
 use super::{RecoveryOutcome, Run};
 
 impl Run {
-    pub(super) async fn try_recover(&mut self, _error: &str) -> RecoveryOutcome {
-        let action = self.recovery.determine_strategy(&self.recovery_ctx);
+    pub(super) async fn try_recover(&mut self, error: &anyhow::Error) -> RecoveryOutcome {
+        let model_err = error.downcast_ref::<ModelCallError>();
+        let action = self
+            .recovery
+            .determine_strategy_after_stream_phase(&self.recovery_ctx, model_err);
         match action {
             RecoveryAction::CompactContext { target_ratio } => {
                 self.emit(RunEvent::Notice {

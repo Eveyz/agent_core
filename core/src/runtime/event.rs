@@ -144,6 +144,12 @@ pub enum RunEvent {
         tool_input: Value,
         danger_level: String,
         explanation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_prefix_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_exact_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risk_flags: Vec<String>,
     },
     ApprovalResolved {
         prompt_id: String,
@@ -264,6 +270,13 @@ pub enum RunEvent {
         total_miss_tokens: u64,
         turns_with_hits: u64,
         cumulative_hit_rate: f64,
+    },
+
+    /// Per-turn generation throughput telemetry (output tokens & tokens/sec).
+    GenerationMetrics {
+        output_tokens: u64,
+        duration_ms: u64,
+        tokens_per_sec: f64,
     },
 }
 
@@ -463,6 +476,9 @@ impl RunEvent {
                 tool_input,
                 danger_level,
                 explanation,
+                suggested_prefix_rule,
+                suggested_exact_rule,
+                risk_flags,
             } => RunEvent::ApprovalRequired {
                 subagent_id: None,
                 prompt_id,
@@ -470,13 +486,22 @@ impl RunEvent {
                 tool_input,
                 danger_level,
                 explanation,
+                suggested_prefix_rule,
+                suggested_exact_rule,
+                risk_flags,
             },
             AgentEvent::ApprovalResolved { prompt_id, choice } => {
                 let choice = match choice.as_str() {
+                    s if s.contains("DenyWithFeedback") => {
+                        crate::permission::ApprovalChoice::DenyWithFeedback(String::new())
+                    }
                     s if s.contains("DenyPersistent") => {
                         crate::permission::ApprovalChoice::DenyPersistent
                     }
                     s if s.contains("Deny") => crate::permission::ApprovalChoice::Deny,
+                    s if s.contains("AllowProject") => {
+                        crate::permission::ApprovalChoice::AllowProject
+                    }
                     s if s.contains("AllowSession") => {
                         crate::permission::ApprovalChoice::AllowSession
                     }
@@ -570,6 +595,9 @@ impl RunEvent {
                 tool_input,
                 danger_level,
                 explanation,
+                suggested_prefix_rule,
+                suggested_exact_rule,
+                risk_flags,
             } => RunEvent::ApprovalRequired {
                 subagent_id: Some(subagent_id),
                 prompt_id,
@@ -577,6 +605,9 @@ impl RunEvent {
                 tool_input,
                 danger_level,
                 explanation,
+                suggested_prefix_rule,
+                suggested_exact_rule,
+                risk_flags,
             },
             AgentEvent::SubagentTurnStart { .. } => return None,
             // Workflow-level events (PLAN-0009) are not translated to RunEvents.

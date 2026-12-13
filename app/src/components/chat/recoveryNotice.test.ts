@@ -23,16 +23,54 @@ function tFor(lang: 'en' | 'zh') {
 }
 
 describe('translateRecoveryMessage i18n', () => {
-  it('maps connection retries with attempt and delay', () => {
-    const englishBackend =
-      'Failed to connect to remote model (rate limit), retrying in 2s (attempt 2/3)';
+  it('maps specific retry reasons (rate limit, 5xx, timeout, stream, network) with attempt and delay', () => {
+    expect(
+      translateRecoveryMessage(
+        'Failed to connect to remote model (rate limit), retrying in 2s (attempt 2/3)',
+        tFor('en'),
+        'model_retry',
+      ),
+    ).toBe('Rate limited by model provider. Retrying 2/3 in 2s…');
 
-    expect(translateRecoveryMessage(englishBackend, tFor('en'), 'model_retry')).toBe(
-      'Unable to reach the remote model. Retrying 2/3 in 2s…',
-    );
-    expect(translateRecoveryMessage(englishBackend, tFor('zh'), 'model_stream_retry')).toBe(
-      '无法连接远端模型，将在 2 秒后重试（2/3）…',
-    );
+    expect(
+      translateRecoveryMessage(
+        'Failed to connect to remote model (rate limit), retrying in 2s (attempt 2/3)',
+        tFor('zh'),
+        'model_stream_retry',
+      ),
+    ).toBe('模型服务触发限流，将在 2 秒后重试（2/3）…');
+
+    expect(
+      translateRecoveryMessage(
+        'Failed to connect to remote model (server error 502), retrying in 0.4s (attempt 1/3)',
+        tFor('en'),
+        'model_stream_retry',
+      ),
+    ).toBe('Model service error (HTTP 502). Retrying 1/3 in 0.4s…');
+
+    expect(
+      translateRecoveryMessage(
+        'Failed to connect to remote model (timeout), retrying in 1s (attempt 1/3)',
+        tFor('zh'),
+        'model_stream_retry',
+      ),
+    ).toBe('模型响应超时，将在 1 秒后重试（1/3）…');
+
+    expect(
+      translateRecoveryMessage(
+        'Failed to connect to remote model (stream interrupted), retrying in 0.8s (attempt 2/3)',
+        tFor('en'),
+        'model_stream_retry',
+      ),
+    ).toBe('Model stream interrupted. Retrying 2/3 in 0.8s…');
+
+    expect(
+      translateRecoveryMessage(
+        'Failed to connect to remote model (network error), retrying in 2s (attempt 2/3)',
+        tFor('zh'),
+        'model_stream_retry',
+      ),
+    ).toBe('无法连接远端模型，将在 2 秒后重试（2/3）…');
   });
 
   it('falls back to generic unreachable when attempt details are missing', () => {

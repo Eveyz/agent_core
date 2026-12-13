@@ -41,6 +41,21 @@ describe('Model attribution placement', () => {
     expect(container.textContent).toContain('Hello there');
     expect(container.textContent).not.toContain('nemotron');
     expect(container.textContent).not.toContain('nividia');
+    // Historical user messages without a fresh createdAt must not replay entry animation.
+    expect(container.querySelector('.message-enter')).toBeNull();
+  });
+
+  it('applies message-enter animation class only to freshly sent user messages', () => {
+    const freshUserEntry: ChatEntry = {
+      id: 'user-fresh',
+      type: 'user',
+      text: 'Just sent!',
+      createdAt: Date.now(),
+    };
+    act(() => {
+      root.render(<UserRow entry={freshUserEntry} />);
+    });
+    expect(container.querySelector('.user-row.message-enter')).not.toBeNull();
   });
 
   it('renders deduplicated model name next to the copy button in TurnFooter', () => {
@@ -88,5 +103,25 @@ describe('Model attribution placement', () => {
       root.render(<TurnFooter entry={completedEntry} model={completedEntry.model} />);
     });
     expect(container.querySelector('.turn-model-label')?.textContent).toBe('nemotron-3-ultra-550b-a55b');
+  });
+
+  it('renders generation speed metric when tokensPerSec is present on a completed turn', () => {
+    const turnEntry: ChatEntry = {
+      id: 'turn-3',
+      type: 'turn',
+      model: 'openai/gpt-4o',
+      startTime: 1000,
+      endTime: 3000,
+      tokensPerSec: 68.4,
+      outputTokens: 137,
+      generationMs: 2000,
+      blocks: [{ type: 'assistant', text: 'Answer text', isStreaming: false }],
+    };
+    act(() => {
+      root.render(<TurnFooter entry={turnEntry} model={turnEntry.model} />);
+    });
+
+    const speedLabel = container.querySelector('.turn-speed-label');
+    expect(speedLabel).not.toBeNull();
   });
 });

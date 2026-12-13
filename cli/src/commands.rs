@@ -131,10 +131,26 @@ impl CommandOutcome {
 
 /// Map GUI / TUI choice keys to ApprovalChoice.
 pub fn approval_from_choice_key(s: &str) -> ApprovalChoice {
+    if let Some(feedback) = s.strip_prefix("deny_feedback:") {
+        return ApprovalChoice::DenyWithFeedback(feedback.to_string());
+    }
+    if let Some(scope_key) = s.strip_prefix("prefix:") {
+        let scope = match scope_key {
+            "allow_session" | "4" => agent_core::ApprovalScope::Session,
+            "allow_project" | "5" => agent_core::ApprovalScope::Project,
+            "allow_persistent" | "6" => agent_core::ApprovalScope::Persistent,
+            _ => return ApprovalChoice::AllowOnce,
+        };
+        return ApprovalChoice::AllowScoped {
+            scope,
+            use_prefix: true,
+        };
+    }
     match s {
         "allow_once" | "3" => ApprovalChoice::AllowOnce,
         "allow_session" | "4" => ApprovalChoice::AllowSession,
-        "allow_persistent" | "5" => ApprovalChoice::AllowPersistent,
+        "allow_project" | "5" => ApprovalChoice::AllowProject,
+        "allow_persistent" | "6" => ApprovalChoice::AllowPersistent,
         "deny_persistent" | "2" => ApprovalChoice::DenyPersistent,
         _ => ApprovalChoice::Deny, // "deny" | "1" | anything else
     }

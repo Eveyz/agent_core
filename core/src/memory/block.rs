@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use super::storage::Storage;
 
@@ -15,7 +15,10 @@ pub struct MemoryBlock {
 
 pub struct CoreMemory {
     storage: Storage,
-    blocks: HashMap<String, MemoryBlock>,
+    /// Ordered by block `id` (`BTreeMap`) so prompt-prefix serialization
+    /// (`to_nonempty_context_string`) stays byte-identical across runs,
+    /// model switches, and restarts — preserving provider KV-Cache hits.
+    blocks: BTreeMap<String, MemoryBlock>,
     default_max_chars: usize,
 }
 
@@ -23,7 +26,7 @@ impl CoreMemory {
     pub fn new(storage: Storage, default_max_chars: usize) -> Result<Self> {
         let mut cm = Self {
             storage,
-            blocks: HashMap::new(),
+            blocks: BTreeMap::new(),
             default_max_chars,
         };
         cm.load()?;
@@ -180,5 +183,30 @@ impl CoreMemory {
 
     pub fn has(&self, id: &str) -> bool {
         self.blocks.contains_key(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_memory_context_string_is_deterministically_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("core_mem_order.db");
+        let storage = Storage::new(db.to_str().unwrap()).unwrap();
+        let mut cm = CoreMemory::new(storage.clone(), 2000).unwrap();
+        cm.append("persona", "Be direct.").unwrap();
+        cm.append("human", "Quant analyst.").unwrap();
+        cm.create("zeta_rule", "Zeta", "Last rule.").unwrap();
+        cm.create("alpha_rule", "Alpha", "First rule.").unwrap();
+
+        let expected = "[alpha_rule]: First rule.\n[human]: Quant analyst.\n[persona]: Be direct.\n[zeta_rule]: Last rule.\n";
+        assert_eq!(cm.to_nonempty_context_string(), expected);
+
+        // Reloading from SQLite into a fresh CoreMemory instance must produce
+        // the exact same byte sequence so the prompt prefix cache never drifts.
+        let reloaded = CoreMemory::new(storage, 2000).unwrap();
+        assert_eq!(reloaded.to_nonempty_context_string(), expected);
     }
 }

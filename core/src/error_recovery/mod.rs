@@ -1,3 +1,4 @@
+use crate::client::resilience::{ModelCallError, is_context_overflow_message};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,20 +97,7 @@ impl RecoveryEngine {
     pub fn determine_strategy(&self, ctx: &RecoveryContext) -> RecoveryAction {
         if let Some(ref error) = ctx.last_error {
             let err_lower = error.to_ascii_lowercase();
-            let is_context_overflow = [
-                "too long",
-                "context length",
-                "context_length_exceeded",
-                "context window",
-                "maximum token",
-                "token limit",
-                "input is too large",
-                "request too large",
-                "exceeds the maximum",
-            ]
-            .iter()
-            .any(|kw| err_lower.contains(kw));
-            if is_context_overflow {
+            if is_context_overflow_message(&err_lower) {
                 let escalated_target = (self.compact_threshold
                     - 0.1 * (ctx.attempt.saturating_sub(1) as f64))
                     .clamp(0.25, self.compact_threshold);
@@ -118,25 +106,56 @@ impl RecoveryEngine {
                 };
             }
 
-            if err_lower.contains("rate limit") || err_lower.contains("429") {
-                if let Some(ref fallback) = self.fallback_model
-                    && ctx.attempt >= self.max_retries
-                {
+            // Non-retryable 4xx configuration / auth / validation errors must fail
+            // immediately instead of burning through generic retries.
+            let is_non_retryable_client = [
+                "http 400",
+                "http 401",
+                "http 403",
+                "http 404",
+                "http 422",
+                "invalid api key",
+                "unauthorized",
+                "non-retryable client error",
+            ]
+            .iter()
+            .any(|kw| err_lower.contains(kw));
+            if is_non_retryable_client {
+                return RecoveryAction::Fail;
+            }
+
+            // Locally open circuit breaker: switch to fallback if configured,
+            // otherwise fail fast instead of spinning against an open breaker.
+            let is_circuit_open = err_lower.contains("temporarily unavailable after repeated failures")
+                || err_lower.contains("health probe is already in flight");
+            if is_circuit_open {
+                if let Some(ref fallback) = self.fallback_model {
                     return RecoveryAction::SwitchModel {
                         model: fallback.clone(),
                     };
                 }
+                return RecoveryAction::Fail;
+            }
+
+            if err_lower.contains("rate limit") || err_lower.contains("429") {
+                if ctx.attempt >= self.max_retries {
+                    if let Some(ref fallback) = self.fallback_model {
+                        return RecoveryAction::SwitchModel {
+                            model: fallback.clone(),
+                        };
+                    }
+                    return RecoveryAction::Fail;
+                }
                 return RecoveryAction::Retry {
-                    delay_ms: 500 * 2u64.pow(ctx.attempt),
+                    delay_ms: 500 * 2u64.pow(ctx.attempt.min(6)),
                     reason: RetryReason::RateLimit,
                 };
             }
 
             // Network-level errors — stream drops, timeouts, connection resets.
-            // These benefit from a longer base delay (1s) since the underlying
-            // infrastructure may need more time to stabilize.
             let is_network_error = [
                 "timeout",
+                "timed out",
                 "connection",
                 "reset",
                 "broken pipe",
@@ -149,27 +168,32 @@ impl RecoveryEngine {
             .any(|kw| err_lower.contains(kw));
 
             let is_server_error = [
-                "500",
-                "502",
-                "503",
-                "504",
+                "http 500",
+                "http 502",
+                "http 503",
+                "http 504",
+                "500 internal",
+                "502 bad gateway",
+                "503 service",
+                "504 gateway",
                 "server error",
                 "empty response",
                 "no useful events",
                 "sse stream",
                 "stream error",
-                "stream",
+                "stream interrupted",
             ]
             .iter()
             .any(|kw| err_lower.contains(kw));
 
             if is_network_error || is_server_error {
-                if let Some(ref fallback) = self.fallback_model
-                    && ctx.attempt >= self.max_retries
-                {
-                    return RecoveryAction::SwitchModel {
-                        model: fallback.clone(),
-                    };
+                if ctx.attempt >= self.max_retries {
+                    if let Some(ref fallback) = self.fallback_model {
+                        return RecoveryAction::SwitchModel {
+                            model: fallback.clone(),
+                        };
+                    }
+                    return RecoveryAction::Fail;
                 }
                 let reason = if is_network_error {
                     RetryReason::NetworkError
@@ -177,12 +201,23 @@ impl RecoveryEngine {
                     RetryReason::ServerError
                 };
                 return RecoveryAction::Retry {
-                    delay_ms: 1000 * 2u64.pow(ctx.attempt),
+                    delay_ms: 1000 * 2u64.pow(ctx.attempt.min(6)),
                     reason,
                 };
             }
 
-            if err_lower.contains("length") || err_lower.contains("truncat") {
+            // Output token truncation — avoid broad `"length"` which false-positives
+            // on HTTP `"content-length"` errors.
+            let is_output_truncated = [
+                "truncat",
+                "due to length",
+                "output length",
+                "finish_reason: length",
+                "max_tokens",
+            ]
+            .iter()
+            .any(|kw| err_lower.contains(kw));
+            if is_output_truncated {
                 let model_cap =
                     crate::model_capabilities::lookup_capabilities(&ctx.model_name)
                         .max_output_tokens;
@@ -198,7 +233,7 @@ impl RecoveryEngine {
 
             if ctx.attempt < self.max_retries {
                 return RecoveryAction::Retry {
-                    delay_ms: 500 * 2u64.pow(ctx.attempt),
+                    delay_ms: 500 * 2u64.pow(ctx.attempt.min(6)),
                     reason: RetryReason::Generic,
                 };
             }
@@ -211,6 +246,66 @@ impl RecoveryEngine {
         }
 
         RecoveryAction::Fail
+    }
+
+    /// Strategy selector used by `Run::try_recover` *after* `run_model_phase`
+    /// has already executed the unified transient retry budget.
+    ///
+    /// Performs semantic recoveries (`CompactContext`, `EscalateTokens`,
+    /// `SwitchModel`), and never spawns a redundant outer retry loop on top of
+    /// already-exhausted transient network/429/5xx/stream errors.
+    pub fn determine_strategy_after_stream_phase(
+        &self,
+        ctx: &RecoveryContext,
+        model_err: Option<&ModelCallError>,
+    ) -> RecoveryAction {
+        if let Some(err) = model_err {
+            return match err {
+                ModelCallError::NonRetryableClient {
+                    is_context_overflow: true,
+                    ..
+                } => {
+                    let escalated_target = (self.compact_threshold
+                        - 0.1 * (ctx.attempt.saturating_sub(1) as f64))
+                        .clamp(0.25, self.compact_threshold);
+                    RecoveryAction::CompactContext {
+                        target_ratio: escalated_target,
+                    }
+                }
+                ModelCallError::NonRetryableClient {
+                    is_context_overflow: false,
+                    ..
+                } => RecoveryAction::Fail,
+                ModelCallError::CircuitOpen { .. }
+                | ModelCallError::RateLimited { .. }
+                | ModelCallError::ServerError { .. }
+                | ModelCallError::Network { .. }
+                | ModelCallError::StreamInterrupted { .. }
+                | ModelCallError::EmptyResponse => {
+                    if let Some(ref fallback) = self.fallback_model {
+                        RecoveryAction::SwitchModel {
+                            model: fallback.clone(),
+                        }
+                    } else {
+                        RecoveryAction::Fail
+                    }
+                }
+            };
+        }
+
+        match self.determine_strategy(ctx) {
+            // Transient retry budget was already spent inside `run_model_phase`.
+            RecoveryAction::Retry { .. } => {
+                if let Some(ref fallback) = self.fallback_model {
+                    RecoveryAction::SwitchModel {
+                        model: fallback.clone(),
+                    }
+                } else {
+                    RecoveryAction::Fail
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -437,5 +532,99 @@ mod tests {
             }
             other => panic!("expected EscalateTokens, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn non_retryable_4xx_and_false_positive_substrings_fail_immediately() {
+        let engine = RecoveryEngine::new();
+        for err in [
+            "The AI model service rejected the request (HTTP 401). Details: invalid api key",
+            "The AI model service rejected the request (HTTP 404). Details: model not found",
+            "The AI model service rejected the request (HTTP 400). Details: invalid content-length header",
+            "The AI model service rejected the request (HTTP 400). Details: invalid parameter: stream must be boolean",
+            "The AI model service rejected the request (HTTP 422). Details: bad schema",
+        ] {
+            let mut ctx = RecoveryContext::new("gpt-4o", 4096);
+            ctx.record_error(err);
+            assert!(
+                matches!(engine.determine_strategy(&ctx), RecoveryAction::Fail),
+                "non-retryable error '{err}' must Fail immediately"
+            );
+        }
+    }
+
+    #[test]
+    fn rate_limit_and_network_stop_after_max_retries_without_fallback() {
+        let engine = RecoveryEngine::new().with_max_retries(2);
+        let mut ctx = RecoveryContext::new("gpt-4o", 4096);
+        ctx.record_error("HTTP 429 rate limit");
+        assert!(matches!(
+            engine.determine_strategy(&ctx),
+            RecoveryAction::Retry { .. }
+        ));
+        ctx.record_error("HTTP 429 rate limit");
+        assert!(matches!(
+            engine.determine_strategy(&ctx),
+            RecoveryAction::Fail
+        ));
+
+        let mut net_ctx = RecoveryContext::new("gpt-4o", 4096);
+        net_ctx.record_error("connection reset");
+        net_ctx.record_error("connection reset");
+        assert!(matches!(
+            engine.determine_strategy(&net_ctx),
+            RecoveryAction::Fail
+        ));
+    }
+
+    #[test]
+    fn after_stream_phase_avoids_duplicate_transient_retries_but_keeps_semantic_recovery() {
+        let engine = RecoveryEngine::new();
+        let mut ctx = RecoveryContext::new("gpt-4o", 4096);
+        ctx.record_error("overflow");
+
+        // Context overflow still triggers immediate compaction!
+        let overflow = ModelCallError::NonRetryableClient {
+            status: 400,
+            detail: "maximum context length exceeded".into(),
+            is_context_overflow: true,
+        };
+        assert!(matches!(
+            engine.determine_strategy_after_stream_phase(&ctx, Some(&overflow)),
+            RecoveryAction::CompactContext { .. }
+        ));
+
+        // 401 fails fast.
+        let auth = ModelCallError::NonRetryableClient {
+            status: 401,
+            detail: "bad key".into(),
+            is_context_overflow: false,
+        };
+        assert!(matches!(
+            engine.determine_strategy_after_stream_phase(&ctx, Some(&auth)),
+            RecoveryAction::Fail
+        ));
+
+        // Transient 502 already exhausted inside run_model_phase must NOT loop again without fallback.
+        let server = ModelCallError::ServerError { status: 502 };
+        assert!(matches!(
+            engine.determine_strategy_after_stream_phase(&ctx, Some(&server)),
+            RecoveryAction::Fail
+        ));
+
+        // With fallback configured, exhausted 502 / open circuit switches directly to fallback.
+        let engine_fb = RecoveryEngine::new().with_fallback_model("backup-model");
+        assert!(matches!(
+            engine_fb.determine_strategy_after_stream_phase(&ctx, Some(&server)),
+            RecoveryAction::SwitchModel { ref model } if model == "backup-model"
+        ));
+        let open = ModelCallError::CircuitOpen {
+            retry_after_secs: Some(30),
+            message: "open".into(),
+        };
+        assert!(matches!(
+            engine_fb.determine_strategy_after_stream_phase(&ctx, Some(&open)),
+            RecoveryAction::SwitchModel { ref model } if model == "backup-model"
+        ));
     }
 }

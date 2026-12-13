@@ -1,8 +1,15 @@
 import { createSlice, createAsyncThunk, PayloadAction } from '@reduxjs/toolkit';
 import { invoke } from '@tauri-apps/api/core';
 import { resolveSkillScope, type SkillScopeProjectState } from './skillScope';
-import { resumeSession, deleteSession } from '../project/projectSlice';
+import {
+  resumeSession,
+  fetchOlderPrompts,
+  deleteSession,
+  setActiveSession,
+} from '../project/projectSlice';
 import { clearSessionDraft } from '../../hooks/sessionDraftStore';
+import { clearRunBookkeeping, clearSessionThinkBuffers } from './streamBookkeeping';
+import { liveStreamStore } from './liveStreamStore';
 
 import type {
   TurnBlock, SubagentEntry, ChatState, RunState, ChatEntry, FrontendMessage, FrontendPrompt,
@@ -14,9 +21,9 @@ import { canonicalBlocks } from './canonicalBlocks';
 
 // ── Re-export public chat types and selectors ──────────────────────
 export {
-  selectEntryIds, selectEntryById, selectSubagentById,
+  selectEntryIds, selectEntryById, selectSubagentById, selectStructureRevision,
   selectPendingApprovalCount, selectHasActivePendingApproval,
-  selectActivePendingApproval, pendingApprovalEqual,
+  selectPendingApprovals, selectActivePendingApproval, pendingApprovalEqual,
   selectHasActivePendingClarification, selectActivePendingClarification,
   pendingClarificationEqual, selectPendingSteerCount,
   selectViewingSubagentPath, selectActiveBtwEntries,
@@ -46,9 +53,14 @@ function ensureSession(state: ChatState, sessionId: string) {
   if (state.activePlanTitle[sessionId] === undefined) state.activePlanTitle[sessionId] = null;
   if (state.steerQueue[sessionId] === undefined) state.steerQueue[sessionId] = [];
   if (state.allPrompts[sessionId] === undefined) state.allPrompts[sessionId] = [];
+  if ((state.promptHeaders ??= {})[sessionId] === undefined) state.promptHeaders[sessionId] = [];
+  if ((state.hasMorePrompts ??= {})[sessionId] === undefined) state.hasMorePrompts[sessionId] = false;
+  if ((state.oldestTurnIndex ??= {})[sessionId] === undefined) state.oldestTurnIndex[sessionId] = null;
+  if ((state.loadingOlderPrompts ??= {})[sessionId] === undefined) state.loadingOlderPrompts[sessionId] = false;
   if (state.visiblePromptsCount[sessionId] === undefined) state.visiblePromptsCount[sessionId] = 1;
   if (state.isDirty[sessionId] === undefined) state.isDirty[sessionId] = false;
   if (state.contentRevision[sessionId] === undefined) state.contentRevision[sessionId] = 0;
+  if ((state.structureRevision ??= {})[sessionId] === undefined) state.structureRevision[sessionId] = 0;
   if (state.persistedRevision[sessionId] === undefined) state.persistedRevision[sessionId] = 0;
   if (state._resumedFromBackend[sessionId] === undefined) state._resumedFromBackend[sessionId] = false;
   if (state.goal[sessionId] === undefined) state.goal[sessionId] = null;
@@ -57,6 +69,11 @@ function ensureSession(state: ChatState, sessionId: string) {
   if (state.btwEntries[sessionId] === undefined) state.btwEntries[sessionId] = [];
   if (state.isResuming[sessionId] === undefined) state.isResuming[sessionId] = false;
   if (state._pendingTurnId[sessionId] === undefined) state._pendingTurnId[sessionId] = undefined;
+}
+
+function bumpStructure(state: ChatState, sessionId: string) {
+  ensureSession(state, sessionId);
+  state.structureRevision![sessionId] = (state.structureRevision![sessionId] ?? 0) + 1;
 }
 
 function markDirty(state: ChatState, sessionId: string) {
@@ -117,9 +134,14 @@ const initialState: ChatState = {
   activePlanTitle: {},
   steerQueue: {},
   allPrompts: {},
+  promptHeaders: {},
+  hasMorePrompts: {},
+  oldestTurnIndex: {},
+  loadingOlderPrompts: {},
   visiblePromptsCount: {},
   isDirty: {},
   contentRevision: {},
+  structureRevision: {},
   persistedRevision: {},
   _resumedFromBackend: {},
   _thinkBuffers: {},
@@ -159,6 +181,8 @@ function revokeBlobUrlsInEntries(entries?: ChatEntry[]): void {
 
 function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolean): void {
   revokeBlobUrlsInEntries(state.entries[sessionId]);
+  clearSessionThinkBuffers(sessionId);
+  liveStreamStore.clearSession(sessionId);
   delete state.entries[sessionId];
   delete state.processing[sessionId];
   delete state.subagents[sessionId];
@@ -173,9 +197,14 @@ function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolea
   delete state.activePlanTitle[sessionId];
   delete state.steerQueue[sessionId];
   delete state.allPrompts[sessionId];
+  if (state.promptHeaders) delete state.promptHeaders[sessionId];
+  if (state.hasMorePrompts) delete state.hasMorePrompts[sessionId];
+  if (state.oldestTurnIndex) delete state.oldestTurnIndex[sessionId];
+  if (state.loadingOlderPrompts) delete state.loadingOlderPrompts[sessionId];
   delete state.visiblePromptsCount[sessionId];
   delete state.isDirty[sessionId];
   delete state.contentRevision[sessionId];
+  if (state.structureRevision) delete state.structureRevision[sessionId];
   delete state.persistedRevision[sessionId];
   delete state._resumedFromBackend[sessionId];
   delete state._thinkBuffers[sessionId];
@@ -191,6 +220,8 @@ function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolea
   if (clearRuns) {
     for (const [runId, mappedSid] of Object.entries(state.runIdToSessionId)) {
       if (mappedSid !== sessionId) continue;
+      clearRunBookkeeping(runId);
+      liveStreamStore.clearRunTracking(runId);
       delete state.runIdToSessionId[runId];
       delete state.lastSeqByRun[runId];
       delete state.resyncingByRun[runId];
@@ -218,7 +249,8 @@ function touchSessionLru(state: ChatState, activeSessionId: string): void {
       scan++;
       continue;
     }
-    purgeSessionData(state, candidate, false);
+    // Since candidate is not processing, its completed runs can also be reclaimed.
+    purgeSessionData(state, candidate, true);
   }
 }
 
@@ -300,14 +332,18 @@ function rebuildEntries(state: ChatState, sessionId: string) {
     promptStatusByTurn.set(p.turn_index, p.status);
   }
 
-  // 2. Clear and rebuild subagents from all prompts
-  state.subagents[sessionId] = {};
+  // 2. Hydrate subagents from prompts into `state.subagents[sessionId]` WITHOUT
+  //    wiping live subagents that belong to an active/recent turn not yet
+  //    mirrored into `allPrompts` (fixes live subagent loss on `loadMorePrompts`).
+  state.subagents[sessionId] ??= {};
   for (const prompt of prompts) {
     for (const msg of prompt.messages) {
       if (msg.role === 'assistant' && msg.metadata && msg.metadata.subagents) {
         const subMap = msg.metadata.subagents as Record<string, SubagentEntry>;
         for (const [subId, subEntry] of Object.entries(subMap)) {
-          state.subagents[sessionId][subId] = subEntry;
+          if (!state.subagents[sessionId][subId]) {
+            state.subagents[sessionId][subId] = subEntry;
+          }
         }
       }
     }
@@ -400,12 +436,25 @@ function rebuildEntries(state: ChatState, sessionId: string) {
         const segmentAssistant = segment.messages.find((message) => message.role === 'assistant');
         const segmentMetadata = segmentAssistant?.metadata;
         let segmentCacheHitRate: number | undefined = undefined;
+        let segmentTokensPerSec: number | undefined = undefined;
+        let segmentOutputTokens: number | undefined = undefined;
+        let segmentGenerationMs: number | undefined = undefined;
         for (let i = segment.messages.length - 1; i >= 0; i--) {
           const msg = segment.messages[i];
-          if (msg.role === 'assistant' && typeof msg.metadata?.cacheHitRate === 'number' && msg.metadata.cacheHitRate >= 0) {
+          if (msg.role !== 'assistant') continue;
+          if (segmentCacheHitRate === undefined && typeof msg.metadata?.cacheHitRate === 'number' && msg.metadata.cacheHitRate >= 0) {
             segmentCacheHitRate = msg.metadata.cacheHitRate;
-            break;
           }
+          if (segmentTokensPerSec === undefined && typeof msg.metadata?.tokensPerSec === 'number' && msg.metadata.tokensPerSec > 0) {
+            segmentTokensPerSec = msg.metadata.tokensPerSec;
+            if (typeof msg.metadata?.outputTokens === 'number') {
+              segmentOutputTokens = msg.metadata.outputTokens;
+            }
+            if (typeof msg.metadata?.generationMs === 'number') {
+              segmentGenerationMs = msg.metadata.generationMs;
+            }
+          }
+          if (segmentCacheHitRate !== undefined && segmentTokensPerSec !== undefined) break;
         }
         let blocks = Array.isArray(segmentMetadata?.blocks)
           ? [...segmentMetadata.blocks] as TurnBlock[]
@@ -425,6 +474,9 @@ function rebuildEntries(state: ChatState, sessionId: string) {
           startTime: segmentMetadata?.startTime ?? promptStartTime,
           endTime: segmentMetadata?.endTime ?? (isCompletedStatus ? promptEndTime : undefined),
           cacheHitRate: segmentCacheHitRate,
+          tokensPerSec: segmentTokensPerSec,
+          outputTokens: segmentOutputTokens,
+          generationMs: segmentGenerationMs,
           turnIds: segmentMetadata?.turnIds,
           interrupted: prompt.status === 'interrupted' || prompt.status === 'cancelled',
         });
@@ -475,6 +527,9 @@ function rebuildEntries(state: ChatState, sessionId: string) {
     let startTime: number | undefined = undefined;
     let endTime: number | undefined = undefined;
     let cacheHitRate: number | undefined = undefined;
+    let tokensPerSec: number | undefined = undefined;
+    let outputTokens: number | undefined = undefined;
+    let generationMs: number | undefined = undefined;
     let turnIds: string[] | undefined = undefined;
 
     // Find the assistant message in the prompt
@@ -487,15 +542,38 @@ function rebuildEntries(state: ChatState, sessionId: string) {
       startTime = meta.startTime;
       endTime = meta.endTime;
       cacheHitRate = meta.cacheHitRate;
+      if (typeof meta.tokensPerSec === 'number' && meta.tokensPerSec > 0) {
+        tokensPerSec = meta.tokensPerSec;
+      }
+      if (typeof meta.outputTokens === 'number') {
+        outputTokens = meta.outputTokens;
+      }
+      if (typeof meta.generationMs === 'number') {
+        generationMs = meta.generationMs;
+      }
       turnIds = meta.turnIds;
     }
-    // Prefer the most recent assistant message's cacheHitRate in multi-iteration tool prompts.
+    // Prefer the most recent assistant message's cacheHitRate & tokensPerSec in multi-iteration tool prompts.
+    let foundLatestCache = false;
+    let foundLatestSpeed = false;
     for (let i = prompt.messages.length - 1; i >= 0; i--) {
       const msg = prompt.messages[i];
-      if (msg.role === 'assistant' && typeof msg.metadata?.cacheHitRate === 'number' && msg.metadata.cacheHitRate >= 0) {
+      if (msg.role !== 'assistant') continue;
+      if (!foundLatestCache && typeof msg.metadata?.cacheHitRate === 'number' && msg.metadata.cacheHitRate >= 0) {
         cacheHitRate = msg.metadata.cacheHitRate;
-        break;
+        foundLatestCache = true;
       }
+      if (!foundLatestSpeed && typeof msg.metadata?.tokensPerSec === 'number' && msg.metadata.tokensPerSec > 0) {
+        tokensPerSec = msg.metadata.tokensPerSec;
+        if (typeof msg.metadata?.outputTokens === 'number') {
+          outputTokens = msg.metadata.outputTokens;
+        }
+        if (typeof msg.metadata?.generationMs === 'number') {
+          generationMs = msg.metadata.generationMs;
+        }
+        foundLatestSpeed = true;
+      }
+      if (foundLatestCache && foundLatestSpeed) break;
     }
 
     // Canonical fallback: fold every provider message in order. A prompt may
@@ -546,6 +624,9 @@ function rebuildEntries(state: ChatState, sessionId: string) {
       startTime,
       endTime,
       cacheHitRate,
+      tokensPerSec,
+      outputTokens,
+      generationMs,
       turnIds,
       interrupted: pStatus === 'interrupted' || pStatus === 'cancelled',
     });
@@ -553,19 +634,36 @@ function rebuildEntries(state: ChatState, sessionId: string) {
 
   const existingEntries = state.entries[sessionId] ?? [];
   const consumedExistingIndexes = new Set<number>();
+  // O(1) lookup by entry id (replaces O(N^2) findIndex inside `.map()`).
+  const existingIndexById = new Map<string, number>();
+  const existingSteerIndexesByText = new Map<string, number[]>();
+  for (let i = 0; i < existingEntries.length; i++) {
+    const candidate = existingEntries[i];
+    if (!existingIndexById.has(candidate.id)) {
+      existingIndexById.set(candidate.id, i);
+    }
+    if (candidate.type === 'user' && candidate.isSteer && candidate.text) {
+      const list = existingSteerIndexesByText.get(candidate.text);
+      if (list) list.push(i);
+      else existingSteerIndexesByText.set(candidate.text, [i]);
+    }
+  }
   const mergedEntries = newEntries.map((entry) => {
-    let existingIndex = existingEntries.findIndex(
-      (candidate, index) =>
-        !consumedExistingIndexes.has(index) && candidate.id === entry.id,
-    );
-    if (existingIndex < 0 && entry.isSteer) {
-      existingIndex = existingEntries.findIndex(
-        (candidate, index) =>
-          !consumedExistingIndexes.has(index) &&
-          candidate.type === 'user' &&
-          candidate.isSteer &&
-          candidate.text === entry.text,
-      );
+    let existingIndex = -1;
+    const directIdx = existingIndexById.get(entry.id);
+    if (directIdx !== undefined && !consumedExistingIndexes.has(directIdx)) {
+      existingIndex = directIdx;
+    }
+    if (existingIndex < 0 && entry.isSteer && entry.text) {
+      const steerCandidates = existingSteerIndexesByText.get(entry.text);
+      if (steerCandidates) {
+        for (const idx of steerCandidates) {
+          if (!consumedExistingIndexes.has(idx)) {
+            existingIndex = idx;
+            break;
+          }
+        }
+      }
     }
     if (existingIndex < 0) return entry;
 
@@ -574,10 +672,18 @@ function rebuildEntries(state: ChatState, sessionId: string) {
     if (entry.type === 'turn' && existing.type === 'turn') {
       const existingBlocks = existing.blocks?.length ?? 0;
       const rebuiltBlocks = entry.blocks?.length ?? 0;
-      if (existingBlocks >= rebuiltBlocks) {
-        return existing.model || !entry.model ? existing : { ...existing, model: entry.model };
-      }
-      return entry.model || !existing.model ? entry : { ...entry, model: existing.model };
+      const base = existingBlocks >= rebuiltBlocks ? existing : entry;
+      const other = existingBlocks >= rebuiltBlocks ? entry : existing;
+      const needsModel = !base.model && Boolean(other.model);
+      const needsSpeed = base.tokensPerSec === undefined && other.tokensPerSec !== undefined;
+      if (!needsModel && !needsSpeed) return base;
+      return {
+        ...base,
+        model: base.model || other.model,
+        tokensPerSec: base.tokensPerSec ?? other.tokensPerSec,
+        outputTokens: base.outputTokens ?? other.outputTokens,
+        generationMs: base.generationMs ?? other.generationMs,
+      };
     }
     if (entry.type === 'user' && existing.type === 'user') {
       if (entry.isSteer) {
@@ -621,6 +727,7 @@ export const chatSlice = createSlice({
       ensureSession(state, sid);
       state.visiblePromptsCount[sid] += 2;
       rebuildEntries(state, sid);
+      bumpStructure(state, sid);
     },
     userMessageSent: (state, action: PayloadAction<{
       text: string;
@@ -645,6 +752,7 @@ export const chatSlice = createSlice({
         text: action.payload.text,
         model: action.payload.model,
         images: action.payload.images,
+        createdAt: Date.now(),
       });
       const newPrompt: FrontendPrompt = {
         id: `user-prompt-${Date.now()}-${Math.random()}`,
@@ -674,6 +782,22 @@ export const chatSlice = createSlice({
         }],
       };
       state.allPrompts[sid].push(newPrompt);
+      const nextTurnIdx =
+        (state.promptHeaders?.[sid]?.length ?? 0) > 0
+          ? (state.promptHeaders![sid][state.promptHeaders![sid].length - 1].turn_index + 1)
+          : newPrompt.turn_index;
+      (state.promptHeaders ??= {})[sid] ??= [];
+      state.promptHeaders[sid].push({
+        id: newPrompt.id,
+        session_id: sid,
+        turn_index: nextTurnIdx,
+        model: newPrompt.model,
+        status: 'running',
+        started_at: newPrompt.started_at,
+        ended_at: null,
+        created_at: newPrompt.created_at,
+        user_preview: action.payload.text.replace(/\s+/g, ' ').trim().slice(0, 120),
+      });
       // Materialize only the newly appended prompt. Raising this to the full
       // prompt count would claim that older, hidden prompts exist in `entries`
       // and the next full save would silently omit them.
@@ -684,7 +808,9 @@ export const chatSlice = createSlice({
 
       state.processing[sid] = true;
       state._resumedFromBackend[sid] = false;
+      touchSessionLru(state, sid);
       markDirty(state, sid);
+      bumpStructure(state, sid);
       // Keep durable plans across sends — do not wipe todo/parked on user message.
 
       state.entries[sid].push({
@@ -769,7 +895,15 @@ export const chatSlice = createSlice({
       if (prompts.length > 0) {
         const lastPrompt = prompts[prompts.length - 1];
         if (lastPrompt.status === 'running' || lastPrompt.id.startsWith('user-prompt-') || lastPrompt.id.startsWith('retry-prompt-')) {
+          const oldId = lastPrompt.id;
           lastPrompt.id = promptId;
+          const headers = state.promptHeaders?.[sid];
+          if (headers && headers.length > 0) {
+            const lastHeader = headers[headers.length - 1];
+            if (lastHeader.id === oldId || lastHeader.status === 'running') {
+              lastHeader.id = promptId;
+            }
+          }
         }
       }
     },
@@ -807,6 +941,7 @@ export const chatSlice = createSlice({
       ensureSession(state, sid);
 
       markDirty(state, sid);
+      bumpStructure(state, sid);
       for (const entry of state.entries[sid]) {
         if (entry.type !== 'turn' || !entry.blocks) continue;
         const block = entry.blocks.find((b) => b.type === 'approval' && b.prompt_id === action.payload.promptId);
@@ -832,6 +967,7 @@ export const chatSlice = createSlice({
       const sid = action.payload.sessionId;
       ensureSession(state, sid);
       markDirty(state, sid);
+      bumpStructure(state, sid);
       for (const entry of state.entries[sid]) {
         if (entry.type !== 'turn' || !entry.blocks) continue;
         const block = entry.blocks.find(
@@ -859,12 +995,15 @@ export const chatSlice = createSlice({
     clearChat: (state, action: PayloadAction<string>) => {
       const sid = action.payload;
       revokeBlobUrlsInEntries(state.entries[sid]);
+      clearSessionThinkBuffers(sid);
+      liveStreamStore.clearSession(sid);
       state.entries[sid] = [];
       state.subagents[sid] = {};
       state.processing[sid] = false;
       state.goal[sid] = null;
       state.goalCompleted[sid] = false;
       markPersisted(state, sid);
+      bumpStructure(state, sid);
       state._resumedFromBackend[sid] = false;
       state.todo[sid] = [];
       state.parkedPlans[sid] = [];
@@ -873,6 +1012,10 @@ export const chatSlice = createSlice({
       state.activePlanTitle[sid] = null;
       state.steerQueue[sid] = [];
       state.allPrompts[sid] = [];
+      if (state.promptHeaders) state.promptHeaders[sid] = [];
+      if (state.hasMorePrompts) state.hasMorePrompts[sid] = false;
+      if (state.oldestTurnIndex) state.oldestTurnIndex[sid] = null;
+      if (state.loadingOlderPrompts) state.loadingOlderPrompts[sid] = false;
       state.visiblePromptsCount[sid] = 1;
       state._thinkBuffers[sid] = {};
       state.viewingSubagentPath[sid] = [];
@@ -925,6 +1068,7 @@ export const chatSlice = createSlice({
       ensureSession(state, sid);
       state.contextUsageRevision[sid] += 1;
       markDirty(state, sid);
+      bumpStructure(state, sid);
 
       const entries = state.entries[sid];
       let targetTurn = null;
@@ -970,6 +1114,7 @@ export const chatSlice = createSlice({
 
       state.processing[sid] = false;
       markDirty(state, sid);
+      bumpStructure(state, sid);
       const entries = state.entries[sid];
       const last = entries[entries.length - 1];
       if (last && last.type === 'turn' && !last.endTime) {
@@ -987,6 +1132,7 @@ export const chatSlice = createSlice({
       state.processing[sid] = false;
       state.runState[sid] = 'failed';
       markDirty(state, sid);
+      bumpStructure(state, sid);
       const entries = state.entries[sid];
       const lastEntry = entries[entries.length - 1];
       if (lastEntry && lastEntry.type === 'turn' && !lastEntry.endTime) {
@@ -1056,6 +1202,7 @@ export const chatSlice = createSlice({
         isSteer: true,
         steerId,
         steerStatus: 'pending',
+        createdAt: Date.now(),
       });
       markDirty(state, sid);
     },
@@ -1121,15 +1268,21 @@ export const chatSlice = createSlice({
       state.skillsCache = null;
     });
     builder.addCase(resumeSession.pending, (state, action) => {
-      const sessionId = action.meta.arg;
+      const arg = action.meta.arg;
+      const sessionId = typeof arg === 'string' ? arg : arg.sessionId;
       state.isResuming[sessionId] = true;
     });
     builder.addCase(resumeSession.rejected, (state, action) => {
-      const sessionId = action.meta.arg;
+      const arg = action.meta.arg;
+      const sessionId = typeof arg === 'string' ? arg : arg.sessionId;
       state.isResuming[sessionId] = false;
     });
     builder.addCase(resumeSession.fulfilled, (state, action) => {
+      const arg = action.meta.arg;
+      const argSessionId = typeof arg === 'string' ? arg : arg.sessionId;
+      const forceRefresh = typeof arg === 'object' && arg !== null && arg.force === true;
       const sessionId = action.payload.meta.id;
+      state.isResuming[argSessionId] = false;
       state.isResuming[sessionId] = false;
       const meta = action.payload.meta as {
         pinned_goal?: string | null;
@@ -1140,10 +1293,18 @@ export const chatSlice = createSlice({
       touchSessionLru(state, sessionId);
       state.goal[sessionId] = meta.pinned_goal?.trim() ? meta.pinned_goal : null;
       state.goalCompleted[sessionId] = !!meta.goal_completed;
-      if (state.entries[sessionId]?.length > 0) return;
-      const { prompts } = action.payload;
+      if (!forceRefresh && state.entries[sessionId]?.length > 0) return;
+      const { prompts, has_more, oldest_turn_index, prompt_headers } = action.payload;
       state.entries[sessionId] = [];
+      state.subagents[sessionId] = {};
       state.allPrompts[sessionId] = prompts ?? [];
+      state.promptHeaders![sessionId] = prompt_headers ?? [];
+      state.hasMorePrompts![sessionId] = Boolean(has_more);
+      state.oldestTurnIndex![sessionId] =
+        oldest_turn_index !== undefined
+          ? oldest_turn_index
+          : (state.allPrompts[sessionId][0]?.turn_index ?? null);
+      state.loadingOlderPrompts![sessionId] = false;
       state.processing[sessionId] = state.allPrompts[sessionId].some(p => p.status === 'running');
       // Initially render only the last 2 prompts (or 1 if only 1 exists)
       state.visiblePromptsCount[sessionId] = Math.min(2, state.allPrompts[sessionId].length);
@@ -1152,6 +1313,49 @@ export const chatSlice = createSlice({
       state.contentRevision[sessionId] = 0;
       state.persistedRevision[sessionId] = 0;
       state.isDirty[sessionId] = false;
+      bumpStructure(state, sessionId);
+    });
+    builder.addCase(fetchOlderPrompts.pending, (state, action) => {
+      const sid = action.meta.arg.sessionId;
+      ensureSession(state, sid);
+      state.loadingOlderPrompts![sid] = true;
+    });
+    builder.addCase(fetchOlderPrompts.rejected, (state, action) => {
+      const sid = action.meta.arg.sessionId;
+      ensureSession(state, sid);
+      state.loadingOlderPrompts![sid] = false;
+    });
+    builder.addCase(fetchOlderPrompts.fulfilled, (state, action) => {
+      const sid = action.payload.meta.id;
+      ensureSession(state, sid);
+      state.loadingOlderPrompts![sid] = false;
+      const incoming = action.payload.prompts ?? [];
+      const existing = state.allPrompts[sid];
+      const existingIds = new Set(existing.map((p) => p.id));
+      const olderUnique = incoming.filter((p) => !existingIds.has(p.id));
+      if (olderUnique.length > 0) {
+        state.allPrompts[sid] = [...olderUnique, ...existing];
+        state.visiblePromptsCount[sid] = Math.min(
+          state.allPrompts[sid].length,
+          state.visiblePromptsCount[sid] + olderUnique.length,
+        );
+      }
+      state.hasMorePrompts![sid] = Boolean(action.payload.has_more);
+      if (action.payload.oldest_turn_index !== undefined && action.payload.oldest_turn_index !== null) {
+        state.oldestTurnIndex![sid] = action.payload.oldest_turn_index;
+      } else if (state.allPrompts[sid].length > 0) {
+        state.oldestTurnIndex![sid] = state.allPrompts[sid][0].turn_index;
+      }
+      if (olderUnique.length > 0) {
+        rebuildEntries(state, sid);
+        bumpStructure(state, sid);
+      }
+    });
+    builder.addCase(setActiveSession, (state, action) => {
+      const sessionId = action.payload;
+      if (sessionId && state.entries[sessionId]) {
+        touchSessionLru(state, sessionId);
+      }
     });
     builder.addCase(deleteSession.fulfilled, (state, action) => {
       const { sessionId } = action.payload;

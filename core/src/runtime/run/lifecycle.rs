@@ -251,10 +251,9 @@ impl Run {
     pub(super) async fn run_loop(&mut self) -> Result<String, RunError> {
         for turn_index in 0..self.max_iterations {
             // ── Hot-reload configs ─────────────────────────────────
-            // Ensure the active run dynamically picks up config changes
-            // (e.g. user changes permission level mid-conversation).
-            self.permission_policy
-                .update_from_config(&self.brain.config.permissions);
+            // Lock-free atomic version check (~1ns): dynamically picks up
+            // mid-run permission mode/rule changes across `Arc::make_mut` clones.
+            self.permission_policy.sync_from_live_store();
 
             // Re-render and update the tool catalog in context.
             // Cache the rendered string using the registry fingerprint to avoid

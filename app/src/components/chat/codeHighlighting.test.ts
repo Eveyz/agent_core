@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  getCodeHighlightCacheStats,
   highlightCode,
+  highlightCodeCancellable,
   normalizeHighlightSource,
   resolveHighlightLanguage,
 } from './codeHighlighting';
@@ -31,5 +33,11 @@ describe('resolveHighlightLanguage & fine-grained JS engine', () => {
     expect(first).toContain('main');
     const second = await highlightCode('fn main() {}', 'rust');
     expect(second).toBe(first);
+    expect(getCodeHighlightCacheStats().html.bytes).toBeGreaterThan(0);
+  });
+
+  it('supports cancelling queued highlight jobs before drain', () => {
+    const job = highlightCodeCancellable('const cancelled = 12345;', 'typescript');
+    expect(() => job.cancel()).not.toThrow();
   });
 });

@@ -165,7 +165,7 @@ impl Tool for ShellTool {
             .map(|s| s.to_string())
             .or_else(|| self.default_working_dir.clone())
             .unwrap_or_else(|| ".".to_string());
-        let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(60);
+        let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(60).clamp(1, 600);
 
         self.run_shell(&command, &working_dir, timeout_secs, on_update)
             .await
@@ -307,6 +307,10 @@ impl ShellTool {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        crate::permission::apply_env_scrubbing(
+            &mut cmd,
+            &crate::permission::OsSandboxSpec::default(),
+        );
         #[cfg(unix)]
         cmd.process_group(0);
 

@@ -1,4 +1,4 @@
-import { memo, useState, useEffect, useCallback } from 'react';
+import { memo, useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
 import Edit2Icon from 'lucide-react/dist/esm/icons/edit-2.mjs';
@@ -7,31 +7,28 @@ import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import XIcon from 'lucide-react/dist/esm/icons/x.mjs';
 import type { ChatEntry } from '../../features/chat/chatSlice';
 import { ImageLightbox } from './ImageLightbox';
+import { ByteLruCache, utf16Bytes } from '../../utils/byteLruCache';
+import { registerMemoryTrimmer } from '../../utils/memoryPressure';
 
 const flexColumnEnd = { display: 'flex', flexDirection: 'column' as const, alignItems: 'flex-end', gap: '6px' };
 const flexRowMeta = { display: 'flex', gap: '12px', color: 'var(--text-tertiary)', fontSize: '11px', paddingRight: '4px' };
 const cursorPointer = { cursor: 'pointer' as const };
 
-// Bounded LRU cache so LazyEntry scroll remounts don't re-read attachment files from disk.
-const MAX_ATTACHMENT_DATA_URLS = 50;
-const attachmentDataUrlCache = new Map<string, string>();
+// Byte-budgeted LRU cache (16 MB max) so LazyEntry scroll remounts don't re-read
+// attachment files from disk without allowing 50 multi-MB base64 data URLs to bloat RAM.
+const attachmentDataUrlCache = new ByteLruCache<string>({
+  maxBytes: 16 * 1024 * 1024,
+  maxEntries: 50,
+  sizeOf: utf16Bytes,
+});
+
+registerMemoryTrimmer((ratio) => attachmentDataUrlCache.trimToRatio(ratio));
 
 function getCachedAttachmentDataUrl(reference: string): string | undefined {
-  const hit = attachmentDataUrlCache.get(reference);
-  if (hit !== undefined) {
-    attachmentDataUrlCache.delete(reference);
-    attachmentDataUrlCache.set(reference, hit);
-  }
-  return hit;
+  return attachmentDataUrlCache.get(reference);
 }
 
 function setCachedAttachmentDataUrl(reference: string, dataUrl: string): void {
-  if (attachmentDataUrlCache.has(reference)) {
-    attachmentDataUrlCache.delete(reference);
-  } else if (attachmentDataUrlCache.size >= MAX_ATTACHMENT_DATA_URLS) {
-    const oldest = attachmentDataUrlCache.keys().next().value;
-    if (oldest !== undefined) attachmentDataUrlCache.delete(oldest);
-  }
   attachmentDataUrlCache.set(reference, dataUrl);
 }
 
@@ -157,10 +154,14 @@ export const UserRow = memo(function UserRow({ entry, onRetry, isProcessing, hid
     );
   }
 
+  const animateIn = useRef(
+    Boolean(entry.createdAt && Date.now() - entry.createdAt < 1500),
+  ).current;
+
   const images = entry.images ?? [];
 
   return (
-    <div className="message-row user-row">
+    <div className={`message-row user-row${animateIn ? ' message-enter' : ''}`}>
       <ImageLightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
       <div style={flexColumnEnd}>
         {images.length > 0 && (

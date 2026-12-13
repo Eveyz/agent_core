@@ -196,6 +196,11 @@ function normalizeForDedup(raw: string): string {
 
 /** True when two non-trivial text blocks are identical or share >=75% char-trigram overlap. */
 function isNearDuplicateText(aRaw: string, bRaw: string): boolean {
+  // Fast length ratio pre-check before normalizing strings.
+  const rawMin = Math.min(aRaw.length, bRaw.length);
+  const rawMax = Math.max(aRaw.length, bRaw.length);
+  if (rawMin < 32 && aRaw.trim() !== bRaw.trim()) return false;
+  if (rawMin >= 32 && rawMax > 0 && rawMin / Math.min(rawMax, 1800) < 0.5) return false;
   const a = normalizeForDedup(aRaw);
   const b = normalizeForDedup(bRaw);
   if (!a || !b) return false;

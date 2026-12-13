@@ -3,6 +3,8 @@ import { useStore } from 'react-redux';
 import { RootState } from '../store';
 import { useAppDispatch } from './useAppDispatch';
 import { resyncRun } from '../features/chat/chatSlice';
+import { liveStreamStore } from '../features/chat/liveStreamStore';
+import { flushRunLiveStreamsToRedux } from './useAgentEventListener';
 
 export function useVisibilityResync() {
   const dispatch = useAppDispatch();
@@ -18,7 +20,10 @@ export function useVisibilityResync() {
       const runId = sid ? state.chat.runId[sid] : null;
 
       if (isProcessing && runId) {
-        const fromSeq = state.chat.lastSeqByRun[runId] ?? 0;
+        flushRunLiveStreamsToRedux(dispatch, runId);
+        const reduxSeq = store.getState().chat.lastSeqByRun[runId] ?? 0;
+        const liveSeq = liveStreamStore.getLastSeq(runId) ?? 0;
+        const fromSeq = Math.max(reduxSeq, liveSeq);
         dispatch(resyncRun({ runId, fromSeq }));
       }
     };

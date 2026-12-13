@@ -7,6 +7,7 @@ import MonitorIcon from 'lucide-react/dist/esm/icons/monitor.mjs';
 import SunIcon from 'lucide-react/dist/esm/icons/sun.mjs';
 import MoonIcon from 'lucide-react/dist/esm/icons/moon.mjs';
 import {
+  openOnboarding,
   setAppearance,
   setThemePreset,
   setFontPreset,
@@ -297,6 +298,23 @@ export default function GeneralTab() {
               <label className="settings-label">{t('settings.general.availableModels')}</label>
               <div className="settings-value">
                 {t('settings.general.modelsConfigured', { count: totalModels })}
+              </div>
+            </div>
+
+            <div className="settings-field">
+              <label className="settings-label">
+                {t('settings.general.setupGuide', { defaultValue: 'Setup Guide' })}
+              </label>
+              <div className="settings-value">
+                <button
+                  type="button"
+                  className="settings-btn-secondary"
+                  onClick={() => dispatch(openOnboarding())}
+                >
+                  {t('settings.general.replaySetupGuide', {
+                    defaultValue: 'Run setup guide',
+                  })}
+                </button>
               </div>
             </div>
           </>

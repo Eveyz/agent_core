@@ -1,5 +1,6 @@
 mod agent_conversation_runtime;
 mod channel_commands;
+mod cron_executor;
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
 mod preview;
 
@@ -60,6 +61,8 @@ pub(crate) struct AppState {
     mcp_tool_defs: Arc<parking_lot::RwLock<Vec<agent_core::McpToolDef>>>,
     /// Localhost preview subsystem (static + framework dev servers).
     preview_manager: Arc<preview::PreviewManager>,
+    /// Event-driven Min-Heap scheduled task engine.
+    cron_engine: Arc<agent_core::CronEngine>,
 }
 
 // ── Frontend message type for session save/load ──────────────────────
@@ -460,8 +463,8 @@ async fn send_message(
         Vec<agent_core::workflow::runtime::WorkflowMention>,
     >,
 ) -> Result<SendMessageResult, String> {
-    // Load history + session-level pinned goal
-    let mut history = vec![];
+    // Load zero-copy Arc<Message> history + session-level pinned goal from HotSessionCache / SQLite
+    let mut loaded_transcript: Option<agent_core::LoadedSessionTranscript> = None;
     let mut working_dir = None;
     let mut working_project_id = None;
     let mut initial_goal: Option<String> = None;
@@ -469,15 +472,15 @@ async fn send_message(
     if let Some(ref sid) = session_id {
         let sm = state.session_manager.clone();
         let sid_owned = sid.clone();
-        if let Some(sess) = tokio::task::spawn_blocking(move || sm.resume(&sid_owned))
+        if let Some(loaded) = tokio::task::spawn_blocking(move || sm.resume_messages_arc(&sid_owned))
             .await
             .map_err(|e| format!("session resume task failed: {e}"))?
             .map_err(|e| format!("failed to resume session: {e}"))?
         {
-            history = sess.messages;
-            working_dir = Some(sess.meta.cwd);
-            initial_goal = sess.meta.pinned_goal.clone();
-            initial_goal_completed = sess.meta.goal_completed;
+            working_dir = Some(loaded.meta.cwd.clone());
+            initial_goal = loaded.meta.pinned_goal.clone();
+            initial_goal_completed = loaded.meta.goal_completed;
+            loaded_transcript = Some(loaded);
         }
         let sm = state.session_manager.clone();
         let sid_owned = sid.clone();
@@ -520,7 +523,10 @@ async fn send_message(
                 persist_failed_user_message(
                     &state.session_manager,
                     session_id.as_deref(),
-                    &history,
+                    loaded_transcript
+                        .as_ref()
+                        .map(|t| t.messages.as_slice())
+                        .unwrap_or(&[]),
                     &message,
                     None,
                 )
@@ -551,7 +557,10 @@ async fn send_message(
                 persist_failed_user_message(
                     &state.session_manager,
                     session_id.as_deref(),
-                    &history,
+                    loaded_transcript
+                        .as_ref()
+                        .map(|t| t.messages.as_slice())
+                        .unwrap_or(&[]),
                     &message,
                     None,
                 )
@@ -686,7 +695,8 @@ async fn send_message(
             intent,
             session_id: session_id.clone(),
             working_dir,
-            history: history.clone(),
+            history: Vec::new(),
+            preloaded_history: loaded_transcript.clone(),
             initial_goal,
             initial_goal_completed,
             user_images,
@@ -700,7 +710,10 @@ async fn send_message(
             persist_failed_user_message(
                 &state.session_manager,
                 session_id.as_deref(),
-                &history,
+                loaded_transcript
+                    .as_ref()
+                    .map(|t| t.messages.as_slice())
+                    .unwrap_or(&[]),
                 &message,
                 early_prompt_id.as_deref(),
             )
@@ -719,7 +732,10 @@ async fn send_message(
             persist_failed_user_message(
                 &state.session_manager,
                 session_id.as_deref(),
-                &history,
+                loaded_transcript
+                    .as_ref()
+                    .map(|t| t.messages.as_slice())
+                    .unwrap_or(&[]),
                 &message,
                 prompt_id.as_deref(),
             )
@@ -735,7 +751,10 @@ async fn send_message(
         persist_failed_user_message(
             &state.session_manager,
             session_id.as_deref(),
-            &history,
+            loaded_transcript
+                .as_ref()
+                .map(|t| t.messages.as_slice())
+                .unwrap_or(&[]),
             &message,
             prompt_id.as_deref(),
         )
@@ -747,20 +766,55 @@ async fn send_message(
     // Drop the manager lock so other commands can proceed while we stream events.
     drop(manager);
 
-    // Spawn a task to forward events to the frontend.
-    // Transcript + prompt finish are already persisted by RunManager before
-    // terminal events are broadcast.
+    // Spawn a task to forward events to the frontend via 16ms coalesced IPC batches.
+    // Streaming deltas (`ModelStreaming` / `ToolUpdate`) buffer up to 16ms (or 32 events)
+    // to slash WKWebView evaluateJavaScript bridge hops by 5-20x, while lifecycle and
+    // interactive events flush immediately for zero added latency.
     let app_handle_clone = app_handle.clone();
     let sm_for_task = state.session_manager.clone();
     tokio::spawn(async move {
+        const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(16);
+        const MAX_BATCH_LEN: usize = 32;
+
+        let mut pending: Vec<agent_core::runtime::event::Envelope> = Vec::with_capacity(MAX_BATCH_LEN);
+        let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+        let flush_pending = |pending: &mut Vec<agent_core::runtime::event::Envelope>| {
+            if pending.is_empty() {
+                return;
+            }
+            if let Err(e) = app_handle_clone.emit("agent-event-batch", &*pending) {
+                eprintln!("Failed to emit agent event batch: {}", e);
+            }
+            pending.clear();
+        };
+
         loop {
-            match event_rx.recv().await {
-                Ok(event) => {
+            let next_event = if let Some(deadline) = flush_deadline {
+                tokio::select! {
+                    biased;
+                    recv = event_rx.recv() => Some(recv),
+                    _ = tokio::time::sleep_until(deadline) => None,
+                }
+            } else {
+                Some(event_rx.recv().await)
+            };
+
+            match next_event {
+                None => {
+                    flush_pending(&mut pending);
+                    flush_deadline = None;
+                }
+                Some(Ok(event)) => {
                     let is_terminal = matches!(
                         event.event,
                         RunEvent::RunCompleted { .. }
                             | RunEvent::RunCancelled { .. }
                             | RunEvent::RunFailed { .. }
+                    );
+                    let is_batchable = matches!(
+                        event.event,
+                        RunEvent::ModelStreaming { .. } | RunEvent::ToolUpdate { .. }
                     );
 
                     // Persist goal completion on the session when the Run signals it.
@@ -774,15 +828,25 @@ async fn send_message(
                         }
                     }
 
-                    if let Err(e) = app_handle_clone.emit("agent-event", &event) {
-                        eprintln!("Failed to emit agent event: {}", e);
+                    pending.push(event);
+                    if !is_batchable || pending.len() >= MAX_BATCH_LEN {
+                        flush_pending(&mut pending);
+                        flush_deadline = None;
+                    } else if flush_deadline.is_none() {
+                        flush_deadline = Some(tokio::time::Instant::now() + BATCH_WINDOW);
                     }
+
                     if is_terminal {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                    flush_pending(&mut pending);
+                    break;
+                }
+                Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(n))) => {
+                    flush_pending(&mut pending);
+                    flush_deadline = None;
                     eprintln!("Event stream lagged by {n} events");
                     continue;
                 }
@@ -819,7 +883,7 @@ async fn finish_setup_prompt(
 async fn persist_failed_user_message(
     session_manager: &Arc<agent_core::SessionManager>,
     session_id: Option<&str>,
-    history: &[agent_core::Message],
+    history: &[Arc<agent_core::Message>],
     message: &str,
     prompt_id: Option<&str>,
 ) {
@@ -827,11 +891,11 @@ async fn persist_failed_user_message(
     let sm = session_manager.clone();
     let session_id = session_id.to_string();
     let mut messages = history.to_vec();
-    messages.push(agent_core::Message::user(message));
+    messages.push(Arc::new(agent_core::Message::user(message)));
     let bound = prompt_id.map(|p| p.to_string());
     let _ = tokio::task::spawn_blocking(move || match bound.as_deref() {
-        Some(pid) => sm.save_canonical_transcript_for_prompt(&session_id, &messages, pid),
-        None => sm.save_canonical_transcript(&session_id, &messages),
+        Some(pid) => sm.save_canonical_transcript_for_prompt_arc(&session_id, &messages, pid),
+        None => sm.save_canonical_transcript_arc(&session_id, &messages),
     })
     .await;
 }
@@ -1077,11 +1141,49 @@ async fn cancel_steer(
 /// 1. Run-scoped subagent approval map
 /// 2. Per-Run `ApprovalResolver` (direct path — no actor deadlock)
 /// 3. Command channel broadcast (legacy fallback for paused runs)
-fn approval_choice(choice: &str) -> ApprovalChoice {
+fn approval_choice(
+    choice: &str,
+    feedback: Option<String>,
+    use_prefix: Option<bool>,
+) -> ApprovalChoice {
+    let prefix = use_prefix.unwrap_or(false);
     match choice {
         "allow_once" => ApprovalChoice::AllowOnce,
-        "allow_session" => ApprovalChoice::AllowSession,
-        "allow_persistent" => ApprovalChoice::AllowPersistent,
+        "allow_session" => {
+            if prefix {
+                ApprovalChoice::AllowScoped {
+                    scope: agent_core::ApprovalScope::Session,
+                    use_prefix: true,
+                }
+            } else {
+                ApprovalChoice::AllowSession
+            }
+        }
+        "allow_for_15m" => ApprovalChoice::AllowScoped {
+            scope: agent_core::ApprovalScope::Duration("15m".to_string()),
+            use_prefix: prefix,
+        },
+        "allow_project" => {
+            if prefix {
+                ApprovalChoice::AllowScoped {
+                    scope: agent_core::ApprovalScope::Project,
+                    use_prefix: true,
+                }
+            } else {
+                ApprovalChoice::AllowProject
+            }
+        }
+        "allow_persistent" => {
+            if prefix {
+                ApprovalChoice::AllowScoped {
+                    scope: agent_core::ApprovalScope::Persistent,
+                    use_prefix: true,
+                }
+            } else {
+                ApprovalChoice::AllowPersistent
+            }
+        }
+        "deny_with_feedback" => ApprovalChoice::DenyWithFeedback(feedback.unwrap_or_default()),
         "deny_persistent" => ApprovalChoice::DenyPersistent,
         _ => ApprovalChoice::Deny,
     }
@@ -1093,8 +1195,10 @@ async fn approve_tool(
     run_id: String,
     prompt_id: String,
     choice: String,
+    feedback: Option<String>,
+    use_prefix: Option<bool>,
 ) -> Result<(), String> {
-    let choice_enum = approval_choice(&choice);
+    let choice_enum = approval_choice(&choice, feedback, use_prefix);
 
     let manager = state.run_manager.lock().await;
 
@@ -1145,15 +1249,18 @@ async fn approve_agent_conversation_tool(
     turn_id: String,
     prompt_id: String,
     choice: String,
+    feedback: Option<String>,
+    use_prefix: Option<bool>,
 ) -> Result<(), String> {
+    let choice_enum = approval_choice(&choice, feedback, use_prefix);
     if !state.agent_conversation_runtime.resolve_approval(
         &turn_id,
         &prompt_id,
-        approval_choice(&choice),
+        choice_enum.clone(),
     ) {
         return Err("this agent tool approval is no longer pending".to_string());
     }
-    let approved = !matches!(approval_choice(&choice), ApprovalChoice::Deny);
+    let approved = choice_enum.is_allowed();
     let room = state.channel_room.clone();
     tokio::task::spawn_blocking(move || {
         let Some(run_id) = turn_id
@@ -1552,16 +1659,25 @@ async fn save_config(
     mut config: agent_core::config::Config,
 ) -> Result<(), String> {
     config.rebuild_models();
-    let mut manager = state.run_manager.lock().await;
-    manager
-        .update_config(config.clone())
-        .map_err(|e| e.to_string())?;
-    *state.brain_snapshot.write() = manager.brain().clone();
+    let (mcp_changed, default_model_changed) = {
+        let mut manager = state.run_manager.lock().await;
+        let prev = manager.config();
+        let mcp_changed = prev.mcp != config.mcp;
+        let default_model_changed = prev.default_model != config.default_model;
+        manager
+            .update_config(config.clone())
+            .map_err(|e| e.to_string())?;
+        if default_model_changed && !config.default_model.is_empty() {
+            let _ = manager.switch_model(&config.default_model);
+        }
+        *state.brain_snapshot.write() = manager.brain().clone();
+        (mcp_changed, default_model_changed)
+    };
+    let _ = default_model_changed;
 
-    // Reconnect MCP servers with the new config (if MCP servers changed).
-    // Tools from the old manager are still in-flight; new Runs will pick
-    // up the new manager via the register_tool_fn callback.
-    {
+    // Only reconnect MCP servers when MCP configuration actually changed so
+    // editing providers / switching models / toggling thinking stays instant.
+    if mcp_changed {
         let mut mcp_mgr = state.mcp_manager.lock().await;
         let mut new_mgr = McpClientManager::from_config(&config.mcp);
         let errors = new_mgr.connect_all().await;
@@ -1583,6 +1699,385 @@ async fn switch_model(state: State<'_, AppState>, name: String) -> Result<(), St
     manager.switch_model(&name).map_err(|e| e.to_string())?;
     *state.brain_snapshot.write() = manager.brain().clone();
     Ok(())
+}
+
+#[tauri::command]
+fn list_provider_presets() -> Vec<agent_core::ProviderPresetInfo> {
+    agent_core::all_provider_presets()
+}
+
+#[tauri::command]
+async fn discover_provider_models(
+    request: agent_core::DiscoverModelsRequest,
+) -> Result<agent_core::DiscoverModelsResponse, String> {
+    agent_core::discover_provider_models(request)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+#[tauri::command]
+async fn test_provider_connection(
+    base_url: String,
+    api_key: String,
+    preset_id: Option<String>,
+    api_mode: Option<agent_core::ApiMode>,
+) -> agent_core::ConnectionTestResponse {
+    agent_core::test_provider_connection(&base_url, &api_key, preset_id.as_deref(), api_mode).await
+}
+
+#[tauri::command]
+async fn resolve_all_model_capabilities(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, agent_core::ModelCapabilities>, String> {
+    let config = {
+        let manager = state.run_manager.lock().await;
+        manager.config().clone()
+    };
+    let mut resolved = std::collections::HashMap::new();
+    for (provider_key, provider) in &config.providers {
+        for (model_key, entry) in &provider.models {
+            let full_key = format!("{provider_key}/{model_key}");
+            let caps = agent_core::resolve_effective_capabilities(
+                &entry.model_id,
+                Some(entry),
+                provider.max_context_tokens,
+            );
+            resolved.insert(full_key, caps);
+        }
+    }
+    Ok(resolved)
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ModelSettingsPatchInput {
+    #[serde(default)]
+    thinking_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    reasoning_effort: Option<Option<String>>,
+    #[serde(default)]
+    max_context_tokens: Option<usize>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    supports_images: Option<bool>,
+    #[serde(default)]
+    supports_thinking: Option<bool>,
+    #[serde(default)]
+    effort_levels: Option<Vec<String>>,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    api_mode: Option<agent_core::ApiMode>,
+}
+
+/// Lightweight atomic update for a single model entry (used by Chat Thinking
+/// Level selector & Model Menu). Never triggers MCP reconnection.
+#[tauri::command]
+async fn patch_model_settings(
+    state: State<'_, AppState>,
+    model_key: String,
+    patch: ModelSettingsPatchInput,
+    also_switch: Option<bool>,
+) -> Result<agent_core::config::Config, String> {
+    let slash = model_key
+        .find('/')
+        .ok_or_else(|| format!("Invalid model key: '{model_key}'"))?;
+    let provider_key = &model_key[..slash];
+    let entry_key = &model_key[slash + 1..];
+
+    let mut manager = state.run_manager.lock().await;
+    let mut config = manager.config().clone();
+    let provider = config
+        .providers
+        .get_mut(provider_key)
+        .ok_or_else(|| format!("Provider '{provider_key}' not found"))?;
+    let entry = provider
+        .models
+        .get_mut(entry_key)
+        .ok_or_else(|| format!("Model '{model_key}' not found"))?;
+
+    if let Some(thinking) = patch.thinking_enabled {
+        entry.thinking_enabled = thinking;
+    }
+    if let Some(effort_opt) = patch.reasoning_effort {
+        entry.reasoning_effort = effort_opt.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+    }
+    if let Some(ctx) = patch.max_context_tokens {
+        entry.max_context_tokens = Some(ctx);
+    }
+    if let Some(out) = patch.max_tokens {
+        entry.max_tokens = Some(out);
+    }
+    if let Some(vision) = patch.supports_images {
+        entry.supports_images = Some(vision);
+    }
+    if let Some(sup_think) = patch.supports_thinking {
+        entry.supports_thinking = Some(sup_think);
+    }
+    if let Some(levels) = patch.effort_levels {
+        entry.effort_levels = if levels.is_empty() {
+            None
+        } else {
+            Some(levels)
+        };
+    }
+    if let Some(name) = patch.display_name {
+        entry.display_name = if name.trim().is_empty() {
+            None
+        } else {
+            Some(name)
+        };
+    }
+    if let Some(mode) = patch.api_mode {
+        entry.api_mode = Some(mode);
+    }
+
+    let should_switch = also_switch.unwrap_or(false) || config.default_model == model_key;
+    if also_switch.unwrap_or(false) {
+        config.default_model = model_key.clone();
+    }
+
+    config.rebuild_models();
+    manager
+        .update_config(config.clone())
+        .map_err(|e| e.to_string())?;
+    if should_switch {
+        manager
+            .switch_model(&model_key)
+            .map_err(|e| e.to_string())?;
+    }
+    *state.brain_snapshot.write() = manager.brain().clone();
+    drop(manager);
+
+    config.save(&state.config_path).map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+/// Fast-path permission preset update from Chat toolbar or Settings > Permissions.
+/// Updates `config.permissions.mode` and `config.permissions.auto_allow_up_to`
+/// in memory and on disk without triggering MCP reconnection.
+#[tauri::command]
+async fn set_permission_level(
+    state: State<'_, AppState>,
+    mode: String,
+    auto_allow_up_to: Option<String>,
+) -> Result<agent_core::config::Config, String> {
+    let parsed_mode: agent_core::permission::PermissionMode =
+        serde_json::from_value(serde_json::Value::String(mode.trim().to_ascii_lowercase()))
+            .map_err(|_| format!("Invalid permission mode: '{mode}'"))?;
+    let parsed_auto_allow: Option<agent_core::permission::DangerLevel> = match auto_allow_up_to {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            serde_json::from_value(serde_json::Value::String(raw.trim().to_ascii_lowercase()))
+                .map_err(|_| format!("Invalid auto_allow_up_to level: '{raw}'"))?,
+        ),
+        _ => None,
+    };
+
+    let mut manager = state.run_manager.lock().await;
+    let mut config = manager.config().clone();
+    config.permissions.mode = parsed_mode;
+    config.permissions.auto_allow_up_to = parsed_auto_allow;
+
+    manager
+        .update_config(config.clone())
+        .map_err(|e| e.to_string())?;
+    *state.brain_snapshot.write() = manager.brain().clone();
+    drop(manager);
+
+    config.save(&state.config_path).map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+#[tauri::command]
+async fn get_permission_governance(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::PermissionGovernanceSnapshot, String> {
+    let live = {
+        let manager = state.run_manager.lock().await;
+        manager.live_permissions()
+    };
+    let ws_path = workspace
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    Ok(live.governance_snapshot(session_id.as_deref(), ws_path.as_deref(), 50))
+}
+
+#[tauri::command]
+async fn update_permission_settings(
+    state: State<'_, AppState>,
+    sandbox_mode: Option<String>,
+    scrub_sensitive_env: Option<bool>,
+    sandbox_paths: Option<Vec<String>>,
+    protected_paths: Option<Vec<String>>,
+) -> Result<agent_core::config::Config, String> {
+    let parsed_sandbox: Option<agent_core::OsSandboxMode> = match sandbox_mode {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            serde_json::from_value(serde_json::Value::String(raw.trim().to_ascii_lowercase()))
+                .map_err(|_| format!("Invalid sandbox_mode: '{raw}'"))?,
+        ),
+        _ => None,
+    };
+
+    let mut manager = state.run_manager.lock().await;
+    let mut config = manager.config().clone();
+    if let Some(sm) = parsed_sandbox {
+        config.permissions.sandbox_mode = sm;
+    }
+    if let Some(scrub) = scrub_sensitive_env {
+        config.permissions.scrub_sensitive_env = scrub;
+    }
+    if let Some(paths) = sandbox_paths {
+        config.permissions.sandbox_paths = paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
+    if let Some(paths) = protected_paths {
+        config.permissions.protected_paths = paths
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
+
+    manager
+        .update_config(config.clone())
+        .map_err(|e| e.to_string())?;
+    *state.brain_snapshot.write() = manager.brain().clone();
+    drop(manager);
+
+    config.save(&state.config_path).map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+#[tauri::command]
+async fn remove_permission_whitelist(
+    state: State<'_, AppState>,
+    scope: String,
+    pattern: agent_core::ToolPermissionPattern,
+    session_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::PermissionGovernanceSnapshot, String> {
+    let live = {
+        let manager = state.run_manager.lock().await;
+        manager.live_permissions()
+    };
+    let ws_path = workspace
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    let parsed_scope = match scope.trim().to_ascii_lowercase().as_str() {
+        "session" => agent_core::ApprovalScope::Session,
+        "project" => agent_core::ApprovalScope::Project,
+        "global" | "persistent" => agent_core::ApprovalScope::Persistent,
+        other => return Err(format!("Invalid whitelist scope: '{other}'")),
+    };
+    live.remove_whitelist_entry(
+        &parsed_scope,
+        &pattern,
+        session_id.as_deref(),
+        ws_path.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
+    if scope.eq_ignore_ascii_case("global") || scope.eq_ignore_ascii_case("persistent") {
+        let mut manager = state.run_manager.lock().await;
+        let mut config = manager.config().clone();
+        config.permissions = live.config_snapshot();
+        let _ = manager.update_config(config.clone());
+        *state.brain_snapshot.write() = manager.brain().clone();
+    }
+    Ok(live.governance_snapshot(session_id.as_deref(), ws_path.as_deref(), 50))
+}
+
+#[tauri::command]
+async fn add_permission_blacklist(
+    state: State<'_, AppState>,
+    pattern: agent_core::ToolPermissionPattern,
+    session_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::PermissionGovernanceSnapshot, String> {
+    let live = {
+        let manager = state.run_manager.lock().await;
+        manager.live_permissions()
+    };
+    let ws_path = workspace
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    live.record_persistent_deny(session_id.as_deref(), pattern)
+        .map_err(|e| e.to_string())?;
+    {
+        let mut manager = state.run_manager.lock().await;
+        let mut config = manager.config().clone();
+        config.permissions = live.config_snapshot();
+        let _ = manager.update_config(config);
+        *state.brain_snapshot.write() = manager.brain().clone();
+    }
+    Ok(live.governance_snapshot(session_id.as_deref(), ws_path.as_deref(), 50))
+}
+
+#[tauri::command]
+async fn remove_permission_blacklist(
+    state: State<'_, AppState>,
+    pattern: agent_core::ToolPermissionPattern,
+    session_id: Option<String>,
+    workspace: Option<String>,
+) -> Result<agent_core::PermissionGovernanceSnapshot, String> {
+    let live = {
+        let manager = state.run_manager.lock().await;
+        manager.live_permissions()
+    };
+    let ws_path = workspace
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    live.remove_blacklist_entry(&pattern)
+        .map_err(|e| e.to_string())?;
+    {
+        let mut manager = state.run_manager.lock().await;
+        let mut config = manager.config().clone();
+        config.permissions = live.config_snapshot();
+        let _ = manager.update_config(config);
+        *state.brain_snapshot.write() = manager.brain().clone();
+    }
+    Ok(live.governance_snapshot(session_id.as_deref(), ws_path.as_deref(), 50))
+}
+
+#[tauri::command]
+async fn clear_session_permissions(
+    state: State<'_, AppState>,
+    session_id: String,
+    workspace: Option<String>,
+) -> Result<agent_core::PermissionGovernanceSnapshot, String> {
+    let live = {
+        let manager = state.run_manager.lock().await;
+        manager.live_permissions()
+    };
+    let ws_path = workspace
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    live.clear_session_approvals(Some(&session_id));
+    Ok(live.governance_snapshot(Some(&session_id), ws_path.as_deref(), 50))
 }
 
 #[tauri::command]
@@ -1612,24 +2107,53 @@ async fn get_context_usage(
         }
     }
 
-    // Idle / old session: no in-memory Run — prefer the compacted model
-    // window checkpoint (same restore path as create_run), falling back to
-    // the canonical transcript so the ring is not stuck at 0%.
+    // Idle / old session: no in-memory Run — first read the persisted lightweight
+    // `usage_snapshot_json` (<2 KB, <0.2ms, zero full-transcript deserialization).
     let sid = session_id.ok_or_else(|| "session_id required".to_string())?;
+    let (brain, active_model_id, active_max_context) = {
+        let manager = state.run_manager.lock().await;
+        (
+            manager.brain().clone(),
+            manager.current_model_id(),
+            manager.current_max_context_tokens(),
+        )
+    };
+    {
+        let sm = state.session_manager.clone();
+        let sid_owned = sid.clone();
+        if let Ok(Some(mut cached)) =
+            tokio::task::spawn_blocking(move || sm.load_usage_snapshot(&sid_owned))
+                .await
+                .map_err(|e| format!("usage snapshot task failed: {e}"))?
+        {
+            if cached.used_tokens > 0 || !cached.segments.is_empty() {
+                cached.max_context_tokens = active_max_context;
+                return Ok(cached);
+            }
+        }
+    }
+
+    // Legacy fallback (sessions saved before schema v6 or rewound): compute once
+    // off the async runtime and WITHOUT holding `state.run_manager.lock()`,
+    // then persist the lightweight snapshot for instant future clicks.
     let sm = state.session_manager.clone();
     let sid_owned = sid.clone();
-    let active_model_id = {
-        let manager = state.run_manager.lock().await;
-        manager.current_model_id()
-    };
-    let messages = tokio::task::spawn_blocking(move || {
-        sm.model_context_messages_for_usage(&sid_owned, &active_model_id)
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let messages = sm.model_context_messages_for_usage(&sid_owned, &active_model_id);
+        let snap = agent_core::RunManager::estimate_usage_from_brain(
+            &brain,
+            active_max_context,
+            &messages,
+        );
+        if snap.used_tokens > 0 || !snap.segments.is_empty() {
+            let _ = sm.save_usage_snapshot(&sid_owned, &snap);
+        }
+        snap
     })
     .await
-    .map_err(|e| format!("session resume task failed: {e}"))?;
+    .map_err(|e| format!("context usage fallback task failed: {e}"))?;
 
-    let manager = state.run_manager.lock().await;
-    Ok(manager.estimate_usage_from_messages(&messages))
+    Ok(snapshot)
 }
 
 #[derive(serde::Serialize)]
@@ -1668,15 +2192,17 @@ async fn compact_session_context(
     let sm = state.session_manager.clone();
     let sid_load = session_id.clone();
     let model_id_load = model_id.clone();
-    let (full_transcript, model_window) = tokio::task::spawn_blocking(move || {
-        let full = sm
-            .resume(&sid_load)
+    let (full_transcript, full_hash, model_window) = tokio::task::spawn_blocking(move || {
+        let Some(loaded) = sm.resume_messages_arc(&sid_load).ok().flatten() else {
+            return (Vec::new(), String::new(), Vec::new());
+        };
+        let hash = loaded.prefix_sha256();
+        let window = sm
+            .load_model_window_checkpoint_arc(&sid_load, &loaded.messages, &model_id_load, Some(&hash))
             .ok()
             .flatten()
-            .map(|s| s.messages)
-            .unwrap_or_default();
-        let window = sm.model_context_messages_for_usage(&sid_load, &model_id_load);
-        (full, window)
+            .unwrap_or_else(|| loaded.messages.iter().map(|m| (**m).clone()).collect());
+        (loaded.messages, hash, window)
     })
     .await
     .map_err(|e| format!("failed to load session for compaction: {e}"))?;
@@ -1711,13 +2237,17 @@ async fn compact_session_context(
         let sid_save = session_id.clone();
         let model_id_save = model_id.clone();
         let compacted_window = ctx.raw_messages().to_vec();
+        let updated_usage = ctx.usage_snapshot();
         tokio::task::spawn_blocking(move || {
-            sm.save_model_window_checkpoint(
+            sm.save_model_window_checkpoint_arc(
                 &sid_save,
                 &model_id_save,
                 &full_transcript,
                 &compacted_window,
-            )
+                (!full_hash.is_empty()).then_some(full_hash.as_str()),
+            )?;
+            let _ = sm.save_usage_snapshot(&sid_save, &updated_usage);
+            Ok::<(), anyhow::Error>(())
         })
         .await
         .map_err(|e| format!("checkpoint save task failed: {e}"))?
@@ -2021,27 +2551,31 @@ async fn retry_session_from_prompt(
 async fn resume_session(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<FrontendSession, String> {
+    limit: Option<usize>,
+    before_turn_index: Option<u32>,
+) -> Result<agent_core::SessionPage, String> {
     let sm = state.session_manager.clone();
-    let session = tokio::task::spawn_blocking(move || {
-        sm.resume(&session_id)
+    let page_limit = limit.unwrap_or(4);
+    let page = tokio::task::spawn_blocking(move || {
+        sm.resume_page(&session_id, before_turn_index, page_limit)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Session not found".to_string())
     })
     .await
     .map_err(|e| format!("resume_session task failed: {e}"))??;
 
-    Ok(to_frontend_session(session))
+    Ok(page)
 }
 
 // ── Project commands ─────────────────────────────────────────────────
 
 #[tauri::command]
 async fn list_projects(state: State<'_, AppState>) -> Result<Vec<agent_core::Project>, String> {
-    let pm = state.project_manager.clone();
+    let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
-        let pm = pm.lock();
-        pm.list().map_err(|e| e.to_string())
+        agent_core::ProjectManager::new(storage)
+            .list()
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("list_projects task failed: {e}"))?
@@ -2122,9 +2656,11 @@ async fn set_session_pinned(
 #[tauri::command]
 async fn delete_project(state: State<'_, AppState>, project_id: String) -> Result<bool, String> {
     let pm = state.project_manager.clone();
+    let sm = state.session_manager.clone();
     tokio::task::spawn_blocking(move || {
         let pm = pm.lock();
-        pm.delete(&project_id).map_err(|e| e.to_string())
+        pm.delete_with_session_manager(&project_id, &sm)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("delete_project task failed: {e}"))?
@@ -2260,11 +2796,12 @@ async fn switch_git_branch(path: String, branch: String) -> Result<(), String> {
 async fn get_project_sessions(
     state: State<'_, AppState>,
     project_id: String,
-) -> Result<Vec<agent_core::session::SessionMeta>, String> {
-    let pm = state.project_manager.clone();
+) -> Result<Vec<agent_core::SidebarSessionMeta>, String> {
+    let storage = state.storage.clone();
     tokio::task::spawn_blocking(move || {
-        let pm = pm.lock();
-        pm.list_sessions(&project_id).map_err(|e| e.to_string())
+        agent_core::ProjectManager::new(storage)
+            .list_sessions_sidebar(&project_id)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("get_project_sessions task failed: {e}"))?
@@ -2572,11 +3109,11 @@ async fn get_skills(
     let force = force.unwrap_or(false);
     let workspace = if let Some(session_id) = session_id {
         let session_manager = state.session_manager.clone();
-        tokio::task::spawn_blocking(move || session_manager.resume(&session_id))
+        tokio::task::spawn_blocking(move || session_manager.get_meta(&session_id))
             .await
-            .map_err(|e| format!("session resume task failed: {e}"))?
+            .map_err(|e| format!("session meta lookup task failed: {e}"))?
             .map_err(|e| format!("failed to resolve skill workspace: {e}"))?
-            .map(|session| std::path::PathBuf::from(session.meta.cwd))
+            .map(|meta| std::path::PathBuf::from(meta.cwd))
     } else if let Some(workspace) = workspace.filter(|value| !value.trim().is_empty()) {
         Some(std::path::PathBuf::from(workspace))
     } else {
@@ -2649,83 +3186,161 @@ async fn invalidate_skills_cache(state: State<'_, AppState>) -> Result<(), Strin
     Ok(())
 }
 
-// ── Cronjob commands ───────────────────────────────────────────────────
+// ── Cronjob / Scheduled Tasks commands ─────────────────────────────────
 
 #[tauri::command]
 async fn list_cronjobs(state: State<'_, AppState>) -> Result<Vec<agent_core::CronJob>, String> {
-    let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = storage.conn();
-        agent_core::CronjobStore::list(&conn).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("list_cronjobs task failed: {e}"))?
+    Ok(state.cron_engine.list_jobs())
 }
 
 #[tauri::command]
+async fn get_cron_dashboard(
+    state: State<'_, AppState>,
+) -> Result<agent_core::CronDashboardSnapshot, String> {
+    Ok(state.cron_engine.dashboard_snapshot())
+}
+
+#[tauri::command]
+async fn preview_cron_schedule(
+    cadence_type: String,
+    cadence_value: String,
+    timezone: Option<String>,
+    count: Option<usize>,
+) -> Result<agent_core::SchedulePreview, String> {
+    let tz = timezone.as_deref().unwrap_or("local");
+    let n = count.unwrap_or(5).clamp(1, 20);
+    Ok(agent_core::preview_schedule(&cadence_type, &cadence_value, tz, n))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn create_cronjob(
     state: State<'_, AppState>,
     name: String,
     cadence_type: String,
     cadence_value: String,
     prompt: String,
+    target_type: Option<String>,
+    target_id: Option<String>,
     project: Option<String>,
     skills: Vec<String>,
     permission_level: String,
     max_concurrency: Option<u32>,
     model: Option<String>,
+    timezone: Option<String>,
+    misfire_policy: Option<String>,
+    timeout_secs: Option<u64>,
+    max_retries: Option<u32>,
+    enabled: Option<bool>,
 ) -> Result<agent_core::CronJob, String> {
-    let job = agent_core::CronJob {
-        id: uuid::Uuid::new_v4().to_string(),
+    let input = agent_core::CreateCronJobInput {
         name,
+        target_type: target_type
+            .as_deref()
+            .map(|raw| agent_core::CronTargetType::parse(raw).as_str().to_string())
+            .unwrap_or_else(|| "prompt".to_string()),
+        target_id,
         cadence_type,
         cadence_value,
+        timezone: timezone.unwrap_or_else(|| "local".to_string()),
         prompt,
         project,
         skills,
         permission_level,
         max_concurrency,
         model,
-        enabled: true,
-        created_at: chrono::Utc::now(),
+        misfire_policy: misfire_policy
+            .as_deref()
+            .map(|raw| agent_core::MisfirePolicy::parse(raw).as_str().to_string())
+            .unwrap_or_else(|| "skip".to_string()),
+        timeout_secs: timeout_secs.unwrap_or(600),
+        max_retries: max_retries.unwrap_or(0),
+        enabled: enabled.unwrap_or(true),
     };
-    let storage = state.storage.clone();
-    tokio::task::spawn_blocking({
-        let job = job.clone();
-        move || {
-            let conn = storage.conn();
-            agent_core::CronjobStore::insert(&conn, &job).map_err(|e| e.to_string())
-        }
-    })
-    .await
-    .map_err(|e| format!("create_cronjob task failed: {e}"))??;
-
-    Ok(job)
+    let engine = state.cron_engine.clone();
+    tokio::task::spawn_blocking(move || engine.create_job(input).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("create_cronjob task failed: {e}"))?
 }
 
 #[tauri::command]
 async fn update_cronjob(
     state: State<'_, AppState>,
     job: agent_core::CronJob,
-) -> Result<(), String> {
-    let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = storage.conn();
-        agent_core::CronjobStore::update(&conn, &job).map_err(|e| e.to_string())
+) -> Result<agent_core::CronJob, String> {
+    let engine = state.cron_engine.clone();
+    let updated =
+        tokio::task::spawn_blocking(move || engine.update_job(job).map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| format!("update_cronjob task failed: {e}"))??;
+
+    // Keep the job's dedicated chat session title & associated project in sync.
+    let sm = state.session_manager.clone();
+    let pm = state.project_manager.clone();
+    let chat_sid = agent_core::cron_session_id(&updated.id);
+    let title = cron_executor::cron_chat_title(&updated.name);
+    let proj_opt = updated.project.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok((project_id, cwd)) =
+            cron_executor::resolve_project_and_cwd_for_cron(&pm, proj_opt.as_deref(), &chat_sid)
+        {
+            let _ = sm.sync_cron_session_metadata(&chat_sid, &project_id, &cwd, &title);
+        }
+    })
+    .await;
+
+    Ok(updated)
+}
+
+#[derive(serde::Serialize)]
+struct OpenCronChatResponse {
+    session_id: String,
+    project_id: String,
+}
+
+#[tauri::command]
+async fn open_cronjob_chat(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<OpenCronChatResponse, String> {
+    let job = state
+        .cron_engine
+        .get_job(&id)
+        .ok_or_else(|| format!("Scheduled task '{id}' not found"))?;
+    let chat_sid = agent_core::cron_session_id(&job.id);
+    let title = cron_executor::cron_chat_title(&job.name);
+    let model = job
+        .model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.brain_snapshot.read().current_model_name().to_string());
+    let pm = state.project_manager.clone();
+    let sm = state.session_manager.clone();
+    let proj_opt = job.project.clone();
+    let sid_clone = chat_sid.clone();
+    let project_id = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let (project_id, cwd) =
+            cron_executor::resolve_project_and_cwd_for_cron(&pm, proj_opt.as_deref(), &sid_clone)
+                .map_err(|e| e.to_string())?;
+        sm.ensure_cron_session(&sid_clone, &project_id, &cwd, &model, &title)
+            .map_err(|e| e.to_string())?;
+        Ok(project_id)
     })
     .await
-    .map_err(|e| format!("update_cronjob task failed: {e}"))?
+    .map_err(|e| format!("open_cronjob_chat task failed: {e}"))??;
+
+    Ok(OpenCronChatResponse {
+        session_id: chat_sid,
+        project_id,
+    })
 }
 
 #[tauri::command]
 async fn delete_cronjob(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = storage.conn();
-        agent_core::CronjobStore::delete(&conn, &id).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("delete_cronjob task failed: {e}"))?
+    let engine = state.cron_engine.clone();
+    tokio::task::spawn_blocking(move || engine.delete_job(&id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("delete_cronjob task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2733,19 +3348,49 @@ async fn toggle_cronjob(
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
-) -> Result<(), String> {
-    let storage = state.storage.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = storage.conn();
-        let jobs = agent_core::CronjobStore::list(&conn).map_err(|e| e.to_string())?;
-        if let Some(mut job) = jobs.into_iter().find(|j| j.id == id) {
-            job.enabled = enabled;
-            agent_core::CronjobStore::update(&conn, &job).map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("toggle_cronjob task failed: {e}"))?
+) -> Result<agent_core::CronJob, String> {
+    let engine = state.cron_engine.clone();
+    tokio::task::spawn_blocking(move || engine.toggle_job(&id, enabled).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("toggle_cronjob task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn duplicate_cronjob(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<agent_core::CronJob, String> {
+    let engine = state.cron_engine.clone();
+    tokio::task::spawn_blocking(move || engine.duplicate_job(&id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("duplicate_cronjob task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_cronjob_now(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    state
+        .cron_engine
+        .run_now(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cancel_cronjob_run(state: State<'_, AppState>, run_id: String) -> Result<bool, String> {
+    Ok(state.cron_engine.cancel_run(&run_id))
+}
+
+#[tauri::command]
+async fn list_cronjob_runs(
+    state: State<'_, AppState>,
+    id: String,
+    limit: Option<usize>,
+) -> Result<Vec<agent_core::CronJobRun>, String> {
+    let engine = state.cron_engine.clone();
+    let lim = limit.unwrap_or(30).clamp(1, 200);
+    tokio::task::spawn_blocking(move || engine.list_runs_for_job(&id, lim).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("list_cronjob_runs task failed: {e}"))?
 }
 
 /// Validate a workflow definition (cycle detection, orphan nodes, missing config).
@@ -3417,10 +4062,10 @@ async fn run_workflow(
         let session_id = session.clone();
         tokio::task::spawn_blocking(move || {
             session_manager
-                .resume(&session_id)
+                .get_meta(&session_id)
                 .ok()
                 .flatten()
-                .map(|saved| saved.meta.cwd)
+                .map(|meta| meta.cwd)
                 .unwrap_or_default()
         })
         .await
@@ -3593,28 +4238,85 @@ async fn reject_skill_draft(name: String) -> Result<(), String> {
 
 // ── App entry point ──────────────────────────────────────────────────
 
+/// Size-bounded rotating log writer so `~/.agverse/logs/agent.log` never grows
+/// unboundedly on disk (10 MB active file + 1 `.1` rotated backup = 20 MB cap).
+struct RotatingLogWriter {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl RotatingLogWriter {
+    const MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+    fn open(path: std::path::PathBuf) -> std::io::Result<Self> {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.len() >= Self::MAX_BYTES {
+                let backup = path.with_extension("log.1");
+                let _ = std::fs::rename(&path, &backup);
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            path,
+            file,
+            written,
+            max_bytes: Self::MAX_BYTES,
+        })
+    }
+
+    fn rotate_if_needed(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        if self.written < self.max_bytes {
+            return Ok(());
+        }
+        let _ = self.file.flush();
+        let backup = self.path.with_extension("log.1");
+        let _ = std::fs::rename(&self.path, &backup);
+        self.file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&self.path)?;
+        self.written = 0;
+        Ok(())
+    }
+}
+
+impl std::io::Write for RotatingLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.rotate_if_needed();
+        let n = self.file.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 pub fn run() {
     // ── Initialize structured logging to ~/.agverse/logs/ ─────────
     // All `tracing::info!` / `debug!` / `warn!` / `error!` calls from
-    // the Rust backend (including agent_core) are written here.
+    // the Rust backend (including agent_core) are written here with 10 MB
+    // size rotation (max 20 MB total).
     {
         let log_dir = agent_core::paths::get_agverse_dir().join("logs");
         let _ = std::fs::create_dir_all(&log_dir);
         let log_path = log_dir.join("agent.log");
-        // Append mode: single file, no rotation.  Set RUST_LOG=agent_core=debug
-        // at runtime for verbose output.
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(&log_path)
-        {
+        if let Ok(writer) = RotatingLogWriter::open(log_path) {
             let _ = tracing_subscriber::fmt()
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::builder()
                         .from_env_lossy()
                         .add_directive("agent_core=info".parse().unwrap_or_default()),
                 )
-                .with_writer(std::sync::Mutex::new(file))
+                .with_writer(std::sync::Mutex::new(writer))
                 .try_init();
         }
     }
@@ -3625,9 +4327,10 @@ pub fn run() {
                 .expect("Failed to load or init ~/.agverse/config.toml");
             let config_path_str = config_path.to_string_lossy().into_owned();
 
-            // Build the Brain (reusable across all Runs)
+            // Build the Brain (reusable across all Runs) and bind config path for rule persistence
             let brain = Brain::from_config(config)
                 .expect("Failed to build brain from config");
+            brain.set_config_path(config_path);
 
             // Determine the SQLite path for project/session storage
             let db_path = if let Some(ref mem_config) = brain.config().memory {
@@ -3956,6 +4659,26 @@ pub fn run() {
                 }
             });
 
+            let cron_executor = Arc::new(cron_executor::DesktopCronExecutor {
+                app_handle: app.handle().clone(),
+                brain_snapshot: brain_snapshot.clone(),
+                project_manager: project_manager.clone(),
+                session_manager: session_manager.clone(),
+                storage: storage.clone(),
+                workflow_runtime: workflow_runtime.clone(),
+                workflow_authoring: workflow_authoring.clone(),
+                workspace_leases: workspace_leases.clone(),
+            });
+            let cron_event_app = app.handle().clone();
+            let cron_engine = agent_core::CronEngine::new(
+                storage.clone(),
+                cron_executor,
+                Some(Arc::new(move |ev| {
+                    let _ = cron_event_app.emit("cronjob-event", &ev);
+                })),
+            )
+            .expect("Failed to initialize scheduled task engine");
+
             app.manage(AppState {
                 run_manager,
                 brain_snapshot,
@@ -3978,7 +4701,15 @@ pub fn run() {
                 mcp_manager,
                 mcp_tool_defs,
                 preview_manager,
+                cron_engine: cron_engine.clone(),
             });
+
+            {
+                let cron_for_start = cron_engine.clone();
+                tauri::async_runtime::spawn(async move {
+                    cron_for_start.start();
+                });
+            }
 
             tauri::async_runtime::spawn(async move {
                 if let Err(error) =
@@ -4009,6 +4740,29 @@ pub fn run() {
             tauri::async_runtime::block_on(async {
                 preview_mgr.set_app_handle(app_handle).await;
             });
+
+            // Periodic lightweight SQLite maintenance (PRAGMA optimize,
+            // incremental_vacuum, WAL truncate) so freelist pages and WAL size
+            // stay bounded even when Memory is disabled or Stateless.
+            {
+                let maintain_storage = storage.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    let mut interval =
+                        tokio::time::interval(std::time::Duration::from_secs(30 * 60));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        interval.tick().await;
+                        let s = maintain_storage.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = s.maintain() {
+                                eprintln!("[sqlite] periodic maintain skipped: {e}");
+                            }
+                        })
+                        .await;
+                    }
+                });
+            }
 
             // Deferred warmup: wait for the UI to render, then preload the
             // embedding model so the first real embed() call doesn't stall.
@@ -4064,7 +4818,13 @@ pub fn run() {
             btw_query,
             pause_run, resume_run, steer_run, cancel_steer, get_run_state,
             list_directory, search_files,
-            get_config, save_config, switch_model, get_context_usage, compact_session_context, set_mode, get_mode,
+            get_config, save_config, switch_model,
+            list_provider_presets, discover_provider_models, test_provider_connection,
+            resolve_all_model_capabilities, patch_model_settings, set_permission_level,
+            get_permission_governance, update_permission_settings,
+            remove_permission_whitelist, add_permission_blacklist,
+            remove_permission_blacklist, clear_session_permissions,
+            get_context_usage, compact_session_context, set_mode, get_mode,
             create_session, delete_session, rename_session,
             list_session_artifacts, read_session_file,
             get_session_workspace_changes, apply_session_changes_back,
@@ -4079,7 +4839,10 @@ pub fn run() {
             get_reflection_status, trigger_reflection_now, skip_reflection_backlog,
             get_memory_changes, undo_memory_change, resolve_pinned_conflict, list_durable_facts, toggle_fact_pin,
             read_file, read_attachment_data_url, get_skills, invalidate_skills_cache,
-            list_cronjobs, create_cronjob, update_cronjob, delete_cronjob, toggle_cronjob,
+            list_cronjobs, get_cron_dashboard, preview_cron_schedule,
+            create_cronjob, update_cronjob, delete_cronjob, toggle_cronjob,
+            duplicate_cronjob, run_cronjob_now, cancel_cronjob_run, list_cronjob_runs,
+            open_cronjob_chat,
             channel_commands::list_available_tools,
             channel_commands::create_agent, channel_commands::list_agents, channel_commands::get_agent,
             channel_commands::update_agent, channel_commands::delete_agent,
@@ -4132,6 +4895,9 @@ pub fn run() {
                 let run_mgr = state.run_manager.clone();
                 let mcp_mgr = state.mcp_manager.clone();
                 let preview_mgr = state.preview_manager.clone();
+                let cron_eng = state.cron_engine.clone();
+                // 0. Stop the scheduled task engine and cancel any in-flight scheduled runs.
+                cron_eng.shutdown();
                 tauri::async_runtime::block_on(async {
                     // 1. Cancel all runs, kill supervised child process groups
                     //    (shell/script/REPL/subagents), and drop in-flight tool futures.

@@ -20,10 +20,16 @@ impl ApiMode {
     pub fn infer(base_url: &str, model_id: &str) -> Self {
         let url = base_url.to_lowercase();
         let model = model_id.to_lowercase();
-        if url.contains("anthropic.com")
-            || url.contains("api.anthropic")
-            || model.contains("claude")
-        {
+        if url.contains("anthropic.com") || url.contains("api.anthropic") {
+            return Self::AnthropicMessages;
+        }
+        // Known OpenAI-compatible multi-vendor gateways (OpenRouter, NVIDIA NIM,
+        // Volcengine, DashScope, Groq, Together, Fireworks, etc.) translate
+        // downstream Claude / o3 / Gemini models over `/chat/completions`.
+        if crate::provider_catalog::is_openai_compat_aggregator(None, base_url) {
+            return Self::ChatCompletions;
+        }
+        if model.contains("claude") {
             return Self::AnthropicMessages;
         }
         // Explicit opt-in via model id prefix or responses-style endpoints.
@@ -65,6 +71,17 @@ pub struct ProviderModelEntry {
     /// When unset, providers use their default TTL (5m for Anthropic).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_ttl: Option<String>,
+    /// Optional human-readable display label populated by model discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Optional model capability flag: whether this model supports thinking/reasoning.
+    /// Distinct from `thinking_enabled` (the user's active ON/OFF toggle).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_thinking: Option<bool>,
+    /// Optional list of supported reasoning effort levels (e.g. `["low", "medium", "high"]`)
+    /// populated by live model discovery / catalog enrichment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +89,13 @@ pub struct ProviderConfig {
     pub name: String,
     pub base_url: String,
     pub api_key: String,
+    /// Optional built-in preset identifier (`"openai"`, `"anthropic"`, `"nvidia"`, `"custom"`, ...).
+    /// Existing user configs without this field automatically fall back to host-based matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    /// Optional provider-level default wire protocol (can be overridden per model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_mode: Option<ApiMode>,
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
     pub temperature: Option<f64>,
@@ -93,6 +117,8 @@ pub struct ModelConfig {
     pub base_url: String,
     pub api_key: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
     pub temperature: Option<f64>,
@@ -113,6 +139,12 @@ pub struct ModelConfig {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub thinking_enabled: bool,
+    /// Optional capability override: whether this model supports thinking/reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_thinking: Option<bool>,
+    /// Optional capability override: supported effort levels for this model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_levels: Option<Vec<String>>,
     /// Override vision / multimodal support.
     /// `None` → use curated registry match (unknown models default to false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +180,7 @@ impl Default for ModelConfig {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
             model_id: "gpt-4o-mini".to_string(),
+            preset_id: None,
             max_context_tokens: 128000,
             temperature: None,
             max_tokens: None,
@@ -158,6 +191,8 @@ impl Default for ModelConfig {
             fallback_model: None,
             reasoning_effort: None,
             thinking_enabled: false,
+            supports_thinking: None,
+            effort_levels: None,
             supports_images: None,
             api_mode: None,
             prompt_cache_ttl: None,
@@ -517,6 +552,9 @@ impl Config {
                 supports_images: None,
                 api_mode: None,
                 prompt_cache_ttl: None,
+                display_name: None,
+                supports_thinking: None,
+                effort_levels: None,
             },
         );
 
@@ -526,6 +564,8 @@ impl Config {
                 name: "default".to_string(),
                 base_url: base_url.clone(),
                 api_key: api_key.clone(),
+                preset_id: None,
+                api_mode: None,
                 max_context_tokens: 128000,
                 temperature: None,
                 max_tokens: None,
@@ -543,6 +583,7 @@ impl Config {
             base_url,
             api_key: api_key.clone(),
             model_id,
+            preset_id: None,
             max_context_tokens: 128000,
             temperature: None,
             max_tokens: None,
@@ -553,6 +594,8 @@ impl Config {
             fallback_model: None,
             reasoning_effort: None,
             thinking_enabled: false,
+            supports_thinking: None,
+            effort_levels: None,
             supports_images: None,
             api_mode: None,
             prompt_cache_ttl: None,
@@ -616,6 +659,7 @@ impl Config {
                     base_url: provider.base_url.clone(),
                     api_key: provider.api_key.clone(),
                     model_id: entry.model_id.clone(),
+                    preset_id: provider.preset_id.clone(),
                     max_context_tokens: entry
                         .max_context_tokens
                         .unwrap_or(provider.max_context_tokens),
@@ -631,8 +675,10 @@ impl Config {
                     fallback_model: None,
                     reasoning_effort: entry.reasoning_effort.clone(),
                     thinking_enabled: entry.thinking_enabled,
+                    supports_thinking: entry.supports_thinking,
+                    effort_levels: entry.effort_levels.clone(),
                     supports_images: entry.supports_images,
-                    api_mode: entry.api_mode,
+                    api_mode: entry.api_mode.or(provider.api_mode),
                     prompt_cache_ttl: entry.prompt_cache_ttl.clone(),
                 };
                 model_config.auto_detect_max_context_tokens();
@@ -664,6 +710,8 @@ impl Config {
                     name: model.name.clone(),
                     base_url: model.base_url.clone(),
                     api_key: model.api_key.clone(),
+                    preset_id: model.preset_id.clone(),
+                    api_mode: None,
                     max_context_tokens: model.max_context_tokens,
                     temperature: model.temperature,
                     max_tokens: model.max_tokens,
@@ -687,6 +735,9 @@ impl Config {
                     supports_images: model.supports_images,
                     api_mode: model.api_mode,
                     prompt_cache_ttl: model.prompt_cache_ttl.clone(),
+                    display_name: None,
+                    supports_thinking: model.supports_thinking,
+                    effort_levels: model.effort_levels.clone(),
                 },
             );
         }
@@ -715,6 +766,8 @@ impl Config {
                 name: model.name.clone(),
                 base_url: model.base_url.clone(),
                 api_key: model.api_key.clone(),
+                preset_id: model.preset_id.clone(),
+                api_mode: None,
                 max_context_tokens: model.max_context_tokens,
                 temperature: model.temperature,
                 max_tokens: model.max_tokens,
@@ -738,6 +791,9 @@ impl Config {
                 supports_images: model.supports_images,
                 api_mode: model.api_mode,
                 prompt_cache_ttl: model.prompt_cache_ttl.clone(),
+                display_name: None,
+                supports_thinking: model.supports_thinking,
+                effort_levels: model.effort_levels.clone(),
             },
         );
 
@@ -798,6 +854,9 @@ pub fn default_scaffold_config() -> Config {
             supports_images: None,
             api_mode: None,
             prompt_cache_ttl: None,
+            display_name: None,
+            supports_thinking: None,
+            effort_levels: None,
         },
     );
     let mut providers = HashMap::new();
@@ -807,6 +866,8 @@ pub fn default_scaffold_config() -> Config {
             name: "default".to_string(),
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
+            preset_id: None,
+            api_mode: None,
             max_context_tokens: 128000,
             temperature: None,
             max_tokens: None,

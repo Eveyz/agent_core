@@ -117,6 +117,7 @@ fn event_tag(ev: &RunEvent) -> &'static str {
         RunEvent::GoalCleared => "goal_cleared",
         RunEvent::CacheInfo { .. } => "cache_info",
         RunEvent::CacheSummary { .. } => "cache_summary",
+        RunEvent::GenerationMetrics { .. } => "generation_metrics",
     }
 }
 

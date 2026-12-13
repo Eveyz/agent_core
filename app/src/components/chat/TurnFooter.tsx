@@ -5,6 +5,8 @@ import { useTranslation } from 'react-i18next';
 import type { ChatEntry, TurnBlock } from '../../features/chat/chatSlice';
 import { progressiveToolVerbKey } from './turnHelpers';
 import { formatModelDisplay } from '../../utils/formatModel';
+import { formatTokenSpeed } from '../../hooks/useTokenCount';
+import { liveStreamStore } from '../../features/chat/liveStreamStore';
 import type { WebSource } from './webSources';
 import type { MapFeature } from './mapSources';
 
@@ -22,12 +24,14 @@ const WAITING_KEYS = [
 const TurnFooter = memo(function TurnFooter({
   entry,
   model,
+  sessionId,
   sources = [],
   mapFeatures = [],
   showProcessingIndicator = true,
 }: {
   entry: ChatEntry;
   model?: string;
+  sessionId?: string | null;
   sources?: WebSource[];
   mapFeatures?: MapFeature[];
   showProcessingIndicator?: boolean;
@@ -97,22 +101,17 @@ const TurnFooter = memo(function TurnFooter({
 
   const isProcessing = !entry.endTime;
 
-  // Fingerprint of in-flight model output — changes when thinking/text grows.
-  const streamFingerprint = useMemo(() => {
-    if (!isProcessing || !entry.blocks) return '';
-    let thinkingLen = 0;
-    let textLen = 0;
-    let streaming = false;
-    for (const b of entry.blocks) {
-      if (b.type === 'thinking') {
-        thinkingLen += b.text.length;
-        if (b.isStreaming) streaming = true;
-      } else if (b.type === 'assistant') {
-        textLen += b.text.length;
-        if (b.isStreaming) streaming = true;
+  // Track whether any thinking/assistant block is currently streaming (boolean —
+  // avoids O(N) text-length string fingerprinting and 60fps effect churn).
+  const hasStreamActivity = useMemo(() => {
+    if (!isProcessing || !entry.blocks) return false;
+    for (let i = entry.blocks.length - 1; i >= 0; i--) {
+      const b = entry.blocks[i];
+      if ((b.type === 'thinking' || b.type === 'assistant') && b.isStreaming) {
+        return true;
       }
     }
-    return streaming ? `${thinkingLen}:${textLen}` : '';
+    return false;
   }, [entry.blocks, isProcessing]);
 
   const lastActivityRef = useRef(Date.now());
@@ -123,13 +122,10 @@ const TurnFooter = memo(function TurnFooter({
       setIdleMs(0);
       return;
     }
-    if (streamFingerprint) {
+    if (hasStreamActivity) {
       lastActivityRef.current = Date.now();
-      setIdleMs(0);
     }
-  }, [streamFingerprint, isProcessing]);
-
-  const hasStreamActivity = Boolean(streamFingerprint);
+  }, [hasStreamActivity, isProcessing, entry.blocks]);
 
   useEffect(() => {
     if (!isProcessing || !hasStreamActivity) {
@@ -137,22 +133,37 @@ const TurnFooter = memo(function TurnFooter({
       return;
     }
     const id = window.setInterval(() => {
-      setIdleMs(Date.now() - lastActivityRef.current);
+      const liveTs = liveStreamStore.getLastActivityAt(sessionId) ?? 0;
+      const latest = Math.max(lastActivityRef.current, liveTs);
+      const nextIdle = Math.max(0, Date.now() - latest);
+      // Only trigger a re-render when crossing into or rotating inside the idle window.
+      setIdleMs((prev) => (nextIdle < MODEL_IDLE_MS && prev < MODEL_IDLE_MS ? prev : nextIdle));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [isProcessing, hasStreamActivity]);
+  }, [isProcessing, hasStreamActivity, sessionId]);
 
   const statusText = useMemo(() => {
     if (!isProcessing || !entry.blocks) return t('chat.footer.working');
 
-    const preparing = entry.blocks.filter(
-      (b): b is Extract<TurnBlock, { type: 'tool' }> =>
-        b.type === 'tool' && b.phase === 'preparing'
-    );
-    if (preparing.length > 0) {
-      const names = [...new Set(preparing.map((b) => b.name).filter((n) => n && n !== 'tool'))];
-      if (names.length === 1) {
-        const verb = t(`chat.tools.verbs.${progressiveToolVerbKey(names[0])}`);
+    let preparingNames: Set<string> | null = null;
+    let hasPreparing = false;
+    let hasActiveTool = false;
+    for (let i = 0; i < entry.blocks.length; i++) {
+      const b = entry.blocks[i];
+      if (b.type !== 'tool') continue;
+      if (b.phase === 'preparing') {
+        hasPreparing = true;
+        if (b.name && b.name !== 'tool') {
+          (preparingNames ??= new Set()).add(b.name);
+        }
+      } else if (b.active) {
+        hasActiveTool = true;
+      }
+    }
+    if (hasPreparing) {
+      if (preparingNames && preparingNames.size === 1) {
+        const onlyName = preparingNames.values().next().value as string;
+        const verb = t(`chat.tools.verbs.${progressiveToolVerbKey(onlyName)}`);
         // "Editing…" / "Writing…" — same progressive tense as the tool row.
         // Avoid "Generating write_file" which sounds like codegen.
         return t('chat.footer.callingTool', { verb });
@@ -160,15 +171,12 @@ const TurnFooter = memo(function TurnFooter({
       return t('chat.footer.callingTools');
     }
 
-    const hasActiveTool = entry.blocks.some(
-      (b) => b.type === 'tool' && b.active && b.phase !== 'preparing'
-    );
     if (hasActiveTool) {
       return t('chat.footer.working');
     }
 
     // Model still streaming (or mid-stream silence before tool_call).
-    if (streamFingerprint) {
+    if (hasStreamActivity) {
       if (idleMs >= MODEL_IDLE_MS) {
         const idx = Math.floor((idleMs - MODEL_IDLE_MS) / WAITING_ROTATE_MS) % WAITING_KEYS.length;
         return t(WAITING_KEYS[idx]);
@@ -177,12 +185,29 @@ const TurnFooter = memo(function TurnFooter({
     }
 
     return t('chat.footer.working');
-  }, [entry.blocks, isProcessing, streamFingerprint, idleMs, t]);
+  }, [entry.blocks, isProcessing, hasStreamActivity, idleMs, t]);
 
   const modelDisplay = useMemo(
     () => formatModelDisplay(model),
     [model],
   );
+
+  const speedDisplay = useMemo(() => {
+    if (isProcessing || !entry.tokensPerSec || entry.tokensPerSec <= 0) return null;
+    const text = t('chat.stats.speed', {
+      speed: formatTokenSpeed(entry.tokensPerSec),
+      defaultValue: `${formatTokenSpeed(entry.tokensPerSec)} tok/s`,
+    });
+    const tooltip =
+      entry.outputTokens && entry.generationMs
+        ? t('chat.stats.speedDetailsTooltip', {
+            tokens: entry.outputTokens,
+            secs: (entry.generationMs / 1000).toFixed(1),
+            defaultValue: `${entry.outputTokens} output tokens in ${(entry.generationMs / 1000).toFixed(1)}s`,
+          })
+        : undefined;
+    return { text, tooltip };
+  }, [entry.generationMs, entry.outputTokens, entry.tokensPerSec, isProcessing, t]);
 
   if (isProcessing) {
     if (!showProcessingIndicator) return null;
@@ -219,6 +244,11 @@ const TurnFooter = memo(function TurnFooter({
       {modelDisplay && (
         <span className="turn-model-label" title={modelDisplay.tooltip}>
           {modelDisplay.label}
+        </span>
+      )}
+      {speedDisplay && (
+        <span className="turn-speed-label" title={speedDisplay.tooltip}>
+          {speedDisplay.text}
         </span>
       )}
       {hasSources && (

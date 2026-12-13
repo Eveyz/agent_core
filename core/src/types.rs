@@ -206,6 +206,8 @@ pub enum StreamEvent {
         prompt_cache_hit_tokens: Option<u64>,
         prompt_cache_miss_tokens: Option<u64>,
     },
+    /// Provider-reported output / completion token count from an SSE usage chunk.
+    OutputTokens(u64),
 }
 
 /// Cache usage statistics extracted from the API response.
@@ -345,6 +347,12 @@ pub enum AgentEvent {
         tool_input: serde_json::Value,
         danger_level: String,
         explanation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_prefix_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_exact_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risk_flags: Vec<String>,
     },
 
     // ── Permissions ─────────────────────────────────────────────────
@@ -354,6 +362,12 @@ pub enum AgentEvent {
         tool_input: serde_json::Value,
         danger_level: String,
         explanation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_prefix_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_exact_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risk_flags: Vec<String>,
     },
     /// Emitted when an approval oneshot is resolved (Allow/Deny), including
     /// programmatic `resolve_approval` paths that bypass `RunCommand::Approve`.

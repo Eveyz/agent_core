@@ -109,10 +109,9 @@
   z-index: 1;
   overflow-anchor: none;
   overscroll-behavior-y: contain;
-  /* Promote scroller to its own GPU compositing layer so macOS WKWebView
-     tracks 120Hz trackpad momentum without re-rasterizing background layers. */
+  /* Hint compositor scroll tracking without forcing an oversized full-height
+     GPU backing-store layer via `translateZ(0)`. */
   will-change: scroll-position;
-  transform: translateZ(0);
 }
 
 /* Overlay so the spinner does not change scrollHeight while loading older prompts. */
@@ -178,6 +177,13 @@
 /* Layout & style containment on mounted chat entries so streaming updates stay isolated */
 .lazy-entry-mounted {
   contain: layout style;
+}
+
+/* Applied ONLY to older non-pinned entries so off-screen items inside the
+   IntersectionObserver preload buffer skip layout & paint without jumping scrollbars. */
+.lazy-entry-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto var(--entry-intrinsic-height, 180px);
 }
 
 /* Messages */
@@ -294,6 +300,12 @@
   transition: opacity var(--transition-base);
 }
 
+@starting-style {
+  .turn-footer {
+    opacity: 0;
+  }
+}
+
 .agent-turn:hover .turn-footer,
 .turn-footer:focus-within {
   opacity: 1;
@@ -313,6 +325,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   user-select: text;
+}
+
+.turn-speed-label {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  opacity: 0.85;
 }
 
 .turn-sources-chip {
@@ -749,6 +770,10 @@
   font-family: var(--font-prose);
 }
 
+.thinking-paragraph + .thinking-paragraph {
+  margin-top: 0.75em;
+}
+
 /* ── Compact Step Row System ── */
 .step-block {
   display: flex;
@@ -791,7 +816,9 @@
 }
 
 .step-row-active .step-icon-thinking {
-  animation: pulse 1.5s infinite ease-in-out;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: pulse 1.5s infinite ease-in-out;
+  }
 }
 
 .step-label {
@@ -802,14 +829,116 @@
   text-overflow: ellipsis;
 }
 
-.step-chevron {
+.step-chevron,
+.disclosure-chevron {
   flex-shrink: 0;
+  transform: rotate(0deg);
+}
+
+.step-chevron {
   opacity: 0.5;
   transition: opacity var(--transition-fast);
 }
 
+.step-chevron.is-open,
+.disclosure-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .step-chevron {
+    transition:
+      opacity var(--transition-fast),
+      transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .disclosure-chevron {
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
 .step-row:hover .step-chevron {
   opacity: 1;
+}
+
+/* Smooth lazy-mounted disclosure expand/collapse (WKWebView/Safari + Chromium + Firefox).
+   Uses grid-template-rows 0fr <-> 1fr (intrinsic height animation without JS scrollHeight reads)
+   with minmax(0, 1fr) to prevent wide <pre>/code blocks from blowing out the track width. */
+.collapsible-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 0fr;
+  opacity: 0;
+  /* Keep layout containment constant across states to avoid outward-margin jitter */
+  contain: layout;
+}
+
+.collapsible-panel[data-state="open"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.collapsible-panel[data-state="closing"] {
+  pointer-events: none;
+}
+
+.collapsible-panel-inner {
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  transform: translateY(-4px);
+}
+
+.collapsible-panel[data-state="open"] > .collapsible-panel-inner {
+  transform: translateY(0);
+}
+
+@starting-style {
+  .collapsible-panel[data-state="open"][data-animate-enter="true"] {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+
+  .collapsible-panel[data-state="open"][data-animate-enter="true"] > .collapsible-panel-inner {
+    transform: translateY(-4px);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .collapsible-panel {
+    transition:
+      grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 170ms ease-out;
+  }
+
+  .collapsible-panel[data-state="closing"] {
+    transition:
+      grid-template-rows 180ms cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 130ms ease-in;
+  }
+
+  .collapsible-panel-inner {
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .collapsible-panel[data-state="closing"] > .collapsible-panel-inner {
+    transition: transform 180ms cubic-bezier(0.4, 0, 0.2, 1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapsible-panel,
+  .collapsible-panel-inner,
+  .step-chevron,
+  .disclosure-chevron {
+    transition: none !important;
+  }
+}
+
+.turn-steps-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .step-body {
@@ -1048,11 +1177,11 @@
   line-height: 1.55;
 }
 
-/* Animations */
+/* Animations — compositor-only properties (`opacity` & `transform`) to avoid
+   60/120fps main-thread repaints during streaming, opting in under reduced motion. */
 @keyframes pulse {
-  0% { opacity: 0.6; color: var(--text-secondary); }
-  50% { opacity: 1; color: var(--accent); }
-  100% { opacity: 0.6; color: var(--text-secondary); }
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
 }
 
 @keyframes spin {
@@ -1061,7 +1190,10 @@
 }
 
 .processing-pulse {
-  animation: pulse 1.5s infinite ease-in-out;
+  color: var(--accent);
+  @media (prefers-reduced-motion: no-preference) {
+    animation: pulse 1.5s infinite ease-in-out;
+  }
 }
 
 .working-indicator {
@@ -1070,13 +1202,18 @@
   gap: 6px;
   color: var(--accent);
   font-size: 13px;
-  animation: pulse 2s infinite;
   margin-top: 8px;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: pulse 2s infinite;
+  }
 }
 
 .working-spinner {
   display: inline-block;
-  animation: spin 2s linear infinite;
+  will-change: transform;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: spin 2s linear infinite;
+  }
 }
 
 .loader-spinner {
@@ -1085,11 +1222,16 @@
   border: 2px solid var(--border-color, #333);
   border-top-color: var(--accent, #6366f1);
   border-radius: 50%;
-  animation: spin 0.8s linear infinite;
+  will-change: transform;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: spin 0.8s linear infinite;
+  }
 }
 
 .thinking-pulse {
-  animation: pulse 1.5s infinite ease-in-out;
+  @media (prefers-reduced-motion: no-preference) {
+    animation: pulse 1.5s infinite ease-in-out;
+  }
 }
 
 /* Tool Execution */
@@ -1288,7 +1430,12 @@
   margin: 0 0 13px 0;
   text-wrap: pretty;
 }
-.assistant-msg p:last-child {
+/* Only strip trailing margin on the genuine last block of the message (not every
+   per-block wrapper div rendered by BlockMarkdownContent), plus tight inner containers. */
+.assistant-msg > :last-child > :is(p, ul, ol, blockquote):last-child,
+.assistant-msg > :is(p, ul, ol, blockquote):last-child,
+.assistant-msg li > p:last-child,
+.assistant-msg blockquote > p:last-child {
   margin-bottom: 0;
 }
 
@@ -1301,22 +1448,90 @@
   font-family: var(--font-display);
   font-weight: var(--prose-heading-weight, 500);
   letter-spacing: var(--prose-heading-tracking, -0.02em);
-  line-height: 1.3;
-  margin: 22px 0 10px 0;
+  line-height: 1.32;
+  margin: 24px 0 10px 0;
   color: var(--text-primary);
   font-optical-sizing: auto;
   text-wrap: balance;
 }
-.assistant-msg h1 { font-size: 1.48em; }
-.assistant-msg h2 { font-size: 1.28em; }
-.assistant-msg h3 { font-size: 1.12em; }
+.assistant-msg h1 { font-size: 1.48em; margin-top: 28px; }
+.assistant-msg h2 { font-size: 1.28em; margin-top: 26px; }
+.assistant-msg h3 { font-size: 1.12em; margin-top: 22px; margin-bottom: 8px; }
 .assistant-msg h4,
 .assistant-msg h5,
-.assistant-msg h6 { font-size: 1em; }
-.assistant-msg h1:first-child,
-.assistant-msg h2:first-child,
-.assistant-msg h3:first-child {
+.assistant-msg h6 { font-size: 1em; margin-top: 18px; margin-bottom: 6px; }
+
+/* Only strip top margin when a heading is genuinely the VERY FIRST block of the
+   entire message — NOT every heading inside a per-block wrapper div! */
+.assistant-msg > :first-child > :is(h1, h2, h3, h4, h5, h6):first-child,
+.assistant-msg > :is(h1, h2, h3, h4, h5, h6):first-child {
   margin-top: 0;
+}
+
+/* Silky Claude-style entry animations (compositor-only opacity + translate via @starting-style).
+   Scoped strictly to live newly-sent messages and newly-born streaming blocks so history &
+   scroll remounts remain instantaneous with zero replay flicker. */
+.message-enter {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@starting-style {
+  .message-enter {
+    opacity: 0;
+    translate: 0 10px;
+  }
+}
+
+.turn-enter {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 240ms cubic-bezier(0.22, 1, 0.36, 1) 45ms,
+    translate 260ms cubic-bezier(0.22, 1, 0.36, 1) 45ms;
+}
+
+@starting-style {
+  .turn-enter {
+    opacity: 0;
+    translate: 0 6px;
+  }
+}
+
+.md-block-reveal {
+  opacity: 1;
+  translate: 0 0;
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    translate 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@starting-style {
+  .md-block-reveal {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-enter,
+  .turn-enter,
+  .md-block-reveal {
+    translate: none;
+    transition-duration: 0.08s;
+    transition-delay: 0s;
+  }
+
+  @starting-style {
+    .message-enter,
+    .turn-enter,
+    .md-block-reveal {
+      translate: none;
+    }
+  }
 }
 
 .assistant-msg strong {
@@ -1501,7 +1716,7 @@
 
 /* Markdown Table — quiet ink frame */
 .assistant-msg .md-table-wrap {
-  margin: 14px 0;
+  margin: 14px 0 16px 0;
   overflow-x: auto;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
@@ -1741,4 +1956,598 @@
 .steer-cancel-btn:hover {
   color: var(--danger, #f44336);
   background: rgba(244, 67, 54, 0.1);
+}
+
+/* ── Unified Permission Approval Card (Phase 4 UI Overhaul) ────────── */
+.danger-badge.danger-readonly {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.perm-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.perm-approval-card.perm-tone-destructive {
+  border-color: var(--danger) !important;
+  box-shadow: 0 12px 32px rgba(224, 82, 82, 0.22);
+}
+
+.perm-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.perm-header-left,
+.perm-header-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.perm-header-left .approval-title {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.perm-danger-icon {
+  color: var(--danger);
+  flex-shrink: 0;
+}
+
+.perm-tool-name {
+  color: var(--accent);
+  font-weight: 600;
+  font-family: var(--font-mono);
+}
+
+.perm-subagent-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--overlay-0_05);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+}
+
+.perm-queue-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--overlay-0_04);
+  border: 1px solid var(--border-color);
+}
+
+.perm-queue-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+}
+
+.perm-queue-btn:hover {
+  background: var(--overlay-0_08);
+  color: var(--text-primary);
+}
+
+.perm-queue-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  padding: 0 4px;
+}
+
+.perm-risk-flags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.perm-risk-chip {
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--warning-bg);
+  color: var(--warning);
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, transparent);
+}
+
+.perm-risk-chip.perm-risk-destructive,
+.perm-risk-chip.perm-risk-dynamic-eval,
+.perm-risk-chip.perm-risk-substitution {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.perm-preview {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg-app);
+}
+
+.perm-preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--overlay-0_04);
+  border-bottom: 1px solid var(--border-color);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.perm-preview-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.perm-filepath {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.perm-subtle-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--overlay-0_06);
+  color: var(--text-secondary);
+}
+
+.perm-mcp-server {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.perm-http-method {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.perm-url-text {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.perm-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.perm-copy-btn:hover {
+  background: var(--overlay-0_06);
+  color: var(--text-primary);
+}
+
+.perm-terminal-code,
+.perm-code-block {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  overflow-x: auto;
+  max-height: 180px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.perm-terminal-prompt {
+  color: var(--success);
+  user-select: none;
+}
+
+.perm-diff-stats {
+  display: inline-flex;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.perm-stat-del {
+  color: var(--danger);
+}
+
+.perm-stat-add {
+  color: var(--success);
+}
+
+.perm-diff-body {
+  max-height: 190px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+}
+
+.perm-diff-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.perm-diff-del {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--text-primary);
+}
+
+.perm-diff-del .perm-diff-gutter {
+  color: var(--danger);
+}
+
+.perm-diff-add {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--text-primary);
+}
+
+.perm-diff-add .perm-diff-gutter {
+  color: var(--success);
+}
+
+.perm-diff-gutter {
+  flex-shrink: 0;
+  width: 10px;
+  user-select: none;
+  font-weight: 600;
+}
+
+.perm-diff-more {
+  padding: 4px 10px;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  background: var(--overlay-0_03);
+}
+
+.perm-kv-list {
+  margin: 0;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.perm-kv-row {
+  display: grid;
+  grid-template-columns: minmax(76px, auto) 1fr;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.perm-kv-row dt {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.perm-kv-row dd {
+  margin: 0;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.perm-raw-details {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.perm-raw-details summary {
+  cursor: pointer;
+  user-select: none;
+  width: fit-content;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+}
+
+.perm-raw-details summary:hover {
+  color: var(--text-primary);
+}
+
+.perm-raw-details pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  max-height: 150px;
+  overflow: auto;
+  color: var(--text-secondary);
+}
+
+.perm-rule-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--overlay-0_03);
+  border: 1px dashed var(--border-color);
+  font-size: 11.5px;
+}
+
+.perm-rule-label {
+  color: var(--text-secondary);
+}
+
+.perm-rule-code {
+  font-family: var(--font-mono);
+  color: var(--accent);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.perm-rule-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-color);
+  overflow: hidden;
+}
+
+.perm-rule-pill {
+  padding: 2px 8px;
+  min-height: 24px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.perm-rule-pill.active {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.perm-feedback-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.perm-feedback-input {
+  flex: 1;
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-size: 12.5px;
+}
+
+.perm-feedback-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.perm-icon-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.perm-icon-ghost:hover {
+  background: var(--overlay-0_06);
+  color: var(--text-primary);
+}
+
+.perm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between !important;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.perm-actions-left,
+.perm-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.perm-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+}
+
+.perm-actions button:focus-visible,
+.perm-queue-btn:focus-visible,
+.perm-rule-pill:focus-visible,
+.perm-copy-btn:focus-visible,
+.perm-raw-details summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.perm-btn-subtle {
+  background: transparent !important;
+  color: var(--text-secondary) !important;
+  border: 1px solid transparent !important;
+  padding: 6px 10px !important;
+}
+
+.perm-btn-subtle:hover {
+  background: var(--overlay-0_05) !important;
+  color: var(--text-primary) !important;
+}
+
+.perm-btn-secondary {
+  background: var(--overlay-0_05) !important;
+  color: var(--text-primary) !important;
+  border: 1px solid var(--border-color) !important;
+}
+
+.perm-btn-secondary:hover {
+  background: var(--overlay-0_08) !important;
+  border-color: var(--text-dim) !important;
+}
+
+.perm-split-group {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+}
+
+.perm-split-main {
+  border-top-right-radius: 0 !important;
+  border-bottom-right-radius: 0 !important;
+  border-right: none !important;
+}
+
+.perm-split-caret {
+  border-top-left-radius: 0 !important;
+  border-bottom-left-radius: 0 !important;
+  padding: 6px 8px !important;
+}
+
+.perm-scope-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  min-width: 245px;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  background: var(--bg-input);
+  border: 1px solid var(--border-color);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.perm-scope-item {
+  display: flex !important;
+  flex-direction: column;
+  align-items: flex-start !important;
+  gap: 2px !important;
+  width: 100%;
+  padding: 7px 10px !important;
+  border-radius: var(--radius-sm) !important;
+  border: none !important;
+  background: transparent !important;
+  color: var(--text-primary) !important;
+  text-align: left;
+  cursor: pointer;
+}
+
+.perm-scope-item:hover,
+.perm-scope-item:focus-visible {
+  background: var(--overlay-0_06) !important;
+}
+
+.perm-scope-item-title {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.perm-scope-item-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.perm-scope-item-danger .perm-scope-item-title {
+  color: var(--danger);
+}
+
+.perm-scope-sep {
+  border: none;
+  border-top: 1px solid var(--border-color);
+  margin: 4px 2px;
+}
+
+.btn-allow-destructive {
+  background: var(--danger) !important;
+  color: #fff !important;
+}
+
+.perm-kbd {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--overlay-0_08);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+}
+
+.perm-kbd-accent {
+  background: rgba(255, 255, 255, 0.2);
+  color: inherit;
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .approval-overlay-container {
+    animation: none;
+  }
 }

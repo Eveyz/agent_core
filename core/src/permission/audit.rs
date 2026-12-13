@@ -1,41 +1,50 @@
-//! Audit log — records every permission decision for later review.
+//! Non-blocking permission audit log with background batch writer and O(1) rotation.
 //!
-//! Format: JSONL (one JSON object per line), append-only.
-//! Configurable max entries; oldest entries are trimmed when limit is reached.
+//! Hot-path `record()` enqueues onto a bounded `sync_channel` (~80ns, zero file I/O
+//! or disk flush on the caller's thread). A dedicated background writer batches
+//! serialization & flushes periodically (and immediately on `Deny`/`Ask`/`flush`/`Drop`).
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use parking_lot::Mutex;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use super::types::{ApprovalLevel, AuditEntry, DangerLevel, RuleSource};
 
-struct AuditState {
-    writer: Option<BufWriter<File>>,
-    entry_count: usize,
+const AUDIT_CHANNEL_CAPACITY: usize = 4096;
+const AUDIT_BATCH_SIZE: usize = 64;
+const AUDIT_FLUSH_INTERVAL: Duration = Duration::from_millis(150);
+
+enum AuditMsg {
+    Entry(AuditEntry),
+    Flush(mpsc::SyncSender<()>),
+    Shutdown,
 }
 
-/// Manages the permission audit log with O(1) append and O(1) rotation.
+/// Manages the permission audit log with non-blocking O(1) enqueue and O(1) rotation.
 pub struct AuditLog {
     path: PathBuf,
     max_entries: usize,
-    state: Mutex<AuditState>,
+    tx: Option<SyncSender<AuditMsg>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl AuditLog {
-    /// Create a new audit log that writes to the given file path.
-    /// Creates parent directories if needed and initializes line count once
-    /// if the log file already exists.
+    /// Create a new audit log writing asynchronously to `path`.
     pub fn new(path: &str, max_entries: usize) -> Result<Self> {
         let path = expand_tilde(path);
         let pb = PathBuf::from(&path);
-        if let Some(parent) = pb.parent() {
+        if let Some(parent) = pb.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create audit log directory: {:?}", parent))?;
         }
-        let entry_count = if pb.exists() {
+        let initial_count = if pb.exists() {
             let file = File::open(&pb)
                 .with_context(|| format!("failed to open existing audit log: {:?}", pb))?;
             BufReader::new(file)
@@ -46,14 +55,26 @@ impl AuditLog {
         } else {
             0
         };
+
+        let (tx, rx) = mpsc::sync_channel::<AuditMsg>(AUDIT_CHANNEL_CAPACITY);
+        let worker_path = pb.clone();
+        let worker = std::thread::Builder::new()
+            .name("agverse-audit-writer".to_string())
+            .spawn(move || {
+                audit_writer_loop(worker_path, max_entries, initial_count, rx);
+            })
+            .context("failed to spawn audit log writer thread")?;
+
         Ok(Self {
             path: pb,
             max_entries,
-            state: Mutex::new(AuditState {
-                writer: None,
-                entry_count,
-            }),
+            tx: Some(tx),
+            worker: Some(worker),
         })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn backup_path(path: &Path) -> PathBuf {
@@ -62,7 +83,8 @@ impl AuditLog {
         PathBuf::from(os)
     }
 
-    /// Record a permission decision.
+    /// Record a permission decision without blocking the caller on disk I/O.
+    #[inline]
     pub fn record(
         &self,
         tool_name: &str,
@@ -73,36 +95,38 @@ impl AuditLog {
         danger_level: DangerLevel,
         reason: Option<&str>,
     ) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
         let entry = AuditEntry {
             timestamp: Utc::now(),
             tool_name: tool_name.to_string(),
             tool_input: truncate(tool_input, 500),
-            decision: decision.clone(),
-            source: source.clone(),
+            decision: *decision,
+            source: *source,
             matched_rule: matched_rule.to_string(),
             danger_level,
-            reason: reason.map(|s| s.to_string()),
+            reason: reason.map(str::to_string),
         };
+        // Non-blocking enqueue so a saturated disk can never stall tool execution.
+        if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(AuditMsg::Entry(entry)) {
+            tracing::warn!("audit log queue full; dropping audit entry");
+        }
+    }
 
-        let line = match serde_json::to_string(&entry) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "failed to serialize audit entry");
-                return;
+    /// Synchronously wait until all previously recorded entries have been flushed to disk.
+    pub fn flush(&self) {
+        if let Some(ref tx) = self.tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(AuditMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(Duration::from_secs(5));
             }
-        };
-
-        if let Err(e) = self.append_line(&line) {
-            tracing::error!(error = %e, "failed to write audit entry");
         }
     }
 
     /// Read all retained audit entries (up to `max_entries` from `.1` + active log).
     pub fn read_all(&self) -> Result<Vec<AuditEntry>> {
-        let mut state = self.state.lock();
-        if let Some(ref mut writer) = state.writer {
-            let _ = writer.flush();
-        }
+        self.flush();
 
         let mut entries = Vec::new();
         let backup = Self::backup_path(&self.path);
@@ -118,6 +142,16 @@ impl AuditLog {
             entries.drain(..excess);
         }
         Ok(entries)
+    }
+
+    /// Read the most recent `limit` audit entries (newest last).
+    pub fn read_recent(&self, limit: usize) -> Result<Vec<AuditEntry>> {
+        let mut all = self.read_all()?;
+        if limit > 0 && all.len() > limit {
+            let drain_end = all.len() - limit;
+            all.drain(..drain_end);
+        }
+        Ok(all)
     }
 
     fn read_entries_from(path: &Path, out: &mut Vec<AuditEntry>) -> Result<()> {
@@ -155,49 +189,144 @@ impl AuditLog {
             asked,
         })
     }
-
-    fn append_line(&self, line: &str) -> Result<()> {
-        let mut state = self.state.lock();
-
-        if self.max_entries > 0 && state.entry_count >= self.max_entries {
-            if let Some(mut writer) = state.writer.take() {
-                let _ = writer.flush();
-            }
-            if self.path.exists() {
-                let backup = Self::backup_path(&self.path);
-                std::fs::rename(&self.path, &backup)
-                    .with_context(|| format!("failed to rotate audit log: {:?}", self.path))?;
-            }
-            state.entry_count = 0;
-        }
-
-        if state.writer.is_none() {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-                .with_context(|| format!("failed to open audit log: {:?}", self.path))?;
-            state.writer = Some(BufWriter::new(file));
-        }
-
-        let writer = state.writer.as_mut().expect("writer initialized above");
-        writeln!(writer, "{line}")?;
-        writer.flush()?;
-        state.entry_count += 1;
-        Ok(())
-    }
 }
 
 impl Drop for AuditLog {
     fn drop(&mut self) {
-        if let Some(ref mut writer) = self.state.get_mut().writer {
-            let _ = writer.flush();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(AuditMsg::Shutdown);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
 
+struct WriterHandle {
+    path: PathBuf,
+    max_entries: usize,
+    writer: Option<BufWriter<File>>,
+    entry_count: usize,
+    dirty_since_flush: usize,
+}
+
+impl WriterHandle {
+    fn write_entry(&mut self, entry: &AuditEntry) {
+        let line = match serde_json::to_string(entry) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to serialize audit entry");
+                return;
+            }
+        };
+
+        if self.max_entries > 0 && self.entry_count >= self.max_entries {
+            if let Some(mut w) = self.writer.take() {
+                let _ = w.flush();
+            }
+            if self.path.exists() {
+                let backup = AuditLog::backup_path(&self.path);
+                if let Err(e) = std::fs::rename(&self.path, &backup) {
+                    tracing::error!(error = %e, "failed to rotate audit log");
+                }
+            }
+            self.entry_count = 0;
+            self.dirty_since_flush = 0;
+        }
+
+        if self.writer.is_none() {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)
+            {
+                Ok(file) => self.writer = Some(BufWriter::with_capacity(16 * 1024, file)),
+                Err(e) => {
+                    tracing::error!(error = %e, "failed to open audit log");
+                    return;
+                }
+            }
+        }
+
+        if let Some(ref mut w) = self.writer {
+            if let Err(e) = writeln!(w, "{line}") {
+                tracing::error!(error = %e, "failed to write audit entry");
+                return;
+            }
+            self.entry_count += 1;
+            self.dirty_since_flush += 1;
+            // Flush immediately on high-signal decisions (Deny/Ask) or full batch.
+            if self.dirty_since_flush >= AUDIT_BATCH_SIZE
+                || matches!(entry.decision, ApprovalLevel::Deny | ApprovalLevel::Ask)
+            {
+                let _ = w.flush();
+                self.dirty_since_flush = 0;
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.dirty_since_flush > 0
+            && let Some(ref mut w) = self.writer
+        {
+            let _ = w.flush();
+            self.dirty_since_flush = 0;
+        }
+    }
+}
+
+fn audit_writer_loop(
+    path: PathBuf,
+    max_entries: usize,
+    initial_count: usize,
+    rx: mpsc::Receiver<AuditMsg>,
+) {
+    let mut handle = WriterHandle {
+        path,
+        max_entries,
+        writer: None,
+        entry_count: initial_count,
+        dirty_since_flush: 0,
+    };
+
+    loop {
+        let msg = if handle.dirty_since_flush > 0 {
+            match rx.recv_timeout(AUDIT_FLUSH_INTERVAL) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Timeout) => {
+                    handle.flush();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            }
+        };
+
+        match msg {
+            AuditMsg::Entry(entry) => handle.write_entry(&entry),
+            AuditMsg::Flush(ack) => {
+                handle.flush();
+                let _ = ack.send(());
+            }
+            AuditMsg::Shutdown => {
+                // Drain any remaining queued entries before exiting.
+                while let Ok(AuditMsg::Entry(entry)) = rx.try_recv() {
+                    handle.write_entry(&entry);
+                }
+                handle.flush();
+                break;
+            }
+        }
+    }
+    handle.flush();
+}
+
 /// Summary statistics for the audit log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AuditStats {
     pub total: usize,
     pub allowed: usize,
@@ -261,33 +390,9 @@ mod tests {
         let log_path = dir.path().join("audit.jsonl");
         let log = AuditLog::new(log_path.to_str().unwrap(), 100).unwrap();
 
-        log.record(
-            "read_file",
-            "{}",
-            &ApprovalLevel::Allow,
-            &RuleSource::Builtin,
-            "",
-            DangerLevel::ReadOnly,
-            None,
-        );
-        log.record(
-            "shell",
-            "{}",
-            &ApprovalLevel::Deny,
-            &RuleSource::Builtin,
-            "",
-            DangerLevel::System,
-            None,
-        );
-        log.record(
-            "write_file",
-            "{}",
-            &ApprovalLevel::Ask,
-            &RuleSource::Builtin,
-            "",
-            DangerLevel::ReadWrite,
-            None,
-        );
+        log.record("read_file", "{}", &ApprovalLevel::Allow, &RuleSource::Builtin, "", DangerLevel::ReadOnly, None);
+        log.record("shell", "{}", &ApprovalLevel::Deny, &RuleSource::Builtin, "", DangerLevel::System, None);
+        log.record("write_file", "{}", &ApprovalLevel::Ask, &RuleSource::Builtin, "", DangerLevel::ReadWrite, None);
 
         let stats = log.stats().unwrap();
         assert_eq!(stats.total, 3);
@@ -314,19 +419,11 @@ mod tests {
                 None,
             );
         }
+        log.flush();
 
         assert!(backup_path.exists());
-        assert_eq!(
-            std::fs::read_to_string(&backup_path)
-                .unwrap()
-                .lines()
-                .count(),
-            5
-        );
-        assert_eq!(
-            std::fs::read_to_string(&log_path).unwrap().lines().count(),
-            2
-        );
+        assert_eq!(std::fs::read_to_string(&backup_path).unwrap().lines().count(), 5);
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 2);
 
         let entries = log.read_all().unwrap();
         assert_eq!(entries.len(), 5);
@@ -342,7 +439,6 @@ mod tests {
             ]
         );
 
-        // Second rollover overwrites `.1` cleanly.
         for i in 7..12 {
             log.record(
                 "shell",
@@ -368,7 +464,6 @@ mod tests {
             ]
         );
 
-        // Reopening existing log picks up current entry count (2) and rotates at 5.
         drop(log);
         let reopened = AuditLog::new(log_path.to_str().unwrap(), 5).unwrap();
         for i in 12..15 {
@@ -382,11 +477,8 @@ mod tests {
                 None,
             );
         }
-        // Still 5 entries in active file; hasn't rotated a third time yet.
-        assert_eq!(
-            std::fs::read_to_string(&log_path).unwrap().lines().count(),
-            5
-        );
+        reopened.flush();
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 5);
         reopened.record(
             "shell",
             r#"{"i":15}"#,
@@ -396,10 +488,8 @@ mod tests {
             DangerLevel::ReadOnly,
             None,
         );
-        assert_eq!(
-            std::fs::read_to_string(&log_path).unwrap().lines().count(),
-            1
-        );
+        reopened.flush();
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 1);
         let entries = reopened.read_all().unwrap();
         let inputs: Vec<&str> = entries.iter().map(|e| e.tool_input.as_str()).collect();
         assert_eq!(

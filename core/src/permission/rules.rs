@@ -1,13 +1,19 @@
 //! Built-in permission rules with danger-level annotations.
 //!
 //! These provide the default security posture. Users can override
-//! individual rules via config.toml [permissions.rules].
+//! individual rules via config.toml `[[permissions.rules]]`.
+//!
+//! Security notes:
+//! - Unknown tools & MCP tools are NEVER matched by built-in allow rules and
+//!   fail-closed to `DangerLevel::System` → `Ask`.
+//! - `sed`, `awk`, `env`, and `printenv` are deliberately excluded from
+//!   built-in read-only shell auto-allow (file-write / RCE / secret-leak risk).
 
 use super::types::{ApprovalLevel, DangerLevel, ToolPermissionPattern};
 use std::sync::{Arc, OnceLock};
 
 /// Shared immutable process-wide default rules so subagent/run spawns avoid
-/// re-allocating 20+ rule structs and 45+ command strings on every construction.
+/// re-allocating rule structs on every construction.
 pub fn shared_default_rules() -> Arc<[(ToolPermissionPattern, DangerLevel, ApprovalLevel)]> {
     static RULES: OnceLock<Arc<[(ToolPermissionPattern, DangerLevel, ApprovalLevel)]>> =
         OnceLock::new();
@@ -44,7 +50,7 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
             DangerLevel::ReadWrite,
             ApprovalLevel::Ask,
         ),
-        // ── Network (read-only fetch — safe to auto-approve) ─────────
+        // ── Network (SSRF-guarded read-only fetch & search) ──────────
         (
             ToolPermissionPattern::simple("webfetch"),
             DangerLevel::Network,
@@ -56,53 +62,46 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
             ApprovalLevel::Allow,
         ),
         // ── Shell commands ───────────────────────────────────────────
-        // Read-only shell commands (safe to auto-approve)
+        // Audited read-only shell commands (must also pass AST `is_readonly`
+        // so metachars, `$VAR`, sensitive paths, and unsafe flags are blocked).
         (
             ToolPermissionPattern::simple("shell")
                 .with_commands(vec![
-                    "ls ".to_string(),
                     "ls".to_string(),
-                    "find ".to_string(),
                     "find".to_string(),
-                    "wc ".to_string(),
                     "wc".to_string(),
-                    "cat ".to_string(),
                     "cat".to_string(),
-                    "grep ".to_string(),
                     "grep".to_string(),
-                    "rg ".to_string(),
                     "rg".to_string(),
-                    "ag ".to_string(),
                     "ag".to_string(),
-                    "jq ".to_string(),
                     "jq".to_string(),
-                    "head ".to_string(),
                     "head".to_string(),
-                    "tail ".to_string(),
                     "tail".to_string(),
-                    "awk ".to_string(),
-                    "sed -n ".to_string(), // -n is safe, -i is destructive
-                    "file ".to_string(),
                     "file".to_string(),
-                    "tree ".to_string(),
                     "tree".to_string(),
-                    "bat ".to_string(),
                     "bat".to_string(),
-                    "stat ".to_string(),
                     "stat".to_string(),
-                    "du ".to_string(),
                     "du".to_string(),
-                    "df ".to_string(),
                     "df".to_string(),
-                    // PowerShell read-only prefixes (Windows)
+                    "pwd".to_string(),
+                    "diff".to_string(),
+                    "cmp".to_string(),
+                    "which".to_string(),
+                    "uname".to_string(),
+                    "date".to_string(),
+                    "git status".to_string(),
+                    "git diff".to_string(),
+                    "git log".to_string(),
+                    "git show".to_string(),
+                    "git branch".to_string(),
+                    "git rev-parse".to_string(),
+                    // PowerShell read-only cmdlets (Windows)
                     "Get-ChildItem".to_string(),
                     "gci".to_string(),
                     "dir".to_string(),
                     "Get-Content".to_string(),
                     "gc".to_string(),
-                    "cat".to_string(),
                     "Get-Location".to_string(),
-                    "pwd".to_string(),
                     "Select-String".to_string(),
                     "Test-Path".to_string(),
                     "Get-Item".to_string(),
@@ -114,10 +113,6 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
             DangerLevel::ReadOnly,
             ApprovalLevel::Allow,
         ),
-        // Destructive shell commands are denied programmatically in
-        // `PermissionPolicy::check` via `is_destructive_command` (which is
-        // robust to whitespace/`$IFS` evasion and covers `doas`, `pkexec`,
-        // `chmod 0777`, …). See `core/src/permission/mod.rs`.
         // Catch-all shell commands: ask
         (
             ToolPermissionPattern::simple("shell"),
@@ -151,8 +146,6 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
             DangerLevel::ReadOnly,
             ApprovalLevel::Allow,
         ),
-        // conversation_search / conversation_search_date don't match
-        // the *_memory_* glob above — add explicit Allow rules.
         (
             ToolPermissionPattern::simple("conversation_search"),
             DangerLevel::ReadOnly,
@@ -164,7 +157,6 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
             ApprovalLevel::Allow,
         ),
         // ── Per-agent self-awareness & personal notebook tools ────────
-        // Strictly scoped to this agent's own activity history and `memory.md`.
         (
             ToolPermissionPattern::simple("get_my_history"),
             DangerLevel::ReadOnly,
@@ -203,6 +195,22 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
             DangerLevel::ReadOnly,
             ApprovalLevel::Allow,
         ),
+        // ── Subagent delegation (inherits parent policy ceiling) ─────
+        (
+            ToolPermissionPattern::simple("subagent"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
+        (
+            ToolPermissionPattern::simple("subagents"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
+        (
+            ToolPermissionPattern::simple("subagent_transcript"),
+            DangerLevel::ReadOnly,
+            ApprovalLevel::Allow,
+        ),
         // ── Todo / Task / Skill (safe metadata ops) ──────────────────
         (
             ToolPermissionPattern::simple("todo_write"),
@@ -217,11 +225,6 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
         (
             ToolPermissionPattern::simple("todo_update"),
             DangerLevel::ReadWrite,
-            ApprovalLevel::Allow,
-        ),
-        (
-            ToolPermissionPattern::simple("subagent_transcript"),
-            DangerLevel::ReadOnly,
             ApprovalLevel::Allow,
         ),
         (
@@ -248,7 +251,6 @@ pub fn default_rules_with_danger() -> Vec<(ToolPermissionPattern, DangerLevel, A
 }
 
 /// Legacy function — returns old-style `PermissionRule` list for backward compat.
-/// Prefer `default_rules_with_danger()` for new code.
 pub fn default_rules() -> Vec<super::PermissionRule> {
     vec![
         super::PermissionRule {
@@ -396,10 +398,8 @@ mod tests {
     #[test]
     fn test_default_rules_have_expected_coverage() {
         let rules = default_rules_with_danger();
-        // Should have at least 10 built-in rules
         assert!(rules.len() >= 10);
 
-        // read_file should be ReadOnly + Allow
         let read_file = rules
             .iter()
             .find(|(p, _, _)| p.tool_pattern == "read_file")
@@ -407,7 +407,6 @@ mod tests {
         assert_eq!(read_file.1, DangerLevel::ReadOnly);
         assert_eq!(read_file.2, ApprovalLevel::Allow);
 
-        // edit should be ReadWrite + Ask
         let edit_rule = rules
             .iter()
             .find(|(p, _, _)| p.tool_pattern == "edit")
@@ -418,13 +417,7 @@ mod tests {
 
     #[test]
     fn test_shell_defaults_to_ask() {
-        // Two built-in shell rules now exist: a readonly-command whitelist
-        // (ReadOnly/Allow) and a System→Ask catch-all for everything else.
-        // Destructive commands are denied programmatically in
-        // `PermissionPolicy::check` via `is_destructive_command`.
         let rules = default_rules_with_danger();
-        // The catch-all has no command constraints (`commands` is None);
-        // the whitelist rule carries `Some([...])`.
         let catch_all = rules
             .iter()
             .find(|(p, _, _)| p.tool_pattern == "shell" && p.commands.is_none())
@@ -463,7 +456,6 @@ mod tests {
                 "expected '{tool}' to be auto-allowed in Standard mode, got {decision:?}"
             );
         }
-        // Dangerous / mutating host tools must still prompt in Standard mode.
         assert!(matches!(
             policy.check("write_file", r#"{"path":"a.txt"}"#, None, Some("a.txt"), None),
             super::super::PermissionDecision::Ask(..)

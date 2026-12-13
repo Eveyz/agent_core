@@ -19,6 +19,10 @@ import {
   type ThemePresetId,
 } from './themePresets';
 
+import type { ModelCapabilities } from '../../utils/modelCapabilities';
+
+export type ApiMode = 'chat_completions' | 'responses' | 'anthropic_messages';
+
 export interface ProviderModelEntry {
   model_id: string;
   temperature?: number;
@@ -29,12 +33,21 @@ export interface ProviderModelEntry {
   thinking_enabled?: boolean;
   /** Override vision support. Undefined → curated registry (unknown → false). */
   supports_images?: boolean;
+  api_mode?: ApiMode;
+  prompt_cache_ttl?: string;
+  display_name?: string;
+  /** Model capability: whether this model supports thinking/reasoning. */
+  supports_thinking?: boolean;
+  /** Model capability: supported effort levels populated from discovery/catalog. */
+  effort_levels?: string[];
 }
 
 export interface ProviderConfig {
   name: string;
   base_url: string;
   api_key: string;
+  preset_id?: string;
+  api_mode?: ApiMode;
   max_context_tokens: number;
   temperature?: number;
   max_tokens?: number;
@@ -43,6 +56,70 @@ export interface ProviderConfig {
   max_iterations: number;
   request_timeout_secs: number;
   models: Record<string, ProviderModelEntry>;
+}
+
+export interface RegionalEndpoint {
+  id: string;
+  label: string;
+  base_url: string;
+}
+
+export interface RecommendedModel {
+  model_id: string;
+  key: string;
+  label: string;
+}
+
+export interface ProviderPresetInfo {
+  id: string;
+  display_name: string;
+  description: string;
+  category: 'official' | 'aggregator' | 'china' | 'local';
+  default_base_url: string;
+  regional_urls: RegionalEndpoint[];
+  default_api_mode: ApiMode;
+  auth_kind: 'bearer' | 'anthropic_x_api_key' | 'none';
+  env_var_hint: string;
+  requires_api_key: boolean;
+  discovery_mode: string;
+  thinking_wire: string;
+  key_url: string;
+  docs_url: string;
+  host_patterns: string[];
+  recommended_models: RecommendedModel[];
+}
+
+export interface DiscoveredModel {
+  model_id: string;
+  suggested_key: string;
+  display_name: string;
+  owned_by?: string;
+  context_tokens: number;
+  max_output_tokens?: number;
+  supports_thinking: boolean;
+  always_thinking: boolean;
+  effort_levels: string[];
+  supports_images: boolean;
+  context_presets: number[];
+  is_chat_model: boolean;
+  recommended: boolean;
+  source: 'provider_api' | 'public_catalog' | 'builtin_registry' | 'fallback';
+}
+
+export interface DiscoverModelsResponse {
+  models: DiscoveredModel[];
+  matched_preset_id?: string;
+  discovery_source: string;
+  catalog_used: boolean;
+  warning?: string;
+  latency_ms: number;
+}
+
+export interface ConnectionTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  model_count?: number;
+  message: string;
 }
 
 export interface ReflectionConfig {
@@ -63,27 +140,84 @@ export interface MemoryConfig {
   reflection?: ReflectionConfig;
 }
 
-export interface PermissionRule {
+export interface ToolPermissionPattern {
   tool_pattern: string;
+  commands?: string[] | null;
+  paths?: string[] | null;
+  hosts?: string[] | null;
+}
+
+export interface PermissionRule {
+  pattern?: ToolPermissionPattern;
+  tool_pattern?: string;
   level: string;
 }
 
 export interface WhitelistEntry {
-  tool_pattern: string;
+  pattern?: ToolPermissionPattern;
+  tool_pattern?: string;
   commands?: string[];
+  scope?: string | { Duration?: string } | { Task?: string };
+  max_danger?: string;
+  hit_count?: number;
+  created_at?: string;
+  expires_at?: string | null;
 }
 
 export interface BlacklistEntry {
   tool_pattern: string;
-  hosts?: string[];
+  commands?: string[] | null;
+  paths?: string[] | null;
+  hosts?: string[] | null;
 }
 
 export interface PermissionConfig {
   mode: string;
   auto_allow_up_to?: string;
+  sandbox_mode?: 'workspace_write' | 'read_only' | 'off' | string;
+  scrub_sensitive_env?: boolean;
+  env_passthrough?: string[];
+  sandbox_paths?: string[];
+  protected_paths?: string[];
   rules: PermissionRule[];
   whitelist: WhitelistEntry[];
   blacklist: BlacklistEntry[];
+}
+
+export interface PermissionAuditStats {
+  total: number;
+  allowed: number;
+  denied: number;
+  asked: number;
+}
+
+export interface PermissionAuditEntry {
+  timestamp: string;
+  tool_name: string;
+  tool_input_summary: string;
+  decision: string;
+  rule_source: string;
+  matched_rule: string;
+  danger_level: string;
+  reason?: string | null;
+}
+
+export interface PermissionGovernanceSnapshot {
+  mode: string;
+  auto_allow_up_to?: string | null;
+  sandbox_mode: 'workspace_write' | 'read_only' | 'off' | string;
+  os_sandbox_available: boolean;
+  os_sandbox_backend: string;
+  scrub_sensitive_env: boolean;
+  sandbox_paths: string[];
+  protected_paths: string[];
+  session_whitelist: WhitelistEntry[];
+  project_whitelist: WhitelistEntry[];
+  global_whitelist: WhitelistEntry[];
+  blacklist: ToolPermissionPattern[];
+  config_rules: PermissionRule[];
+  audit_stats?: PermissionAuditStats | null;
+  recent_audit: PermissionAuditEntry[];
 }
 
 export interface McpServerConfig {
@@ -108,6 +242,11 @@ export interface AppConfig {
   memory?: MemoryConfig;
   permissions: PermissionConfig;
   mcp: McpConfig;
+  reflector_enabled?: boolean;
+  btw_model?: string;
+  learn_model?: string;
+  coordinator_model?: string;
+  max_run_tokens?: number;
 }
 
 /** UI-only: whether to render thinking blocks. Does not affect storage or model APIs. */
@@ -122,10 +261,22 @@ function loadAgentTrace(): AgentTraceMode {
   }
 }
 
+const ONBOARDING_DISMISSED_KEY = 'agverse_onboarding_dismissed';
+
+function loadOnboardingDismissed(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDING_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 interface SettingsState {
   isOpen: boolean;
   activeTab: 'general' | 'provider' | 'memory' | 'mcp' | 'skills' | 'permissions';
   config: AppConfig | null;
+  providerPresets: ProviderPresetInfo[];
+  modelCapabilities: Record<string, ModelCapabilities>;
   loading: boolean;
   saving: boolean;
   error: string | null;
@@ -134,12 +285,16 @@ interface SettingsState {
   fontPreset: FontPresetId;
   fontSize: FontSizeId;
   agentTrace: AgentTraceMode;
+  onboardingDismissed?: boolean;
+  onboardingReplaying?: boolean;
 }
 
 const initialState: SettingsState = {
   isOpen: false,
   activeTab: 'general',
   config: null,
+  providerPresets: [],
+  modelCapabilities: {},
   loading: false,
   saving: false,
   error: null,
@@ -148,6 +303,8 @@ const initialState: SettingsState = {
   fontPreset: loadFontPreset(),
   fontSize: loadFontSize(),
   agentTrace: loadAgentTrace(),
+  onboardingDismissed: loadOnboardingDismissed(),
+  onboardingReplaying: false,
 };
 
 function normalizeProviderModel(raw: Record<string, unknown>): ProviderModelEntry {
@@ -161,6 +318,14 @@ function normalizeProviderModel(raw: Record<string, unknown>): ProviderModelEntr
     thinking_enabled: (raw.thinking_enabled as boolean) ?? false,
     supports_images:
       typeof raw.supports_images === 'boolean' ? raw.supports_images : undefined,
+    api_mode: (raw.api_mode as ApiMode) ?? undefined,
+    prompt_cache_ttl: (raw.prompt_cache_ttl as string) ?? undefined,
+    display_name: (raw.display_name as string) ?? undefined,
+    supports_thinking:
+      typeof raw.supports_thinking === 'boolean' ? raw.supports_thinking : undefined,
+    effort_levels: Array.isArray(raw.effort_levels)
+      ? (raw.effort_levels as string[])
+      : undefined,
   };
 }
 
@@ -174,13 +339,15 @@ function normalizeProvider(raw: Record<string, unknown>): ProviderConfig {
     name: (raw.name as string) ?? '',
     base_url: (raw.base_url as string) ?? '',
     api_key: (raw.api_key as string) ?? '',
-    max_context_tokens: (raw.max_context_tokens as number) ?? 32768,
+    preset_id: (raw.preset_id as string) ?? undefined,
+    api_mode: (raw.api_mode as ApiMode) ?? undefined,
+    max_context_tokens: (raw.max_context_tokens as number) ?? 128000,
     temperature: (raw.temperature as number) ?? undefined,
     max_tokens: (raw.max_tokens as number) ?? undefined,
     react_enabled: (raw.react_enabled as boolean) ?? true,
     system_prompt: (raw.system_prompt as string) ?? undefined,
     max_iterations: (raw.max_iterations as number) ?? 100,
-    request_timeout_secs: (raw.request_timeout_secs as number) ?? 60,
+    request_timeout_secs: (raw.request_timeout_secs as number) ?? 1800,
     models,
   };
 }
@@ -227,26 +394,63 @@ function normalizeConfig(raw: Record<string, unknown>): AppConfig {
     mcp: {
       servers: (rawMcp.servers as McpServerConfig[]) ?? [],
     },
+    reflector_enabled:
+      typeof raw.reflector_enabled === 'boolean' ? raw.reflector_enabled : undefined,
+    btw_model: (raw.btw_model as string) ?? undefined,
+    learn_model: (raw.learn_model as string) ?? undefined,
+    coordinator_model: (raw.coordinator_model as string) ?? undefined,
+    max_run_tokens: typeof raw.max_run_tokens === 'number' ? raw.max_run_tokens : undefined,
   };
 }
 
-export const fetchConfig = createAsyncThunk('settings/fetchConfig', async (_, { rejectWithValue }) => {
-  try {
-    const raw = await invoke<Record<string, unknown>>('get_config');
-    return normalizeConfig(raw);
-  } catch (e) {
-    return rejectWithValue(String(e));
-  }
-});
+export const fetchProviderPresets = createAsyncThunk(
+  'settings/fetchProviderPresets',
+  async (_, { rejectWithValue }) => {
+    try {
+      return await invoke<ProviderPresetInfo[]>('list_provider_presets');
+    } catch (e) {
+      return rejectWithValue(String(e));
+    }
+  },
+);
 
-export const saveConfig = createAsyncThunk('settings/saveConfig', async (config: AppConfig, { rejectWithValue }) => {
-  try {
-    await invoke('save_config', { config });
-    return config;
-  } catch (e) {
-    return rejectWithValue(String(e));
-  }
-});
+export const fetchModelCapabilities = createAsyncThunk(
+  'settings/fetchModelCapabilities',
+  async (_, { rejectWithValue }) => {
+    try {
+      return await invoke<Record<string, ModelCapabilities>>('resolve_all_model_capabilities');
+    } catch (e) {
+      return rejectWithValue(String(e));
+    }
+  },
+);
+
+export const fetchConfig = createAsyncThunk(
+  'settings/fetchConfig',
+  async (_, { dispatch, rejectWithValue }) => {
+    try {
+      const raw = await invoke<Record<string, unknown>>('get_config');
+      const normalized = normalizeConfig(raw);
+      void dispatch(fetchModelCapabilities());
+      return normalized;
+    } catch (e) {
+      return rejectWithValue(String(e));
+    }
+  },
+);
+
+export const saveConfig = createAsyncThunk(
+  'settings/saveConfig',
+  async (config: AppConfig, { dispatch, rejectWithValue }) => {
+    try {
+      await invoke('save_config', { config });
+      void dispatch(fetchModelCapabilities());
+      return config;
+    } catch (e) {
+      return rejectWithValue(String(e));
+    }
+  },
+);
 
 export const switchModel = createAsyncThunk(
   'settings/switchModel',
@@ -281,9 +485,13 @@ export type ModelSettingPatch = {
   max_context_tokens?: number;
   max_tokens?: number;
   supports_images?: boolean;
+  supports_thinking?: boolean;
+  effort_levels?: string[];
+  display_name?: string;
+  api_mode?: ApiMode;
 };
 
-/** Patch a provider model entry and persist to config (chat menu / settings). */
+/** Patch a provider model entry and persist to config (chat menu / thinking selector / settings). */
 export const updateModelSettings = createAsyncThunk(
   'settings/updateModelSettings',
   async (
@@ -298,7 +506,7 @@ export const updateModelSettings = createAsyncThunk(
       currentConfig: AppConfig;
       alsoSwitch?: boolean;
     },
-    { rejectWithValue }
+    { dispatch, rejectWithValue }
   ) => {
     const slash = modelKey.indexOf('/');
     if (slash < 0) return rejectWithValue('Invalid model key');
@@ -306,6 +514,24 @@ export const updateModelSettings = createAsyncThunk(
     const entryKey = modelKey.slice(slash + 1);
     const provider = currentConfig.providers[providerKey];
     if (!provider?.models[entryKey]) return rejectWithValue('Model not found');
+
+    try {
+      const updatedRaw = await invoke<Record<string, unknown>>('patch_model_settings', {
+        modelKey,
+        patch,
+        alsoSwitch,
+      });
+      if (updatedRaw && typeof updatedRaw === 'object' && 'providers' in updatedRaw) {
+        void dispatch(fetchModelCapabilities());
+        return normalizeConfig(updatedRaw);
+      }
+    } catch (patchErr) {
+      // Fallback for mocked/legacy environments without patch_model_settings
+      const msg = String(patchErr);
+      if (!msg.toLowerCase().includes('unknown') && !msg.toLowerCase().includes('not found')) {
+        // Still try fallback only if command itself is unavailable
+      }
+    }
 
     const prev = provider.models[entryKey];
     const nextEntry: ProviderModelEntry = {
@@ -323,6 +549,12 @@ export const updateModelSettings = createAsyncThunk(
       ...(patch.supports_images !== undefined
         ? { supports_images: patch.supports_images }
         : {}),
+      ...(patch.supports_thinking !== undefined
+        ? { supports_thinking: patch.supports_thinking }
+        : {}),
+      ...(patch.effort_levels !== undefined ? { effort_levels: patch.effort_levels } : {}),
+      ...(patch.display_name !== undefined ? { display_name: patch.display_name } : {}),
+      ...(patch.api_mode !== undefined ? { api_mode: patch.api_mode } : {}),
     };
 
     const newConfig: AppConfig = {
@@ -346,6 +578,50 @@ export const updateModelSettings = createAsyncThunk(
         await invoke('switch_model', { name: modelKey });
       }
       return newConfig;
+    } catch (e) {
+      return rejectWithValue(String(e));
+    }
+  }
+);
+
+/** Fast-path permission preset update from Chat toolbar or Settings > Permissions. */
+export const setPermissionLevel = createAsyncThunk(
+  'settings/setPermissionLevel',
+  async (
+    {
+      mode,
+      autoAllowUpTo,
+      currentConfig,
+    }: {
+      mode: string;
+      autoAllowUpTo?: string;
+      currentConfig: AppConfig;
+    },
+    { rejectWithValue }
+  ) => {
+    try {
+      const updatedRaw = await invoke<Record<string, unknown>>('set_permission_level', {
+        mode,
+        autoAllowUpTo: autoAllowUpTo ?? null,
+      });
+      if (updatedRaw && typeof updatedRaw === 'object' && 'permissions' in updatedRaw) {
+        return normalizeConfig(updatedRaw);
+      }
+    } catch {
+      // Fallback for mocked/legacy environments without set_permission_level
+    }
+
+    const nextConfig: AppConfig = {
+      ...currentConfig,
+      permissions: {
+        ...currentConfig.permissions,
+        mode,
+        auto_allow_up_to: autoAllowUpTo,
+      },
+    };
+    try {
+      await invoke('save_config', { config: nextConfig });
+      return nextConfig;
     } catch (e) {
       return rejectWithValue(String(e));
     }
@@ -405,6 +681,22 @@ export const settingsSlice = createSlice({
     },
     closeSettings: (state) => {
       state.isOpen = false;
+    },
+    openOnboarding: (state) => {
+      state.onboardingReplaying = true;
+      state.isOpen = false;
+    },
+    closeOnboarding: (state) => {
+      state.onboardingReplaying = false;
+    },
+    dismissOnboarding: (state) => {
+      state.onboardingDismissed = true;
+      state.onboardingReplaying = false;
+      try {
+        localStorage.setItem(ONBOARDING_DISMISSED_KEY, '1');
+      } catch {
+        // ignore storage errors
+      }
     },
     setActiveTab: (state, action: PayloadAction<SettingsState['activeTab']>) => {
       state.activeTab = action.payload;
@@ -470,6 +762,12 @@ export const settingsSlice = createSlice({
   },
   extraReducers: (builder) => {
     builder
+      .addCase(fetchProviderPresets.fulfilled, (state, action) => {
+        state.providerPresets = action.payload;
+      })
+      .addCase(fetchModelCapabilities.fulfilled, (state, action) => {
+        state.modelCapabilities = action.payload;
+      })
       .addCase(fetchConfig.pending, (state) => {
         state.loading = true;
         state.error = null;
@@ -508,9 +806,21 @@ export const settingsSlice = createSlice({
       .addCase(updateModelSettings.rejected, (state, action) => {
         state.saving = false;
         state.error = action.payload as string;
+      })
+      .addCase(setPermissionLevel.pending, (state) => {
+        state.saving = true;
+        state.error = null;
+      })
+      .addCase(setPermissionLevel.fulfilled, (state, action) => {
+        state.saving = false;
+        state.config = action.payload;
+      })
+      .addCase(setPermissionLevel.rejected, (state, action) => {
+        state.saving = false;
+        state.error = action.payload as string;
       });
   },
 });
 
-export const { setAppearance, setThemePreset, setFontPreset, setFontSize, setAgentTrace, openSettings, closeSettings, setActiveTab, upsertProvider, deleteProvider, setDefaultModel, updateProvider, upsertMcpServer, deleteMcpServer, toggleMcpServer } = settingsSlice.actions;
+export const { setAppearance, setThemePreset, setFontPreset, setFontSize, setAgentTrace, openSettings, closeSettings, openOnboarding, closeOnboarding, dismissOnboarding, setActiveTab, upsertProvider, deleteProvider, setDefaultModel, updateProvider, upsertMcpServer, deleteMcpServer, toggleMcpServer } = settingsSlice.actions;
 export default settingsSlice.reducer;

@@ -2,7 +2,12 @@ pub mod providers;
 pub mod resilience;
 pub mod streaming;
 
-use crate::client::resilience::{CircuitBreaker, CircuitBreakerConfig, calculate_backoff};
+pub use resilience::ModelCallError;
+
+use crate::client::resilience::{
+    CircuitBreaker, CircuitBreakerConfig, MAX_RETRY_AFTER, calculate_backoff,
+    is_context_overflow_message, parse_retry_after,
+};
 use crate::config::{ApiMode, ModelConfig, RuntimeOverrides};
 use crate::types::{Message, Role, StreamEvent, ToolDefinition};
 use anyhow::{Result, bail};
@@ -32,8 +37,14 @@ fn shared_http_client(timeout_secs: u64) -> reqwest::Client {
         .read_timeout(Duration::from_secs(timeout_secs))
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(64)
-        .pool_idle_timeout(Duration::from_secs(90))
-        .tcp_keepalive(Duration::from_secs(30))
+        // Stay below typical 65–90s cloud gateway/LB idle cutoffs so pooled
+        // sockets stay warm across active turns without accumulating stale
+        // half-closed connections that fail on reuse.
+        .pool_idle_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(20))
+        .http2_keep_alive_interval(Duration::from_secs(15))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .no_gzip()
         .no_deflate()
         .no_brotli()
@@ -193,42 +204,11 @@ impl OpenAIClient {
         );
         providers::apply_required_tool_choice(&mut body, api_mode, required_tool);
 
-        // NVIDIA's API gateway wraps DeepSeek models behind a chat_template_kwargs
-        // translation layer.  Sending top-level `thinking` / `reasoning_effort`
-        // produces a 400 — they must live inside `chat_template_kwargs`.
-        // Only applies to Chat Completions wire format.
+        // Apply provider-specific thinking / reasoning effort wire parameters
+        // for Chat Completions endpoints (Responses and Anthropic Messages are
+        // encoded directly in `providers::build_provider_body_with_base_url`).
         if api_mode == ApiMode::ChatCompletions {
-            let is_nvidia = self.model.base_url.contains("nvidia.com");
-            if is_nvidia {
-                let mut ctk = serde_json::Map::new();
-                if let Some(ref effort) = self.model.reasoning_effort {
-                    ctk.insert("reasoning_effort".to_string(), serde_json::json!(effort));
-                }
-                if self.model.thinking_enabled {
-                    ctk.insert("thinking".to_string(), serde_json::json!(true));
-                }
-                if !ctk.is_empty() {
-                    body["chat_template_kwargs"] = serde_json::Value::Object(ctk);
-                    body.as_object_mut().map(|o| {
-                        o.remove("thinking");
-                        o.remove("reasoning_effort");
-                    });
-                }
-            } else {
-                if let Some(effort) = &self.model.reasoning_effort {
-                    body["reasoning_effort"] = serde_json::json!(effort);
-                }
-                if self.model.thinking_enabled
-                    && supports_chat_completions_thinking_object(
-                        &self.model.base_url,
-                        &self.model.model_id,
-                    )
-                {
-                    body["thinking"] = serde_json::json!({
-                        "type": "enabled"
-                    });
-                }
-            }
+            apply_chat_completions_thinking_wire(&mut body, &self.model, api_mode);
         }
 
         // ── KV cache hint wiring ────────────────────────────────────
@@ -373,7 +353,288 @@ impl OpenAIClient {
         }
         Ok(streaming::SseParser::parse_stream(resp))
     }
+}
 
+/// Pre-serialized outbound streaming payload for the primary model so
+/// retries with unchanged messages avoid re-building and re-serializing
+/// multi-MB conversation JSON on every attempt.
+#[derive(Clone)]
+pub(crate) struct PreparedStreamRequest {
+    api_mode: ApiMode,
+    url: String,
+    body_bytes: Vec<u8>,
+    header_timeout: Duration,
+}
+
+fn response_header_timeout(model: &ModelConfig) -> Duration {
+    let cap_secs = if model.thinking_enabled { 90 } else { 45 };
+    Duration::from_secs(model.request_timeout_secs.max(1).min(cap_secs))
+}
+
+/// Detect errors caused by reusing a stale keep-alive socket closed by an
+/// upstream gateway before any response headers arrived. These recover cleanly
+/// via a single immediate 0ms retry on a fresh connection.
+fn is_stale_connection_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() {
+        return false;
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    [
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "closed before message completed",
+        "incomplete message",
+        "connection closed before",
+        "connection was closed",
+        "forcibly closed",
+    ]
+    .iter()
+    .any(|kw| msg.contains(kw))
+}
+
+/// Single HTTP POST with bounded TTFB header timeout and at most one instant
+/// 0ms retry if a pooled keep-alive socket was half-closed by the gateway.
+async fn send_single_http_attempt(
+    client: &OpenAIClient,
+    url: &str,
+    api_mode: ApiMode,
+    body_bytes: &[u8],
+    header_timeout: Duration,
+) -> std::result::Result<Response, ModelCallError> {
+    for stale_retry in 0..=1u8 {
+        let mut req = client
+            .http
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_bytes.to_vec());
+
+        // Anthropic Messages uses x-api-key + version header, not Bearer.
+        if api_mode == ApiMode::AnthropicMessages {
+            req = req
+                .header("x-api-key", &client.model.api_key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.bearer_auth(&client.model.api_key);
+        }
+
+        let send_res = tokio::time::timeout(header_timeout, req.send()).await;
+        match send_res {
+            Err(_) => {
+                return Err(ModelCallError::Network {
+                    detail: format!(
+                        "timed out waiting {}s for response headers",
+                        header_timeout.as_secs()
+                    ),
+                    is_timeout: true,
+                });
+            }
+            Ok(Ok(r)) if r.status().is_success() => return Ok(r),
+            Ok(Ok(r)) if r.status().as_u16() == 429 => {
+                let retry_after_ms = r
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|raw| parse_retry_after(raw, MAX_RETRY_AFTER))
+                    .map(|d| d.as_millis() as u64);
+                return Err(ModelCallError::RateLimited { retry_after_ms });
+            }
+            Ok(Ok(r)) if r.status().is_server_error() => {
+                return Err(ModelCallError::ServerError {
+                    status: r.status().as_u16(),
+                });
+            }
+            Ok(Ok(r)) => {
+                let status = r.status().as_u16();
+                let body_text = r.text().await.unwrap_or_default();
+                let detail = if body_text.len() > 300 {
+                    format!(
+                        "{}…",
+                        &body_text[..crate::util::floor_char_boundary(&body_text, 300)]
+                    )
+                } else {
+                    body_text
+                };
+                let is_context_overflow = is_context_overflow_message(&detail);
+                return Err(ModelCallError::NonRetryableClient {
+                    status,
+                    detail,
+                    is_context_overflow,
+                });
+            }
+            Ok(Err(e)) => {
+                if stale_retry == 0 && is_stale_connection_error(&e) {
+                    tracing::debug!(
+                        model = %client.model.model_id,
+                        error = %e,
+                        "retrying immediately (0ms) after stale keep-alive socket error"
+                    );
+                    continue;
+                }
+                return Err(ModelCallError::Network {
+                    is_timeout: e.is_timeout(),
+                    detail: e.to_string(),
+                });
+            }
+        }
+    }
+
+    unreachable!("stale_retry loop always returns")
+}
+
+impl OpenAIClient {
+    pub fn has_fallback(&self) -> bool {
+        self.fallback_client.is_some()
+    }
+
+    pub(crate) fn record_stream_success(&self) {
+        self.circuit_breaker.record_success();
+    }
+
+    pub(crate) fn record_stream_failure(&self, err: &anyhow::Error) {
+        let should_trip = err
+            .downcast_ref::<ModelCallError>()
+            .map_or(true, ModelCallError::should_trip_circuit_breaker);
+        if should_trip {
+            self.circuit_breaker.record_failure();
+        }
+    }
+
+    pub(crate) fn prepare_stream_request(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        cache_hint: Option<ClientCacheHint>,
+        required_tool: Option<&str>,
+    ) -> Result<PreparedStreamRequest> {
+        let api_mode = self.model.resolved_api_mode();
+        let body = self.build_request_body(messages, tools, true, cache_hint, required_tool);
+        let body_bytes = serde_json::to_vec(&body)?;
+        let url = providers::endpoint_for(api_mode, &self.model.base_url);
+        let header_timeout = response_header_timeout(&self.model);
+        Ok(PreparedStreamRequest {
+            api_mode,
+            url,
+            body_bytes,
+            header_timeout,
+        })
+    }
+
+    /// Single-attempt streaming open used by `run_model_phase`, which owns the
+    /// unified retry budget, backoff, cancellation, and UI notices.
+    ///
+    /// Performs at most 1 logical HTTP attempt (plus 1 instant 0ms self-heal
+    /// for stale pooled sockets) — eliminating nested retry multiplication.
+    /// When `use_fallback_on_failure` is true (e.g. final retry or open circuit),
+    /// transparently walks the `fallback_client` chain if configured.
+    pub(crate) async fn open_stream_attempt(
+        &self,
+        prepared: &PreparedStreamRequest,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        cache_hint: Option<ClientCacheHint>,
+        required_tool: Option<&str>,
+        use_fallback_on_failure: bool,
+    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>>> {
+        let request_t0 = std::time::Instant::now();
+        let mut current_client = self;
+        let mut is_primary = true;
+
+        loop {
+            if let Err((retry_after_secs, message)) = current_client.circuit_breaker.acquire_permit()
+            {
+                if let Some(ref fallback) = current_client.fallback_client {
+                    tracing::warn!(
+                        "Circuit breaker open for model {}: {}, falling back to {}",
+                        current_client.model.model_id,
+                        message,
+                        fallback.model.model_id
+                    );
+                    current_client = fallback.as_ref();
+                    is_primary = false;
+                    continue;
+                }
+                return Err(anyhow::Error::new(ModelCallError::CircuitOpen {
+                    retry_after_secs,
+                    message,
+                }));
+            }
+
+            let attempt_res = if is_primary {
+                send_single_http_attempt(
+                    current_client,
+                    &prepared.url,
+                    prepared.api_mode,
+                    &prepared.body_bytes,
+                    prepared.header_timeout,
+                )
+                .await
+            } else {
+                let fb_prepared = current_client.prepare_stream_request(
+                    messages,
+                    tools,
+                    cache_hint.clone(),
+                    required_tool,
+                )?;
+                send_single_http_attempt(
+                    current_client,
+                    &fb_prepared.url,
+                    fb_prepared.api_mode,
+                    &fb_prepared.body_bytes,
+                    fb_prepared.header_timeout,
+                )
+                .await
+            };
+
+            match attempt_res {
+                Ok(resp) => {
+                    current_client.circuit_breaker.record_success();
+                    let network_ms = request_t0.elapsed().as_millis() as u64;
+                    let status = resp.status();
+                    let ct = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("(none)");
+                    tracing::info!(
+                        %status,
+                        content_type = %ct,
+                        network_ms,
+                        http_ms = request_t0.elapsed().as_millis() as u64,
+                        model = %current_client.model.model_id,
+                        "LATENCY: LLM stream HTTP ready"
+                    );
+                    if !ct.starts_with("text/event-stream") {
+                        tracing::warn!(%status, %ct, "unexpected content-type for SSE stream");
+                    }
+                    return Ok(streaming::SseParser::parse_stream(resp));
+                }
+                Err(err) => {
+                    if !err.is_retryable() {
+                        return Err(anyhow::Error::new(err));
+                    }
+                    if use_fallback_on_failure
+                        && let Some(ref fallback) = current_client.fallback_client
+                    {
+                        current_client.circuit_breaker.record_failure();
+                        tracing::warn!(
+                            "Model {} failed ({}), falling back to {}",
+                            current_client.model.model_id,
+                            err.retry_reason_tag(),
+                            fallback.model.model_id
+                        );
+                        current_client = fallback.as_ref();
+                        is_primary = false;
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(err));
+                }
+            }
+        }
+    }
+}
+
+impl OpenAIClient {
     async fn send_with_retry<'a>(
         &'a self,
         messages: &[Message],
@@ -382,32 +643,35 @@ impl OpenAIClient {
         cache_hint: Option<ClientCacheHint>,
         required_tool: Option<&str>,
     ) -> Result<(Response, ApiMode, &'a str)> {
-        const MAX_ATTEMPTS: usize = 3;
-        let base_delay = Duration::from_millis(500);
-        let max_delay = Duration::from_secs(60);
+        let max_attempts: usize = if stream { 2 } else { 3 };
+        let base_delay = Duration::from_millis(300);
+        let max_delay = Duration::from_secs(10);
 
         let mut current_client = self;
 
         loop {
             // Circuit breaker check — pause requests after repeated provider failures
             // so we don't hammer a dead endpoint. Fall back to the next model if set.
-            if let Err(msg) = current_client.circuit_breaker.acquire_permit() {
+            if let Err((retry_after_secs, message)) = current_client.circuit_breaker.acquire_permit()
+            {
                 if let Some(ref fallback) = current_client.fallback_client {
                     tracing::warn!(
                         "Circuit breaker open for model {}: {}, falling back to {}",
                         current_client.model.model_id,
-                        msg,
+                        message,
                         fallback.model.model_id
                     );
                     current_client = fallback.as_ref();
                     continue;
                 }
-                bail!("{}", msg);
+                return Err(anyhow::Error::new(ModelCallError::CircuitOpen {
+                    retry_after_secs,
+                    message,
+                }));
             }
 
-            // Rebuild request body, endpoint, and auth headers for `current_client`
-            // so fallbacks never send the primary model's id/wire-format to a
-            // different provider endpoint.
+            // Build & serialize request payload ONCE per client endpoint instead of
+            // re-serializing multi-MB JSON on every retry attempt.
             let api_mode = current_client.model.resolved_api_mode();
             let body = current_client.build_request_body(
                 messages,
@@ -416,129 +680,57 @@ impl OpenAIClient {
                 cache_hint.clone(),
                 required_tool,
             );
+            let body_bytes = serde_json::to_vec(&body)?;
             let url = providers::endpoint_for(api_mode, &current_client.model.base_url);
+            let header_timeout = response_header_timeout(&current_client.model);
 
-            let mut final_error: Option<anyhow::Error> = None;
-            let mut non_retryable_client_error = false;
+            let mut final_error: Option<ModelCallError> = None;
 
-            for attempt in 1..=MAX_ATTEMPTS {
-                let mut req = current_client.http.post(&url).json(&body);
-
-                // Anthropic Messages uses x-api-key + version header, not Bearer.
-                if api_mode == ApiMode::AnthropicMessages {
-                    req = req
-                        .header("x-api-key", &current_client.model.api_key)
-                        .header("anthropic-version", "2023-06-01");
-                } else {
-                    req = req.bearer_auth(&current_client.model.api_key);
-                }
-
-                match req.send().await {
-                    Ok(r) if r.status().is_success() => {
+            for attempt in 1..=max_attempts {
+                match send_single_http_attempt(
+                    current_client,
+                    &url,
+                    api_mode,
+                    &body_bytes,
+                    header_timeout,
+                )
+                .await
+                {
+                    Ok(r) => {
                         current_client.circuit_breaker.record_success();
                         return Ok((r, api_mode, &current_client.model.model_id));
                     }
-                    Ok(r) if r.status().as_u16() == 429 => {
-                        if attempt >= MAX_ATTEMPTS {
-                            final_error = Some(anyhow::anyhow!(
-                                "The AI model service is rate-limiting requests right now (HTTP 429). I retried several times but it is still busy — please wait a moment and try again."
-                            ));
+                    Err(err) => {
+                        if !err.is_retryable() {
+                            // 4xx client errors (auth/model/context overflow) must NEVER
+                            // retry or poison the provider's circuit breaker.
+                            return Err(anyhow::Error::new(err));
+                        }
+                        if attempt >= max_attempts {
+                            final_error = Some(err);
                             break;
                         }
-
-                        let retry_after = r
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .map(Duration::from_secs);
-
-                        let delay = retry_after.unwrap_or_else(|| {
-                            calculate_backoff(attempt as u32, base_delay, max_delay)
-                        });
+                        let delay = err
+                            .retry_after_ms()
+                            .map(Duration::from_millis)
+                            .unwrap_or_else(|| {
+                                calculate_backoff(attempt as u32 - 1, base_delay, max_delay)
+                            });
                         tracing::warn!(
-                            "Model {} 429 rate limited, attempt {}/{}, retrying in {:?}",
-                            current_client.model.model_id,
+                            model = %current_client.model.model_id,
+                            reason = %err.retry_reason_tag(),
                             attempt,
-                            MAX_ATTEMPTS,
-                            delay
-                        );
-                        tokio::time::sleep(delay).await;
-                    }
-                    Ok(r) if r.status().is_server_error() => {
-                        if attempt >= MAX_ATTEMPTS {
-                            final_error = Some(anyhow::anyhow!(
-                                "The AI model service is temporarily unavailable (it returned a {} error). I retried several times but it is still not responding — this is usually a brief overload on the provider's side, so please try again in a minute.",
-                                r.status()
-                            ));
-                            break;
-                        }
-                        let delay = calculate_backoff(attempt as u32, base_delay, max_delay);
-                        tracing::warn!(
-                            "Model {} server error {}, attempt {}/{}, retrying in {:?}",
-                            current_client.model.model_id,
-                            r.status(),
-                            attempt,
-                            MAX_ATTEMPTS,
-                            delay
-                        );
-                        tokio::time::sleep(delay).await;
-                    }
-                    Ok(r) => {
-                        let status = r.status();
-                        let status_code = status.as_u16();
-                        let body_text = r.text().await.unwrap_or_default();
-                        // Trim the provider's raw error body so it stays readable in the UI.
-                        let detail = if body_text.len() > 300 {
-                            format!(
-                                "{}…",
-                                &body_text[..crate::util::floor_char_boundary(&body_text, 300)]
-                            )
-                        } else {
-                            body_text
-                        };
-                        final_error = Some(anyhow::anyhow!(
-                            "The AI model service rejected the request (HTTP {}). This is usually a configuration problem — e.g. an invalid API key, model name, or request parameter. Details: {}",
-                            status,
-                            detail
-                        ));
-                        non_retryable_client_error =
-                            matches!(status_code, 400 | 401 | 403 | 404 | 422)
-                                || status.is_client_error();
-                        break;
-                    }
-                    Err(e) => {
-                        if attempt >= MAX_ATTEMPTS {
-                            final_error = Some(anyhow::anyhow!(
-                                "I couldn't reach the AI model service (a network error occurred: {}). I retried several times without success. Please check your internet connection and the provider's status, then try again.",
-                                e
-                            ));
-                            break;
-                        }
-                        let delay = calculate_backoff(attempt as u32, base_delay, max_delay);
-                        tracing::warn!(
-                            "Model {} network error: {}, attempt {}/{}, retrying in {:?}",
-                            current_client.model.model_id,
-                            e,
-                            attempt,
-                            MAX_ATTEMPTS,
-                            delay
+                            max_attempts,
+                            ?delay,
+                            "Model request failed, retrying"
                         );
                         tokio::time::sleep(delay).await;
                     }
                 }
             }
 
-            // Record one circuit-breaker failure per failed send_with_retry attempt group,
-            // never on each internal retry attempt.
+            // Record one circuit-breaker failure per exhausted transient request group.
             current_client.circuit_breaker.record_failure();
-
-            if non_retryable_client_error {
-                if let Some(e) = final_error {
-                    return Err(e);
-                }
-                bail!("Non-retryable client error");
-            }
 
             // Exhausted transient retries — try fallback if configured.
             if let Some(ref fallback) = current_client.fallback_client {
@@ -551,10 +743,145 @@ impl OpenAIClient {
                 continue;
             }
 
-            if let Some(e) = final_error {
-                return Err(e);
+            if let Some(err) = final_error {
+                return Err(anyhow::Error::new(err));
             }
-            bail!("Max retries exceeded");
+            return Err(anyhow::Error::new(ModelCallError::Network {
+                detail: "max retries exceeded".to_string(),
+                is_timeout: false,
+            }));
+        }
+    }
+}
+
+fn apply_chat_completions_thinking_wire(body: &mut Value, model: &ModelConfig, api_mode: ApiMode) {
+    use crate::provider_catalog::{ThinkingWireStyle, resolve_thinking_wire};
+
+    let wire = resolve_thinking_wire(model.preset_id.as_deref(), &model.base_url, api_mode);
+    let effort = model
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"));
+    let thinking_active = model.thinking_enabled || effort.is_some();
+    let builtin_caps = crate::model_capabilities::lookup_capabilities(&model.model_id);
+    let model_supports_thinking = model
+        .supports_thinking
+        .unwrap_or(builtin_caps.supports_thinking);
+    let always_thinking = builtin_caps.always_thinking;
+
+    match wire {
+        ThinkingWireStyle::NvidiaNim => {
+            let mut ctk = serde_json::Map::new();
+            if thinking_active {
+                if let Some(eff) = effort {
+                    ctk.insert("reasoning_effort".to_string(), serde_json::json!(eff));
+                }
+                if model.thinking_enabled {
+                    ctk.insert("thinking".to_string(), serde_json::json!(true));
+                }
+            }
+            if !ctk.is_empty() {
+                body["chat_template_kwargs"] = Value::Object(ctk);
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("thinking");
+                    obj.remove("reasoning_effort");
+                }
+            }
+        }
+        ThinkingWireStyle::OpenRouter => {
+            if thinking_active {
+                if let Some(eff) = effort {
+                    body["reasoning"] = serde_json::json!({ "effort": eff });
+                } else {
+                    body["reasoning"] = serde_json::json!({ "enabled": true });
+                }
+            } else if model_supports_thinking && !always_thinking {
+                body["reasoning"] = serde_json::json!({ "enabled": false });
+            }
+        }
+        ThinkingWireStyle::DeepSeek => {
+            if thinking_active {
+                body["thinking"] = serde_json::json!({ "type": "enabled" });
+                // Newer DeepSeek hybrid endpoints accept reasoning_effort when set,
+                // while legacy deepseek-chat/deepseek-reasoner only take `thinking`.
+                let id_lower = model.model_id.to_ascii_lowercase();
+                if let Some(eff) = effort
+                    && !matches!(id_lower.as_str(), "deepseek-chat" | "deepseek-reasoner")
+                {
+                    body["reasoning_effort"] = serde_json::json!(eff);
+                }
+            } else if model_supports_thinking && !always_thinking {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+        }
+        ThinkingWireStyle::Zhipu => {
+            if thinking_active {
+                body["thinking"] = serde_json::json!({ "type": "enabled" });
+            } else if model_supports_thinking && !always_thinking {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+        }
+        ThinkingWireStyle::Volcengine => {
+            if thinking_active {
+                body["thinking"] = serde_json::json!({ "type": "enabled" });
+                if let Some(eff) = effort {
+                    body["reasoning_effort"] = serde_json::json!(eff);
+                }
+            } else if model_supports_thinking && !always_thinking {
+                body["thinking"] = serde_json::json!({ "type": "disabled" });
+            }
+        }
+        ThinkingWireStyle::DashScope => {
+            if thinking_active {
+                body["enable_thinking"] = serde_json::json!(true);
+                if let Some(eff) = effort {
+                    let budget = match eff.to_ascii_lowercase().as_str() {
+                        "low" => 4_096,
+                        "medium" => 10_240,
+                        "high" => 24_576,
+                        "xhigh" | "max" => 32_768,
+                        _ => 10_240,
+                    };
+                    body["thinking_budget"] = serde_json::json!(budget);
+                }
+            } else if model_supports_thinking && !always_thinking {
+                body["enable_thinking"] = serde_json::json!(false);
+            }
+        }
+        ThinkingWireStyle::GeminiOpenAiCompat => {
+            if thinking_active {
+                let eff = match effort
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("low") => "low",
+                    Some("high") | Some("xhigh") | Some("max") => "high",
+                    _ => "medium",
+                };
+                body["reasoning_effort"] = serde_json::json!(eff);
+            }
+        }
+        ThinkingWireStyle::Ollama => {
+            if let Some(eff) = effort {
+                body["reasoning_effort"] = serde_json::json!(eff);
+            } else if model.thinking_enabled {
+                body["reasoning_effort"] = serde_json::json!("medium");
+            }
+        }
+        ThinkingWireStyle::Standard
+        | ThinkingWireStyle::OpenAiResponses
+        | ThinkingWireStyle::Anthropic => {
+            if let Some(eff) = effort {
+                body["reasoning_effort"] = serde_json::json!(eff);
+            }
+            if model.thinking_enabled
+                && supports_chat_completions_thinking_object(&model.base_url, &model.model_id)
+            {
+                body["thinking"] = serde_json::json!({
+                    "type": "enabled"
+                });
+            }
         }
     }
 }
@@ -1427,7 +1754,11 @@ mod tests {
                 1,
                 "status {status} must not be retried"
             );
-            assert_eq!(client.circuit_breaker.failure_count(), 1);
+            assert_eq!(
+                client.circuit_breaker.failure_count(),
+                0,
+                "4xx client errors must not poison the provider circuit breaker"
+            );
             handle.abort();
         }
     }
@@ -1564,5 +1895,148 @@ mod tests {
             &client_a.circuit_breaker,
             &client_c.circuit_breaker
         ));
+    }
+
+    #[test]
+    fn thinking_wire_encodes_openrouter_zhipu_dashscope_and_anthropic_levels() {
+        // OpenRouter: reasoning object + Claude stays on ChatCompletions (not AnthropicMessages)
+        let mut or_model = ModelConfig::default();
+        or_model.base_url = "https://openrouter.ai/api/v1".into();
+        or_model.model_id = "anthropic/claude-sonnet-4".into();
+        or_model.thinking_enabled = true;
+        or_model.reasoning_effort = Some("high".into());
+        assert_eq!(or_model.resolved_api_mode(), ApiMode::ChatCompletions);
+        let body = OpenAIClient::new(or_model.clone())
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(body["reasoning"], serde_json::json!({ "effort": "high" }));
+        assert!(body.get("thinking").is_none());
+
+        // OpenRouter Off on thinking model -> reasoning: { enabled: false }
+        or_model.thinking_enabled = false;
+        or_model.reasoning_effort = None;
+        let off_body = OpenAIClient::new(or_model)
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(
+            off_body["reasoning"],
+            serde_json::json!({ "enabled": false })
+        );
+
+        // Zhipu: thinking enabled/disabled without invalid reasoning_effort
+        let mut zhipu = ModelConfig::default();
+        zhipu.base_url = "https://open.bigmodel.cn/api/paas/v4".into();
+        zhipu.model_id = "glm-5.2".into();
+        zhipu.thinking_enabled = true;
+        zhipu.reasoning_effort = Some("high".into());
+        let z_on = OpenAIClient::new(zhipu.clone())
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(z_on["thinking"], serde_json::json!({ "type": "enabled" }));
+        assert!(z_on.get("reasoning_effort").is_none());
+
+        zhipu.thinking_enabled = false;
+        zhipu.reasoning_effort = None;
+        let z_off = OpenAIClient::new(zhipu)
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(z_off["thinking"], serde_json::json!({ "type": "disabled" }));
+
+        // DashScope Qwen: enable_thinking + thinking_budget
+        let mut qwen = ModelConfig::default();
+        qwen.base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1".into();
+        qwen.model_id = "qwen3-max".into();
+        qwen.thinking_enabled = true;
+        qwen.reasoning_effort = Some("high".into());
+        let q_on = OpenAIClient::new(qwen.clone())
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(q_on["enable_thinking"], serde_json::json!(true));
+        assert_eq!(q_on["thinking_budget"], serde_json::json!(24_576));
+
+        qwen.thinking_enabled = false;
+        qwen.reasoning_effort = None;
+        let q_off = OpenAIClient::new(qwen)
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(q_off["enable_thinking"], serde_json::json!(false));
+
+        // Direct Anthropic Messages: reasoning_effort scales budget_tokens
+        let mut claude = ModelConfig::default();
+        claude.base_url = "https://api.anthropic.com".into();
+        claude.model_id = "claude-sonnet-4-5".into();
+        claude.thinking_enabled = true;
+        claude.reasoning_effort = Some("low".into());
+        let c_low = OpenAIClient::new(claude.clone())
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(c_low["thinking"]["budget_tokens"], serde_json::json!(4_096));
+
+        claude.reasoning_effort = Some("max".into());
+        let c_max = OpenAIClient::new(claude.clone())
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert_eq!(
+            c_max["thinking"]["budget_tokens"],
+            serde_json::json!(48_000)
+        );
+        assert!(c_max["max_tokens"].as_u64().unwrap() > 48_000);
+
+        claude.thinking_enabled = false;
+        claude.reasoning_effort = None;
+        let c_off = OpenAIClient::new(claude)
+            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        assert!(c_off.get("thinking").is_none());
+    }
+
+    #[tokio::test]
+    async fn response_header_timeout_bounds_hung_server_instead_of_1800s_stall() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                // Accept TCP and deliberately never send response headers.
+                held.push(sock);
+            }
+        });
+
+        let mut cfg = ModelConfig::default();
+        cfg.base_url = format!("http://{addr}/v1");
+        cfg.api_key = "k".into();
+        cfg.model_id = "hung-header-test".into();
+        cfg.api_mode = Some(ApiMode::ChatCompletions);
+        cfg.request_timeout_secs = 1;
+        let client = OpenAIClient::new(cfg);
+
+        let prepared = client
+            .prepare_stream_request(&[Message::user("hi")], &[], None, None)
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let err = match client
+            .open_stream_attempt(&prepared, &[Message::user("hi")], &[], None, None, false)
+            .await
+        {
+            Ok(_) => panic!("hung server must time out"),
+            Err(e) => e,
+        };
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "header timeout must trigger promptly, took {:?}",
+            t0.elapsed()
+        );
+        assert!(matches!(
+            err.downcast_ref::<ModelCallError>(),
+            Some(ModelCallError::Network { is_timeout: true, .. })
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn response_header_timeout_caps_default_1800s_to_sane_ttfb_limit() {
+        let mut normal = ModelConfig::default();
+        normal.request_timeout_secs = 1800;
+        normal.thinking_enabled = false;
+        assert_eq!(response_header_timeout(&normal), Duration::from_secs(45));
+
+        let mut thinking = normal.clone();
+        thinking.thinking_enabled = true;
+        assert_eq!(response_header_timeout(&thinking), Duration::from_secs(90));
+
+        let mut custom = normal.clone();
+        custom.request_timeout_secs = 12;
+        assert_eq!(response_header_timeout(&custom), Duration::from_secs(12));
     }
 }

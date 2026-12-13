@@ -100,4 +100,26 @@ describe('projectSlice session activity', () => {
     expect(found?.workspace_mode).toBe('isolated');
     expect(found?.worktree_branch).toBe('chat/iso-1');
   });
+
+  it('fetchProjectSessions deduplicates within TTL and refreshes on force: true', async () => {
+    const invokeMock = vi.fn().mockResolvedValue([
+      { id: 's1', title: 'One', updated_at: '2026-01-02T00:00:00Z' },
+    ]);
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
+    const { configureStore } = await import('@reduxjs/toolkit');
+    const mod = await loadModules();
+    const store = configureStore({ reducer: { project: mod.default } });
+
+    await store.dispatch(mod.fetchProjectSessions('proj-x'));
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    // Second call within TTL is skipped by condition()
+    await store.dispatch(mod.fetchProjectSessions('proj-x'));
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    // Explicit force bypasses TTL
+    await store.dispatch(mod.fetchProjectSessions({ projectId: 'proj-x', force: true }));
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    vi.doUnmock('@tauri-apps/api/core');
+  });
 });

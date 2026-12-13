@@ -41,7 +41,7 @@ export const SubagentDetailPage = memo(function SubagentDetailPage({
             hideActions={true}
           />
           <div className="message-row agent-row">
-            <AgentTurnUI entry={syntheticEntry} fallbackModel={defaultModel} />
+            <AgentTurnUI entry={syntheticEntry} fallbackModel={defaultModel} subagentId={subagent.id} />
           </div>
         </div>
       </div>

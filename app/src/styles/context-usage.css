@@ -16,9 +16,10 @@
   margin: 0;
   background: transparent;
   border: none;
-  border-radius: var(--radius-xs, 4px);
+  border-radius: 999px;
   cursor: pointer;
-  color: var(--text-muted);
+  color: var(--text-dim);
+  transition: background 0.14s ease, color 0.14s ease;
 }
 
 .context-usage-ring-btn:hover {
@@ -46,11 +47,16 @@
   width: 280px;
   background: var(--bg-input);
   border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
-  box-shadow: 0 8px 32px var(--shadow-xl);
+  border-radius: 14px;
+  box-shadow: 0 12px 36px var(--shadow-xl, rgba(0, 0, 0, 0.24));
   z-index: 120;
   padding: 12px 14px 14px;
-  animation: slide-up 0.15s ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .context-usage-popover {
+    animation: slide-up 0.12s ease;
+  }
 }
 
 .context-usage-popover-right {

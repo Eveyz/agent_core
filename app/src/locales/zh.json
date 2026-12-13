@@ -74,13 +74,101 @@
         "default": "标准",
         "comfortable": "偏大",
         "large": "大号"
-      }
+      },
+      "setupGuide": "新手引导",
+      "replaySetupGuide": "重新体验引导"
+    }
+  },
+  "onboarding": {
+    "progressLabel": "配置进度",
+    "skip": "暂时跳过",
+    "close": "关闭",
+    "steps": {
+      "model": "连接模型",
+      "preferences": "偏好设置"
+    },
+    "banner": {
+      "title": "先连接一个模型提供商即可开始对话",
+      "desc": "填入 API Key（支持 OpenAI、Anthropic、Gemini、DeepSeek、智谱、百炼等）或直接扫描本地 Ollama。",
+      "setupCta": "快速配置",
+      "settingsCta": "打开模型设置"
+    },
+    "step1": {
+      "title": "连接你的第一个模型",
+      "subtitle": "选择常用模型商并粘贴 API Key，或免 Key 扫描本地 Ollama 模型。",
+      "chooseProvider": "选择模型提供商",
+      "apiKeyTag": "填写 API Key",
+      "localTag": "本地 · 免 Key",
+      "customName": "自定义",
+      "showMore": "更多提供商与自定义地址…",
+      "showFewer": "收起更多提供商",
+      "providerNameLabel": "提供商名称",
+      "endpointRegion": "接口区域",
+      "baseUrlLabel": "接口地址 (Base URL)",
+      "apiKeyLabel": "API Key",
+      "fetchModels": "连接并拉取模型",
+      "scanLocal": "扫描本地模型",
+      "missingBaseUrl": "请先填写接口地址 (Base URL)。",
+      "missingApiKey": "请先粘贴你的 API Key。",
+      "foundModels": "连接成功 · 发现 {{count}} 个模型",
+      "noModelsFound": "连接成功，但未返回对话模型，请在下方手动填入模型 ID。",
+      "discoveryFailed": "自动拉取模型失败：{{error}}",
+      "useRecommendedFallback": "改用内置推荐模型列表",
+      "usingRecommended": "已载入 {{count}} 个推荐模型",
+      "selectModels": "勾选要启用的模型（已选 {{count}} 个）",
+      "defaultBadge": "默认",
+      "setDefault": "设为默认",
+      "manualModelLabel": "模型 ID（手动填写）",
+      "selectAtLeastOne": "请至少勾选或填写一个模型后再继续。",
+      "keepExisting": "保留已有模型，去下一步 →",
+      "saveContinue": "保存并继续"
+    },
+    "step2": {
+      "title": "微调你的默认工作方式",
+      "subtitle": "均为可选项——之后随时可以在聊天底栏一键切换权限或打开项目文件夹。",
+      "permissionTitle": "Agent 权限级别",
+      "workspaceTitle": "工作目录（可选）",
+      "folderReady": "已挂载工作目录",
+      "noFolder": "可直接开始通用聊天，或先挂载一个本地项目目录",
+      "openFolder": "打开文件夹…",
+      "changeFolder": "更换目录",
+      "back": "上一步",
+      "startChatting": "开始对话"
     }
   },
   "chat": {
     "emptyState": {
       "title": "我能帮您构建什么？",
       "subtitle": "生成子智能体、分析代码并编排复杂任务。",
+      "generalChat": "通用对话",
+      "openFolder": "打开文件夹…",
+      "greetings": {
+        "morning": "早上好",
+        "afternoon": "下午好",
+        "evening": "晚上好"
+      },
+      "subtitleGeneral": "今天想聊点什么，或者一起处理什么任务？",
+      "subtitleWorkspace": "已就绪，正在 {{project}} 工作区协作。",
+      "chips": {
+        "draftLabel": "起草与润色",
+        "draftPrompt": "帮我梳理并润色一个我正在构思的想法。",
+        "researchLabel": "调研与对比",
+        "researchPrompt": "帮我调研一个主题并整理关键优缺点对比。",
+        "planLabel": "拆解计划",
+        "planPrompt": "帮我把一个目标拆解成清晰可执行的时间与步骤计划。",
+        "analyzeLabel": "解读文档/截图",
+        "analyzePrompt": "接下来我会分享一份文档或截图，帮我提炼关键信息。"
+      },
+      "workspaceChips": {
+        "exploreLabel": "梳理项目结构",
+        "explorePrompt": "帮我快速梳理当前项目的整体架构、核心模块与入口文件。",
+        "reviewLabel": "审查 Git 改动",
+        "reviewPrompt": "查看当前 Git diff 并做一次代码审查，指出潜在问题与边界情况。",
+        "debugLabel": "定位并修复问题",
+        "debugPrompt": "帮我排查并修复当前项目里的一个问题。",
+        "planFeatureLabel": "规划新功能",
+        "planFeaturePrompt": "动手改代码前，先帮我设计一份清晰的新功能实现方案。"
+      },
       "suggestions": {
         "search": "在代码库中搜索 TODO 注释和 FIXME 标记",
         "refactor": "重构错误处理以一致地使用 thiserror 和 anyhow",
@@ -153,7 +241,13 @@
       "retrying": "正在重试模型调用…",
       "retryingIn": "将在 {{time}} 后重试",
       "unreachable": "无法连接远端模型，正在重试…",
-      "unreachableRetry": "无法连接远端模型，将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…"
+      "unreachableRetry": "无法连接远端模型，将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…",
+      "rateLimitRetry": "模型服务触发限流，将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…",
+      "serverErrorRetry": "模型服务暂时过载，将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…",
+      "serverErrorStatusRetry": "模型服务异常（HTTP {{status}}），将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…",
+      "timeoutRetry": "模型响应超时，将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…",
+      "streamInterruptedRetry": "模型输出流中断，将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…",
+      "emptyResponseRetry": "模型返回空内容，将在 {{seconds}} 秒后重试（{{attempt}}/{{total}}）…"
     },
     "errors": {
       "providerUnavailable": "AI 服务因连续失败暂时不可用，请约 {{seconds}} 秒后再试。",
@@ -182,23 +276,40 @@
       "viewDetails": "查看详情"
     },
     "modelSelector": {
+      "title": "模型",
       "selectModel": "选择模型",
-      "searchPlaceholder": "搜索模型...",
+      "searchPlaceholder": "筛选...",
       "noModels": "未找到模型",
       "noOptions": "该模型无可调节选项",
       "options": "选项",
       "thinking": "思考",
+      "thinkingEffort": "思考力度",
+      "thinkingLevel": "思考力度",
+      "thinkingOff": "关闭",
+      "thinkingOn": "开启",
+      "thinkingAlwaysOn": "始终开启",
       "fast": "快速",
       "context": "上下文",
       "effort": "力度",
       "thinkBadge": "思考",
       "saving": "保存中...",
       "effortLevels": {
+        "off": "关闭",
+        "on": "开启",
         "low": "低",
         "medium": "中",
         "high": "高",
         "xhigh": "更高",
         "max": "最大"
+      },
+      "effortDescriptions": {
+        "off": "关闭思考，最快响应",
+        "on": "开启模型思考过程",
+        "low": "轻度思考，速度优先",
+        "medium": "均衡的思考深度",
+        "high": "深度思考，适合复杂任务",
+        "xhigh": "更长的推理预算",
+        "max": "最大思考深度"
       }
     },
     "contextUsage": {
@@ -222,7 +333,57 @@
     },
     "stats": {
       "turns": "{{count}} 轮",
-      "cacheHit": "缓存命中: {{pct}}"
+      "cacheHit": "缓存命中: {{pct}}",
+      "speed": "{{speed}} tok/s",
+      "speedLiveTooltip": "实时生成速度",
+      "speedDetailsTooltip": "输出 {{tokens}} tokens，耗时 {{secs}}s"
+    },
+    "addContext": {
+      "title": "添加上下文",
+      "files": "文件",
+      "images": "图片",
+      "folder": "文件夹",
+      "mentions": "引用 (@)",
+      "actions": "命令 (/)",
+      "mcp": "MCP",
+      "setUp": "配置"
+    },
+    "permissions": {
+      "menuTitle": "权限级别",
+      "triggerTooltip": "当前权限级别：{{level}}",
+      "customNote": "当前使用 config.toml 自定义策略",
+      "levels": {
+        "strict": {
+          "label": "严格 (Strict)",
+          "short": "严格",
+          "desc": "每次操作均需确认，最高安全性"
+        },
+        "standard": {
+          "label": "标准 (Standard)",
+          "short": "标准",
+          "desc": "自动读取文件，修改文件或执行命令需确认"
+        },
+        "developer": {
+          "label": "开发者 (推荐)",
+          "short": "开发者",
+          "desc": "自动读取及安全只读命令，修改文件仍需确认"
+        },
+        "permissive": {
+          "label": "宽松 (Permissive)",
+          "short": "宽松",
+          "desc": "自动修改文件与联网，系统命令仍需确认"
+        },
+        "yolo": {
+          "label": "全自动 (YOLO)",
+          "short": "YOLO",
+          "desc": "跳过所有确认提示，谨慎使用"
+        },
+        "custom": {
+          "label": "自定义",
+          "short": "自定义",
+          "desc": "来自 config.toml 的自定义规则"
+        }
+      }
     },
     "tools": {
       "input": "输入参数",

@@ -54,7 +54,7 @@ pub enum McpTransport {
 
 // ── Config ───────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpConfig {
     /// List of MCP servers to connect to.
     #[serde(default)]
@@ -69,7 +69,7 @@ impl Default for McpConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
     /// Transport: "stdio", "sse", or "http". Defaults to "stdio".

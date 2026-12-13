@@ -12,6 +12,12 @@ pub fn get_memory_db_path() -> PathBuf {
     get_agverse_dir().join("memory.db")
 }
 
+/// Gets the local cache file for public model specification metadata:
+/// `~/.agverse/cache/model_catalog.json`.
+pub fn get_model_catalog_cache_path() -> PathBuf {
+    get_agverse_dir().join("cache").join("model_catalog.json")
+}
+
 /// Gets the run event logs directory. Usually `~/.agverse/runs/`.
 pub fn get_runs_dir() -> PathBuf {
     get_agverse_dir().join("runs")

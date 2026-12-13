@@ -125,7 +125,7 @@ pub enum ModalState {
         cursor: usize,
         show_api_key: bool,
     },
-    /// Five-tier approval prompt: Deny / DenyPersistent / AllowOnce / AllowSession / AllowPersistent.
+    /// Six-tier approval prompt with diff/command scroll, prefix-rule toggle, and inline feedback.
     Approval {
         prompt_id: String,
         subagent_id: Option<String>,
@@ -133,7 +133,14 @@ pub enum ModalState {
         tool_input: serde_json::Value,
         danger_level: String,
         explanation: String,
+        suggested_prefix_rule: Option<String>,
+        suggested_exact_rule: Option<String>,
+        risk_flags: Vec<String>,
         selected: usize,
+        scroll: usize,
+        use_prefix: bool,
+        feedback_mode: bool,
+        feedback_input: String,
     },
     /// Simple free-text answer to an `InputRequested` clarification.
     Answer {
@@ -161,13 +168,14 @@ pub enum ModalState {
     QuitConfirm,
 }
 
-/// Five approval choices in fixed UI order (matches `commands::approval_from_choice_key`).
+/// Six approval choices in fixed UI order (matches `commands::approval_from_choice_key`).
 pub const APPROVAL_CHOICES: &[(&str, &str)] = &[
     ("1", "Deny"),
     ("2", "Deny always"),
     ("3", "Allow once"),
     ("4", "Allow for session"),
-    ("5", "Allow always"),
+    ("5", "Allow for project (.agverse)"),
+    ("6", "Allow always (global)"),
 ];
 
 #[allow(dead_code)]
@@ -988,7 +996,12 @@ impl AppState {
                 tool_input,
                 danger_level,
                 explanation,
+                suggested_prefix_rule,
+                suggested_exact_rule,
+                risk_flags,
             } => {
+                // Default selection to Allow Once (index 2) unless Destructive (Deny = 0).
+                let is_destructive = danger_level.eq_ignore_ascii_case("destructive");
                 self.modal = ModalState::Approval {
                     prompt_id,
                     subagent_id,
@@ -996,7 +1009,14 @@ impl AppState {
                     tool_input,
                     danger_level,
                     explanation,
-                    selected: 0,
+                    suggested_prefix_rule,
+                    suggested_exact_rule,
+                    risk_flags,
+                    selected: if is_destructive { 0 } else { 2 },
+                    scroll: 0,
+                    use_prefix: false,
+                    feedback_mode: false,
+                    feedback_input: String::new(),
                 };
                 self.mark_dirty();
             }
@@ -1088,7 +1108,8 @@ impl AppState {
             | RunEvent::GoalCompleted { .. }
             | RunEvent::GoalCleared
             | RunEvent::CacheInfo { .. }
-            | RunEvent::CacheSummary { .. } => {}
+            | RunEvent::CacheSummary { .. }
+            | RunEvent::GenerationMetrics { .. } => {}
         }
     }
 

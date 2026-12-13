@@ -156,4 +156,55 @@ describe('MarkdownContent streaming rendering', () => {
     expect(container.querySelector('a')?.getAttribute('href')).toBe('https://example.com');
     expect(container.querySelector('.katex')).not.toBeNull();
   });
+
+  it('keeps completed blocks and CodeBlocks mounted without remount cliff when streaming finishes', () => {
+    const content = [
+      'Intro paragraph with **bold**.',
+      '',
+      '```rust',
+      'fn main() { println!("hi"); }',
+      '```',
+      '',
+      'Final tail paragraph.',
+    ].join('\n');
+
+    render(content, true);
+    const message = container.querySelector('.assistant-msg');
+    expect(message?.children).toHaveLength(3);
+    const introNode = message?.children[0];
+    const codeWrapperNode = message?.querySelector('.code-block-wrapper');
+    expect(codeWrapperNode).not.toBeNull();
+
+    // Streaming ends -> exact same completed DOM nodes & CodeBlock stay mounted!
+    render(content, false);
+    const finishedMessage = container.querySelector('.assistant-msg');
+    expect(finishedMessage?.children[0]).toBe(introNode);
+    expect(finishedMessage?.querySelector('.code-block-wrapper')).toBe(codeWrapperNode);
+    expect(container.querySelector('[data-streaming-block]')).toBeNull();
+  });
+
+  it('freezes earlier blocks incrementally across long multi-paragraph streams and still resolves late link defs', () => {
+    const blocks = Array.from({ length: 12 }, (_, i) => `Paragraph ${i} with **emphasis** and [ref][link].`);
+    let acc = '';
+    for (let i = 0; i < blocks.length; i++) {
+      acc += (i > 0 ? '\n\n' : '') + blocks[i];
+      render(acc, true);
+    }
+    const firstNode = container.querySelector('.assistant-msg')?.children[0];
+    render(`${acc}\n\nMore tail text`, true);
+    expect(container.querySelector('.assistant-msg')?.children[0]).toBe(firstNode);
+
+    // A late link definition arrives at the bottom -> prefix invalidates cleanly and links resolve!
+    render(`${acc}\n\n[link]: https://late.example\n\nTail`, true);
+    expect(container.querySelector('a')?.getAttribute('href')).toBe('https://late.example');
+  });
+
+  it('adds gentle reveal class only to blocks born while streaming, not static history', () => {
+    render('Static historical paragraph.', false);
+    expect(container.querySelector('.md-block-reveal')).toBeNull();
+
+    render('First paragraph.\n\nSecond streaming paragraph.', true);
+    const children = container.querySelector('.assistant-msg')?.children;
+    expect(children?.[1]?.classList.contains('md-block-reveal')).toBe(true);
+  });
 });

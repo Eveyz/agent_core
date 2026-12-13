@@ -4,6 +4,7 @@ import { RootState } from '../../store';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import { LazyEntry } from '../chat/LazyEntry';
 import { loadMorePrompts, selectActiveBtwEntries } from '../../features/chat/chatSlice';
+import { fetchOlderPrompts } from '../../features/project/projectSlice';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import {
   entriesThroughAnchor,
@@ -42,6 +43,9 @@ export const ChatArea = memo(function ChatArea({
   const btwEntries = useSelector(selectActiveBtwEntries, shallowEqual);
   const allPrompts = useSelector((state: RootState) => state.chat.allPrompts[activeSessionId ?? '']);
   const visiblePromptsCount = useSelector((state: RootState) => state.chat.visiblePromptsCount[activeSessionId ?? '']);
+  const hasMoreRemote = useSelector((state: RootState) => Boolean(state.chat.hasMorePrompts?.[activeSessionId ?? '']));
+  const oldestTurnIndex = useSelector((state: RootState) => state.chat.oldestTurnIndex?.[activeSessionId ?? ''] ?? null);
+  const loadingOlderRemote = useSelector((state: RootState) => Boolean(state.chat.loadingOlderPrompts?.[activeSessionId ?? '']));
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const isLoadingOlderRef = useRef(false);
   isLoadingOlderRef.current = isLoadingOlder;
@@ -197,7 +201,9 @@ export const ChatArea = memo(function ChatArea({
     }
   }, [cancelPendingPrepend, cancelPrependPreservation, isProcessing]);
 
-  const hasMorePrompts = visiblePromptsCount < (allPrompts?.length ?? 0);
+  const hasHiddenLocalPrompts = visiblePromptsCount < (allPrompts?.length ?? 0);
+  const canFetchRemoteOlder = hasMoreRemote && oldestTurnIndex !== null && !loadingOlderRemote;
+  const hasMorePrompts = hasHiddenLocalPrompts || canFetchRemoteOlder;
 
   // Check pure JS guards BEFORE touching target.scrollTop so normal scrolling
   // when all prompts are already loaded triggers zero layout reads.
@@ -228,14 +234,34 @@ export const ChatArea = memo(function ChatArea({
     pendingReadyEntriesRef.current = null;
     cancelSettleFrames();
     setIsLoadingOlder(true);
-    dispatch(loadMorePrompts({ sessionId: activeSessionId }));
+    if (hasHiddenLocalPrompts) {
+      dispatch(loadMorePrompts({ sessionId: activeSessionId }));
+    } else if (canFetchRemoteOlder && oldestTurnIndex !== null) {
+      void dispatch(
+        fetchOlderPrompts({
+          sessionId: activeSessionId,
+          beforeTurnIndex: oldestTurnIndex,
+        }),
+      ).then((result) => {
+        if (
+          !fetchOlderPrompts.fulfilled.match(result) ||
+          (result.payload.prompts?.length ?? 0) === 0
+        ) {
+          cancelPrependPreservation();
+        }
+      });
+    }
   }, [
     activeSessionId,
+    canFetchRemoteOlder,
     cancelPendingPrepend,
+    cancelPrependPreservation,
     cancelSettleFrames,
     canPrepend,
     dispatch,
     entryIds,
+    hasHiddenLocalPrompts,
+    oldestTurnIndex,
     scrollRef,
   ]);
 

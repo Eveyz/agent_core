@@ -14,6 +14,7 @@ import projectReducer, { findProjectIdForSession, fetchProjectSessions, touchSes
 import agentReducer from './features/agents/agentSlice';
 import workflowReducer from './features/workflow/workflowSlice';
 import previewReducer, { openPreviewPanel, previewOpenedFromTool } from './features/preview/previewSlice';
+import schedulesReducer from './features/schedules/schedulesSlice';
 import type { PreviewDescriptor } from './features/preview/previewApi';
 
 function tryParsePreviewResult(result: string): PreviewDescriptor | null {
@@ -98,7 +99,7 @@ listenerMiddleware.startListening({
 
     if (completionProjectIds) {
       for (const projectId of completionProjectIds) {
-        listenerApi.dispatch(fetchProjectSessions(projectId));
+        listenerApi.dispatch(fetchProjectSessions({ projectId, force: true }));
       }
     }
   },
@@ -132,6 +133,7 @@ export const store = configureStore({
     agents: agentReducer,
     workflow: workflowReducer,
     preview: previewReducer,
+    schedules: schedulesReducer,
   },
   middleware: (getDefaultMiddleware) =>
     getDefaultMiddleware({

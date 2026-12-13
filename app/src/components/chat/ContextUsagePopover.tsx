@@ -126,8 +126,21 @@ export const ContextUsagePopover = memo(function ContextUsagePopover() {
     }
   }, [activeSessionId, activeRunId, resolvedMax]);
 
+  // Debounce session-switch usage fetches so rapid clicks down the sidebar
+  // never queue up intermediate `get_context_usage` IPCs. Fetch immediately
+  // on explicit revision bumps (compaction / turn end).
+  const prevRevisionRef = useRef(contextUsageRevision);
   useEffect(() => {
-    void fetchUsage();
+    const revisionChanged = prevRevisionRef.current !== contextUsageRevision;
+    prevRevisionRef.current = contextUsageRevision;
+    if (revisionChanged) {
+      void fetchUsage();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void fetchUsage();
+    }, 150);
+    return () => window.clearTimeout(timer);
   }, [fetchUsage, contextUsageRevision]);
 
   // Track prior processing so we can force a final refresh when a run ends

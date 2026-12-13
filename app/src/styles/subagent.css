@@ -113,7 +113,7 @@
   font-size: 13px;
 }
 
-/* Black hole spinner */
+/* Black hole spinner — isolated compositing layer, compositor-only rotation */
 .black-hole-spinner {
   display: inline-block;
   width: 14px;
@@ -122,6 +122,7 @@
   background: var(--spinner-core);
   position: relative;
   flex-shrink: 0;
+  contain: layout style;
 }
 .black-hole-spinner::before {
   content: '';
@@ -136,9 +137,12 @@
     transparent 75%,
     transparent 100%
   );
-  animation: accretion-spin 1.2s linear infinite;
+  will-change: transform;
   mask: radial-gradient(circle, transparent 55%, black 56%);
   -webkit-mask: radial-gradient(circle, transparent 55%, black 56%);
+  @media (prefers-reduced-motion: no-preference) {
+    animation: accretion-spin 1.2s linear infinite;
+  }
 }
 .black-hole-spinner::after {
   content: '';
@@ -151,9 +155,12 @@
     var(--spinner-corona-3) 30%,
     transparent 60%
   );
-  animation: accretion-spin 2s linear infinite reverse;
+  will-change: transform;
   mask: radial-gradient(circle, transparent 60%, black 61%);
   -webkit-mask: radial-gradient(circle, transparent 60%, black 61%);
+  @media (prefers-reduced-motion: no-preference) {
+    animation: accretion-spin 2s linear infinite reverse;
+  }
 }
 @keyframes accretion-spin {
   from { transform: rotate(0deg); }

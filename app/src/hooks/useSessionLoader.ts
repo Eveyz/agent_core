@@ -35,8 +35,11 @@ export function useSessionLoader({
     const requestedSessionId = activeSessionId;
     let scrollTimer: ReturnType<typeof setTimeout> | undefined;
 
+    const chatState = store.getState().chat;
     const alreadyHydrated =
-      (store.getState().chat.entries[requestedSessionId]?.length ?? 0) > 0;
+      Boolean(chatState._resumedFromBackend[requestedSessionId]) ||
+      (chatState.entries[requestedSessionId]?.length ?? 0) > 0;
+    const alreadyInFlight = Boolean(chatState.isResuming[requestedSessionId]);
 
     const loadPlansAndScroll = async () => {
       try {
@@ -67,10 +70,10 @@ export function useSessionLoader({
     };
 
     if (alreadyHydrated) {
-      // Session entries are already cached in Redux — skip redundant full-transcript
-      // `resume_session` IPC transfer and only refresh plans if needed.
+      // Session entries are already cached in Redux (or already confirmed empty) —
+      // skip redundant `resume_session` IPC transfer and only refresh plans.
       void loadPlansAndScroll();
-    } else {
+    } else if (!alreadyInFlight) {
       dispatch(resumeSession(requestedSessionId)).then(async (result) => {
         if (requestSeq !== requestSeqRef.current) return;
         if (!resumeSession.fulfilled.match(result)) {

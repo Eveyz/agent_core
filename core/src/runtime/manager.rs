@@ -17,7 +17,7 @@ use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -128,6 +128,11 @@ pub struct CreateRunRequest {
     pub session_id: Option<String>,
     pub working_dir: Option<String>,
     pub history: Vec<Message>,
+    /// Optional zero-copy preloaded session transcript (`Arc<Message>` +
+    /// precomputed rolling SHA-256 hasher) from `SessionManager::resume_messages_arc`.
+    /// When set, supersedes `history` to eliminate repeated deep clones and
+    /// full-transcript SHA-256 re-hashing on every turn.
+    pub preloaded_history: Option<crate::session::LoadedSessionTranscript>,
     pub initial_goal: Option<String>,
     pub initial_goal_completed: bool,
     pub user_images: Vec<ImageAttachment>,
@@ -142,6 +147,7 @@ impl CreateRunRequest {
             session_id: None,
             working_dir: None,
             history: Vec::new(),
+            preloaded_history: None,
             initial_goal: None,
             initial_goal_completed: false,
             user_images: Vec::new(),
@@ -444,13 +450,17 @@ impl RunManager {
     /// Run exists (idle / resumed old sessions). Rebuilds a lightweight
     /// Context with identity + principles + tool catalog + conversation so
     /// the ring is not stuck at 0%.
-    pub fn estimate_usage_from_messages(&self, messages: &[Message]) -> ContextUsageSnapshot {
+    /// Estimate context usage for an idle/cold session without needing a live
+    /// RunManager lock — safe to run inside `tokio::task::spawn_blocking`.
+    pub fn estimate_usage_from_brain(
+        brain: &Brain,
+        max_context_tokens: usize,
+        messages: &[Message],
+    ) -> ContextUsageSnapshot {
         use crate::context::Context;
         use std::collections::HashMap;
 
-        let max = self.current_max_context_tokens();
-        let brain = self.brain();
-        let mut ctx = Context::new(&brain.identity_text(), max);
+        let mut ctx = Context::new(&brain.identity_text(), max_context_tokens);
 
         let perm = format!("{:?}", brain.build_permission_policy().mode());
         ctx.set_principles(&brain.principles_text(&perm));
@@ -466,6 +476,10 @@ impl RunManager {
             ctx.add(msg.clone());
         }
         ctx.usage_snapshot()
+    }
+
+    pub fn estimate_usage_from_messages(&self, messages: &[Message]) -> ContextUsageSnapshot {
+        Self::estimate_usage_from_brain(self.brain(), self.current_max_context_tokens(), messages)
     }
 
     /// Idle / cold-session usage estimate using the same restore path as
@@ -579,6 +593,7 @@ impl RunManager {
             session_id,
             working_dir,
             history,
+            preloaded_history: None,
             initial_goal,
             initial_goal_completed,
             user_images,
@@ -595,6 +610,7 @@ impl RunManager {
             session_id,
             working_dir,
             history,
+            preloaded_history,
             initial_goal,
             initial_goal_completed,
             user_images,
@@ -602,6 +618,16 @@ impl RunManager {
             scoped_tool_factory,
         } = request;
         let run_id = uuid::Uuid::new_v4().to_string();
+
+        // Normalize history into shared `Arc<Message>` once (zero-copy when
+        // supplied via `SessionManager::resume_messages_arc`).
+        let (full_arc_history, precomputed_hasher): (
+            Vec<Arc<Message>>,
+            Option<crate::session::IncrementalTranscriptHasher>,
+        ) = match preloaded_history {
+            Some(loaded) => (loaded.messages, Some(loaded.hasher)),
+            None => (history.into_iter().map(Arc::new).collect(), None),
+        };
 
         // Canonical prompt row — sole source of truth for session rewind.
         let prompt_id: Option<String> = if let Some(pid) = existing_prompt_id {
@@ -626,35 +652,38 @@ impl RunManager {
         // Get the current model config
         let model_config = self.brain.current_model_config()?;
         let checkpoint_model_id = model_config.model_id.clone();
+        let precomputed_full_hash = precomputed_hasher.as_ref().map(|h| h.finalize_hex());
         let model_history = if let (Some(session_id), Some(session_manager)) =
             (session_id.as_ref(), self.session_manager.as_ref())
         {
             let session_id = session_id.clone();
             let session_manager = session_manager.clone();
-            let full_history = history.clone();
+            let full_history = full_arc_history.clone();
             let active_model_id = checkpoint_model_id.clone();
+            let precomputed = precomputed_full_hash.clone();
             match tokio::task::spawn_blocking(move || {
-                session_manager.load_model_window_checkpoint(
+                session_manager.load_model_window_checkpoint_arc(
                     &session_id,
                     &full_history,
                     &active_model_id,
+                    precomputed.as_deref(),
                 )
             })
             .await
             {
                 Ok(Ok(Some(checkpoint))) => checkpoint,
-                Ok(Ok(None)) => history.clone(),
+                Ok(Ok(None)) => full_arc_history.iter().map(|m| (**m).clone()).collect(),
                 Ok(Err(error)) => {
                     tracing::warn!(%error, "failed to load model-window checkpoint");
-                    history.clone()
+                    full_arc_history.iter().map(|m| (**m).clone()).collect()
                 }
                 Err(error) => {
                     tracing::warn!(%error, "model-window checkpoint task failed");
-                    history.clone()
+                    full_arc_history.iter().map(|m| (**m).clone()).collect()
                 }
             }
         } else {
-            history.clone()
+            full_arc_history.iter().map(|m| (**m).clone()).collect()
         };
 
         // Create channels
@@ -680,6 +709,9 @@ impl RunManager {
         let max_ctx = model_config.max_context_tokens;
         let usage_snapshot = Arc::new(RwLock::new(ContextUsageSnapshot::empty(max_ctx)));
         let model_window_snapshot = Arc::new(RwLock::new(Vec::<Message>::new()));
+        let session_snapshot_gen = Arc::new(AtomicU64::new(0));
+        let session_snapshot_lock = Arc::new(std::sync::Mutex::new(()));
+        let model_window_dirty = Arc::new(AtomicBool::new(false));
         let recent_events = Arc::new(RwLock::new(VecDeque::<(u64, String)>::with_capacity(64)));
 
         // Create the Run
@@ -693,12 +725,16 @@ impl RunManager {
             producer_tx.clone(),
             seq.clone(),
             working_dir,
-            history,
+            full_arc_history,
+            precomputed_hasher,
             model_history,
             mode,
             context_snapshot.clone(),
             usage_snapshot.clone(),
             model_window_snapshot.clone(),
+            session_snapshot_gen.clone(),
+            session_snapshot_lock.clone(),
+            model_window_dirty.clone(),
             initial_goal,
             initial_goal_completed,
             self.session_manager.clone(),
@@ -745,7 +781,11 @@ impl RunManager {
         let writer_state = shared_state.clone();
         let writer_completed_at = completed_at.clone();
         let writer_snapshot = context_snapshot.clone();
+        let writer_usage = usage_snapshot.clone();
         let writer_model_window = model_window_snapshot.clone();
+        let writer_snapshot_gen = session_snapshot_gen.clone();
+        let writer_snapshot_lock = session_snapshot_lock.clone();
+        let writer_model_window_dirty = model_window_dirty.clone();
         let writer_recent_events = recent_events.clone();
         let writer_model_id = checkpoint_model_id.clone();
         let writer_sm = self.session_manager.clone();
@@ -754,13 +794,18 @@ impl RunManager {
         maybe_schedule_run_log_prune();
         // Dedicated blocking writer thread: keeps ALL synchronous JSONL file
         // I/O and terminal SQLite commits off Tokio async worker threads while
-        // preserving strict arrival-order durability before UI broadcast, and
-        // batch-flushes streaming bursts so disk + hot ring stay fresh.
+        // preserving strict arrival-order durability before UI broadcast.
+        // Transient streaming deltas stay buffered in the 64KB BufWriter and
+        // flush on non-transient events or every 250ms (hot ring is updated
+        // synchronously for instant zero-I/O resync).
         let writer_handle = tokio::task::spawn_blocking(move || {
+            const TRANSIENT_FLUSH_INTERVAL: std::time::Duration =
+                std::time::Duration::from_millis(250);
             let mut event_log = EventLog::new(&writer_run_id, &default_runs_dir());
             let mut next_seq = 0u64;
             let mut batch: Vec<Envelope> = Vec::with_capacity(64);
             let mut stopped = false;
+            let mut last_flush = std::time::Instant::now();
 
             while !stopped {
                 let Some(first) = producer_rx.blocking_recv() else {
@@ -775,8 +820,7 @@ impl RunManager {
                     }
                 }
 
-                let batch_len = batch.len();
-                for (idx, mut env) in batch.drain(..).enumerate() {
+                for mut env in batch.drain(..) {
                     // Arrival at this single mailbox defines lifecycle order.
                     env.seq = next_seq;
                     next_seq += 1;
@@ -787,12 +831,18 @@ impl RunManager {
                         _ => None,
                     };
                     let is_terminal = terminal_status.is_some();
-                    // Flush on every non-transient event AND at the end of each burst
-                    // so buffered streaming deltas become durable before going idle.
-                    let should_flush =
-                        !EventLog::is_transient_stream_event(&env.event) || idx + 1 == batch_len;
+                    // Flush immediately for lifecycle/tool/terminal events; coalesce
+                    // high-frequency streaming deltas to at most one flush per 250ms
+                    // (or 64KB buffer fill) so we avoid 1 write() syscall per token.
+                    let should_flush = !EventLog::is_transient_stream_event(&env.event)
+                        || last_flush.elapsed() >= TRANSIENT_FLUSH_INTERVAL;
                     let json_line = match event_log.append_returning_json(&env, should_flush) {
-                        Ok(line) => line,
+                        Ok(line) => {
+                            if should_flush {
+                                last_flush = std::time::Instant::now();
+                            }
+                            line
+                        }
                         Err(error) => {
                             tracing::error!(run_id = %writer_run_id, %error, "event writer failed; stopping publication");
                             writer_cancel.cancel();
@@ -829,39 +879,85 @@ impl RunManager {
 
                     // Persist transcript + finish prompt BEFORE broadcasting so
                     // CLI and Tauri both see a consistent prompts-table identity.
+                    //
+                    // Fence with `u64::MAX` + `writer_snapshot_lock` so no late
+                    // mid-turn `save_session_snapshot` task can run after this
+                    // commit and regress `prompts.status` back to `'running'`.
                     if let Some(status) = terminal_status {
+                        writer_snapshot_gen.store(u64::MAX, Ordering::SeqCst);
+                        let _snapshot_guard = writer_snapshot_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let (Some(sm), Some(sid), Some(pid)) = (
                             writer_sm.as_ref(),
                             writer_session_id.as_ref(),
                             writer_prompt_id.as_ref(),
                         ) {
                             let snapshot = writer_snapshot.read().clone();
-                            let model_window = writer_model_window.read().clone();
+                            let dirty_window = writer_model_window_dirty.swap(false, Ordering::AcqRel);
                             if !snapshot.messages.is_empty() {
-                                let precomputed = (!snapshot.prefix_sha256.is_empty())
-                                    .then_some(snapshot.prefix_sha256.as_str());
-                                if let Err(e) = sm.save_canonical_transcript_and_checkpoint_arc(
-                                    sid,
-                                    &snapshot.messages,
-                                    pid,
-                                    &writer_model_id,
-                                    &model_window,
-                                    precomputed,
-                                ) {
+                                let persist_res = if dirty_window {
+                                    let model_window = writer_model_window.read().clone();
+                                    let precomputed = (!snapshot.prefix_sha256.is_empty())
+                                        .then_some(snapshot.prefix_sha256.as_str());
+                                    sm.save_canonical_transcript_and_checkpoint_arc(
+                                        sid,
+                                        &snapshot.messages,
+                                        pid,
+                                        &writer_model_id,
+                                        &model_window,
+                                        precomputed,
+                                    )
+                                } else {
+                                    sm.save_canonical_transcript_for_prompt_arc(
+                                        sid,
+                                        &snapshot.messages,
+                                        pid,
+                                    )
+                                };
+                                if let Err(e) = persist_res {
                                     tracing::warn!(
                                         error = %e,
-                                        "failed to persist canonical transcript and model-window checkpoint"
+                                        "failed to persist canonical transcript on terminal event"
                                     );
                                 }
                             }
                             if let Err(e) = sm.finish_prompt(pid, status, &serde_json::json!({})) {
                                 tracing::warn!(error = %e, "failed to finish prompt");
                             }
+                            let final_usage = writer_usage.read().clone();
+                            if final_usage.used_tokens > 0 || !final_usage.segments.is_empty() {
+                                let _ = sm.save_usage_snapshot(sid, &final_usage);
+                            }
                         }
                     }
 
                     let _ = writer_broadcast.send(env);
                     if is_terminal {
+                        if writer_sm.is_some()
+                            && writer_session_id.is_some()
+                            && writer_prompt_id.is_some()
+                        {
+                            // Durable copy is already persisted in SQLite + SessionManager's
+                            // HotSessionCache (and EventLog .jsonl on disk). Release heavy
+                            // snapshots on the retained terminal RunHandle so finished runs
+                            // keep only tiny `usage_snapshot` metadata (~1 KB).
+                            let mut snap = writer_snapshot.write();
+                            snap.messages.clear();
+                            snap.messages.shrink_to_fit();
+                            snap.prefix_sha256.clear();
+                            snap.prefix_sha256.shrink_to_fit();
+                            drop(snap);
+
+                            let mut mw = writer_model_window.write();
+                            mw.clear();
+                            mw.shrink_to_fit();
+                            drop(mw);
+
+                            let mut ring = writer_recent_events.write();
+                            ring.clear();
+                            ring.shrink_to_fit();
+                        }
                         stopped = true;
                         break;
                     }
@@ -1366,6 +1462,16 @@ impl RunManager {
         let brain_mut = Arc::make_mut(&mut self.brain);
         brain_mut.update_config(config);
         Ok(())
+    }
+
+    /// Return the shared live permission store backing this RunManager.
+    pub fn live_permissions(&self) -> Arc<crate::permission::LivePermissionStore> {
+        self.brain.live_permissions()
+    }
+
+    /// Configure the on-disk `config.toml` path for persistent permission rules.
+    pub fn set_config_path(&self, path: std::path::PathBuf) {
+        self.brain.set_config_path(path);
     }
 }
 
@@ -2371,5 +2477,131 @@ default = {{ model_id = "mock", max_context_tokens = 100000 }}
         );
         drop(runs);
         let _ = manager.cancel_run(&active_id).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_run_persists_usage_populates_hot_cache_and_releases_heavy_snapshots() {
+        use crate::eval::mock_llm::{MockScript, MockStep, start_mock_server};
+
+        let mock = start_mock_server(MockScript {
+            steps: vec![MockStep::Text {
+                text: "all done cleanly".into(),
+                cache_hit: 0,
+                cache_miss: 0,
+            }],
+        })
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::memory::storage::Storage::new(
+            dir.path().join("memory.db").to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        let sm = Arc::new(SessionManager::new(storage));
+        let sid = sm
+            .save(
+                None,
+                &[Message::user("prior q"), Message::assistant("prior a")],
+                "/tmp",
+                "mock",
+            )
+            .unwrap();
+        let preloaded = sm.resume_messages_arc(&sid).unwrap().unwrap();
+
+        let brain = Brain::from_config(test_config_with_base_url(&mock.base_url)).unwrap();
+        let manager = RunManager::new(brain).with_session_manager(sm.clone());
+
+        let created = manager
+            .create_run_from(CreateRunRequest {
+                intent: UserIntent::parse("follow up"),
+                session_id: Some(sid.clone()),
+                working_dir: Some("/tmp".into()),
+                history: Vec::new(),
+                preloaded_history: Some(preloaded),
+                initial_goal: None,
+                initial_goal_completed: false,
+                user_images: Vec::new(),
+                existing_prompt_id: None,
+                scoped_tool_factory: None,
+            })
+            .await
+            .unwrap();
+        let run_id = created.run_id;
+        let prompt_id = created.prompt_id.unwrap();
+        let mut rx = manager.subscribe(&run_id).await.unwrap();
+        manager.command(&run_id, RunCommand::Start).await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match rx.recv().await.unwrap().event {
+                    RunEvent::RunCompleted { .. } => break,
+                    RunEvent::RunFailed { error } => panic!("unexpected failure: {error}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("run should complete");
+
+        // Give writer thread a tiny moment to complete post-broadcast memory release.
+        for _ in 0..40 {
+            let empty_snap = manager
+                .context_snapshot_for_run(&run_id)
+                .await
+                .is_some_and(|v| v.is_empty());
+            if empty_snap {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // 1. Canonical transcript + prompt status + usage_snapshot durably persisted.
+        let resumed = sm.resume(&sid).unwrap().unwrap();
+        assert_eq!(resumed.messages.len(), 4);
+        assert_eq!(
+            resumed
+                .prompts
+                .iter()
+                .find(|p| p.id == prompt_id)
+                .map(|p| p.status.as_str()),
+            Some("completed")
+        );
+        assert!(
+            sm.load_usage_snapshot(&sid)
+                .unwrap()
+                .is_some_and(|u| u.used_tokens > 0),
+            "usage_snapshot must be persisted to SQLite on terminal completion"
+        );
+        // Uncompacted run must NOT have written a `session_model_windows` row.
+        assert_eq!(sm.model_window_checkpoint_shape(&sid).unwrap(), None);
+
+        // 2. Heavy snapshots released on retained terminal RunHandle; tiny usage_snapshot kept.
+        {
+            let runs = manager.runs.lock().await;
+            let handle = runs.get(&run_id).unwrap();
+            assert!(
+                handle.context_snapshot().is_empty(),
+                "terminal RunHandle should release context_snapshot once persisted"
+            );
+            assert!(
+                handle.model_window_snapshot().is_empty(),
+                "terminal RunHandle should release model_window_snapshot once persisted"
+            );
+            assert!(
+                handle.recent_events.read().is_empty(),
+                "terminal RunHandle should release recent_events ring once flushed"
+            );
+            assert!(
+                handle.usage_snapshot().used_tokens > 0,
+                "tiny usage_snapshot must remain available on handle"
+            );
+        }
+
+        // 3. HotSessionCache is already warm for the very next turn.
+        let next_loaded = sm.resume_messages_arc(&sid).unwrap().unwrap();
+        assert_eq!(next_loaded.messages.len(), 4);
+
+        mock.shutdown().await;
     }
 }

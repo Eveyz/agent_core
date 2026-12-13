@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, memo } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
 import DOMPurify from 'dompurify';
 import { Marked, type Links, type Token, type TokensList } from 'marked';
 import { CodeBlock } from './CodeBlock';
@@ -9,6 +9,8 @@ import {
   restoreMath,
   subscribeKatexLoaded,
 } from './markdownMath';
+import { ByteLruCache, hashCacheKey, utf16Bytes } from '../../utils/byteLruCache';
+import { registerMemoryTrimmer } from '../../utils/memoryPressure';
 
 // ── Marked configuration ──────────────────────────────────────────────
 const markedInstance = new Marked({
@@ -18,6 +20,10 @@ const markedInstance = new Marked({
 });
 
 const MAX_ACTIVE_RICH_BLOCK_CHARS = 2_048;
+/** Detects Markdown link reference definitions (`[label]: https://...`) in a tail chunk. */
+const LINK_DEF_LINE_RE = /^[ \t]{0,3}\[[^\]\n]+\]:[ \t]/m;
+/** Detects block-level structural markers inside an oversized unbroken streaming tail. */
+const BLOCK_STRUCTURE_RE = /(?:^|\n)[ \t]{0,3}(?:```|~~~|#{1,6}[ \t]|>[ \t]?|[-*+][ \t]|\d+\.[ \t]|\||---+|===+|\*\*\*+)/;
 
 // ── DOMPurify configuration ──────────────────────────────────────────
 const PURIFY_CONFIG = {
@@ -33,31 +39,42 @@ const PURIFY_CONFIG = {
   FORBID_ATTR: ['style', 'onerror', 'onload', 'onclick', 'onmouseover'],
 };
 
-// ── Bounded LRU cache for static markdown HTML (eliminates DOMPurify spikes on scroll re-mount) ──
-const MAX_MARKDOWN_CACHE_ENTRIES = 250;
-const markdownHtmlCache = new Map<string, { __html: string }>();
+// ── Strictly byte-budgeted LRU cache for sanitized markdown HTML (6 MB max) ──
+const MARKDOWN_CACHE_MAX_BYTES = 6 * 1024 * 1024;
+const MARKDOWN_CACHE_MAX_ENTRIES = 400;
+const markdownHtmlCache = new ByteLruCache<{ __html: string }>({
+  maxBytes: MARKDOWN_CACHE_MAX_BYTES,
+  maxEntries: MARKDOWN_CACHE_MAX_ENTRIES,
+  sizeOf: (entry) => utf16Bytes(entry.__html),
+});
 
-export function parseMarkdown(raw: string): { __html: string } {
+registerMemoryTrimmer((ratio) => markdownHtmlCache.trimToRatio(ratio));
+
+export function getMarkdownCacheStats(): { entries: number; bytes: number; maxBytes: number } {
+  return markdownHtmlCache.stats();
+}
+
+export function clearMarkdownCache(): void {
+  markdownHtmlCache.clear();
+}
+
+function markdownCacheKey(raw: string): string {
   // Include KaTeX readiness in key only when math delimiters are present, so
   // non-math entries hit immediately and math entries refresh once KaTeX loads.
   const katexFlag = hasPotentialMathDelimiters(raw) ? (isKatexLoaded() ? '1' : '0') : 'n';
-  const cacheKey = `${katexFlag}:${raw}`;
+  return hashCacheKey(katexFlag, raw);
+}
+
+export function parseMarkdown(raw: string): { __html: string } {
+  const cacheKey = markdownCacheKey(raw);
   const cached = markdownHtmlCache.get(cacheKey);
-  if (cached) {
-    markdownHtmlCache.delete(cacheKey);
-    markdownHtmlCache.set(cacheKey, cached);
-    return cached;
-  }
+  if (cached) return cached;
 
   const { text, htmls } = extractMath(raw);
   const html = markedInstance.parse(text);
   const htmlStr = typeof html === 'string' ? html : '';
   const result = sanitizeMarkdownHtml(htmlStr, htmls);
 
-  if (markdownHtmlCache.size >= MAX_MARKDOWN_CACHE_ENTRIES) {
-    const oldest = markdownHtmlCache.keys().next().value;
-    if (oldest !== undefined) markdownHtmlCache.delete(oldest);
-  }
   markdownHtmlCache.set(cacheKey, result);
   return result;
 }
@@ -97,7 +114,7 @@ interface MarkdownContentProps {
   isStreaming?: boolean;
 }
 
-interface StreamingMarkdownBlock {
+interface MarkdownBlock {
   type: string;
   raw: string;
   token: Token;
@@ -105,11 +122,16 @@ interface StreamingMarkdownBlock {
   definitionsSignature: string;
 }
 
-interface StreamingBlockProps {
-  block: StreamingMarkdownBlock;
+interface MarkdownBlockProps {
+  block: MarkdownBlock;
   links: Links;
   index: number;
   katexReady: boolean;
+}
+
+function hasAnyKeys(obj: Links): boolean {
+  for (const _ in obj) return true;
+  return false;
 }
 
 function formatLinkDefinitions(links: Links): string {
@@ -123,25 +145,43 @@ function formatLinkDefinitions(links: Links): string {
     .join('\n');
 }
 
-function parseMarkdownToken(token: Token, links: Links): { __html: string } {
+function parseMarkdownToken(
+  token: Token,
+  links: Links,
+  allowCache: boolean,
+): { __html: string } {
+  // Reuse byte-budgeted LRU cache for finalized blocks with no document-level link refs.
+  const canCache = allowCache && !hasAnyKeys(links);
+  const cacheKey = canCache ? markdownCacheKey(token.raw) : null;
+  if (cacheKey) {
+    const cached = markdownHtmlCache.get(cacheKey);
+    if (cached) return cached;
+  }
+
   const { text, htmls } = extractMath(token.raw);
 
   // No math: keep the original token so streaming memoization stays stable and
   // reference links already resolved on the full-document lex are preserved.
+  let result: { __html: string };
   if (htmls.length === 0) {
     const tokens = [token] as TokensList;
     tokens.links = links;
     const html = markedInstance.parser(tokens);
-    return sanitizeMarkdownHtml(typeof html === 'string' ? html : '');
+    result = sanitizeMarkdownHtml(typeof html === 'string' ? html : '');
+  } else {
+    // Marked resolves reference links at lex time. Re-lex the math-substituted
+    // fragment together with document-level definitions so [text][ref] still works.
+    const defs = formatLinkDefinitions(links);
+    const synthetic = defs ? `${text}\n\n${defs}` : text;
+    const lexed = markedInstance.lexer(synthetic);
+    const html = markedInstance.parser(lexed);
+    result = sanitizeMarkdownHtml(typeof html === 'string' ? html : '', htmls);
   }
 
-  // Marked resolves reference links at lex time. Re-lex the math-substituted
-  // fragment together with document-level definitions so [text][ref] still works.
-  const defs = formatLinkDefinitions(links);
-  const synthetic = defs ? `${text}\n\n${defs}` : text;
-  const lexed = markedInstance.lexer(synthetic);
-  const html = markedInstance.parser(lexed);
-  return sanitizeMarkdownHtml(typeof html === 'string' ? html : '', htmls);
+  if (cacheKey) {
+    markdownHtmlCache.set(cacheKey, result);
+  }
+  return result;
 }
 
 function StreamingPlainBlock({ text }: { text: string }) {
@@ -155,12 +195,17 @@ function StreamingPlainBlock({ text }: { text: string }) {
   );
 }
 
-const StreamingBlock = memo(function StreamingBlock({
+const MarkdownBlockView = memo(function MarkdownBlockView({
   block,
   links,
   index,
   katexReady: _katexReady,
-}: StreamingBlockProps) {
+}: MarkdownBlockProps) {
+  const streamingAttr = block.active ? index : undefined;
+  // Animate gentle fade/glide ONLY for blocks first born during active streaming
+  // (never when mounting static history or remounting during scroll).
+  const revealClass = useRef(block.active ? 'md-block-reveal' : undefined).current;
+
   if (block.type === 'code') {
     const code = 'text' in block.token && typeof block.token.text === 'string'
       ? block.token.text
@@ -170,13 +215,13 @@ const StreamingBlock = memo(function StreamingBlock({
       : 'plaintext';
     if (block.active) {
       return (
-        <div data-streaming-block={index}>
+        <div className={revealClass} data-streaming-block={streamingAttr}>
           <StreamingPlainBlock text={code} />
         </div>
       );
     }
     return (
-      <div data-streaming-block={index}>
+      <div className={revealClass} data-streaming-block={streamingAttr}>
         <CodeBlock code={code} language={language || 'plaintext'} />
       </div>
     );
@@ -184,7 +229,7 @@ const StreamingBlock = memo(function StreamingBlock({
 
   if (block.active && block.raw.length > MAX_ACTIVE_RICH_BLOCK_CHARS) {
     return (
-      <div data-streaming-block={index}>
+      <div className={revealClass} data-streaming-block={streamingAttr}>
         <StreamingPlainBlock text={block.raw} />
       </div>
     );
@@ -193,24 +238,30 @@ const StreamingBlock = memo(function StreamingBlock({
   try {
     return (
       <div
-        data-streaming-block={index}
-        dangerouslySetInnerHTML={parseMarkdownToken(block.token, links)}
+        className={revealClass}
+        data-streaming-block={streamingAttr}
+        dangerouslySetInnerHTML={parseMarkdownToken(block.token, links, !block.active)}
       />
     );
   } catch {
     return (
-      <div data-streaming-block={index}>
+      <div className={revealClass} data-streaming-block={streamingAttr}>
         <StreamingPlainBlock text={block.raw} />
       </div>
     );
   }
 }, (prev, next) => (
-  prev.block.type === next.block.type
-  && prev.block.raw === next.block.raw
-  && prev.block.active === next.block.active
-  && prev.block.definitionsSignature === next.block.definitionsSignature
-  && prev.index === next.index
+  prev.index === next.index
   && prev.katexReady === next.katexReady
+  && (
+    prev.block === next.block
+    || (
+      prev.block.type === next.block.type
+      && prev.block.raw === next.block.raw
+      && prev.block.active === next.block.active
+      && prev.block.definitionsSignature === next.block.definitionsSignature
+    )
+  )
 ));
 
 function normalizeReferenceLabel(label: string): string {
@@ -226,13 +277,7 @@ function referenceLabel(raw: string): string | null {
 }
 
 function referencedDefinitionsSignature(token: Token, links: Links): string {
-  // Fast path: skip full AST walk + JSON serialization when the document defines no ref links.
-  let hasAnyLink = false;
-  for (const _ in links) {
-    hasAnyLink = true;
-    break;
-  }
-  if (!hasAnyLink) return '';
+  if (!hasAnyKeys(links)) return '';
 
   const referenced = new Set<string>();
   markedInstance.walkTokens([token], (child) => {
@@ -247,32 +292,303 @@ function referencedDefinitionsSignature(token: Token, links: Links): string {
   );
 }
 
-function StreamingMarkdownContent({ content, katexReady }: { content: string; katexReady: boolean }) {
+const BLOCK_CHUNK_SIZE = 16;
+
+interface BlockChunkProps {
+  blocks: MarkdownBlock[];
+  startIndex: number;
+  links: Links;
+  katexReady: boolean;
+}
+
+/**
+ * Memoized Fragment chunk of up to 16 top-level blocks.
+ *
+ * Returning a Fragment keeps `.assistant-msg` DOM children completely flat while
+ * allowing React to skip reconciling all frozen chunks (`prev.blocks === next.blocks`)
+ * in O(1) instead of creating & diffing hundreds of block elements every frame.
+ */
+const MarkdownBlockChunk = memo(function MarkdownBlockChunk({
+  blocks,
+  startIndex,
+  links,
+  katexReady,
+}: BlockChunkProps) {
+  return (
+    <>
+      {blocks.map((block, offset) => {
+        const index = startIndex + offset;
+        return (
+          <MarkdownBlockView
+            key={index}
+            block={block}
+            links={links}
+            index={index}
+            katexReady={katexReady}
+          />
+        );
+      })}
+    </>
+  );
+}, (prev, next) => (
+  prev.blocks === next.blocks
+  && prev.startIndex === next.startIndex
+  && prev.katexReady === next.katexReady
+  && prev.links === next.links
+));
+
+interface CommittedPrefixState {
+  source: string;
+  offset: number;
+  /** Full frozen chunks of exact length BLOCK_CHUNK_SIZE — stable array refs forever! */
+  fullChunks: MarkdownBlock[][];
+  /** Partial committed tail (< BLOCK_CHUNK_SIZE) waiting to fill the next chunk. */
+  partialCommitted: MarkdownBlock[];
+  hasLinkDefs: boolean;
+}
+
+const EMPTY_LINKS: Links = {};
+
+function createEmptyPrefixState(): CommittedPrefixState {
+  return { source: '', offset: 0, fullChunks: [], partialCommitted: [], hasLinkDefs: false };
+}
+
+function appendToChunks(
+  prevFullChunks: MarkdownBlock[][],
+  prevPartial: MarkdownBlock[],
+  added: MarkdownBlock[],
+): { fullChunks: MarkdownBlock[][]; partialCommitted: MarkdownBlock[] } {
+  if (added.length === 0) {
+    return { fullChunks: prevFullChunks, partialCommitted: prevPartial };
+  }
+  const fullChunks = prevFullChunks.slice();
+  let current = prevPartial.length > 0 ? prevPartial.slice() : [];
+  for (let i = 0; i < added.length; i++) {
+    current.push(added[i]);
+    if (current.length === BLOCK_CHUNK_SIZE) {
+      fullChunks.push(current);
+      current = [];
+    }
+  }
+  return { fullChunks, partialCommitted: current };
+}
+
+function buildRenderChunks(
+  fullChunks: MarkdownBlock[][],
+  partialCommitted: MarkdownBlock[],
+  tailBlocks: MarkdownBlock[],
+): MarkdownBlock[][] {
+  if (partialCommitted.length === 0 && tailBlocks.length === 0) {
+    return fullChunks;
+  }
+  const chunks = fullChunks.slice();
+  let current = partialCommitted.length > 0 ? partialCommitted.slice() : [];
+  for (let i = 0; i < tailBlocks.length; i++) {
+    current.push(tailBlocks[i]);
+    if (current.length === BLOCK_CHUNK_SIZE) {
+      chunks.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
+/**
+ * Unified incremental block renderer used for BOTH streaming and completed states.
+ *
+ * Key optimizations:
+ * 1. Incremental prefix-freeze: completed top-level blocks separated from the
+ *    active tail by a non-list block are frozen into immutable 16-block chunks.
+ *    Streaming a 50-100 KB document lexes ONLY the last 1-2 blocks (O(1)) and
+ *    skips reconciling all frozen chunks in React via `MarkdownBlockChunk` memo.
+ * 2. Zero end-of-stream remount cliff: when `isStreaming` flips `true -> false`,
+ *    all previously committed blocks and `<CodeBlock>` instances remain mounted
+ *    with identical keys and DOM nodes; only the final tail block flips to
+ *    `active: false`.
+ */
+function BlockMarkdownContent({
+  content,
+  isStreaming,
+  katexReady,
+}: {
+  content: string;
+  isStreaming: boolean;
+  katexReady: boolean;
+}) {
+  const prefixRef = useRef<CommittedPrefixState>(createEmptyPrefixState());
+
   const parsed = useMemo(() => {
     try {
-      const tokens = markedInstance.lexer(content);
-      const visible = tokens.filter((token) => token.type !== 'space' && token.type !== 'def');
-      const lastIndex = visible.length - 1;
-      const blocks: StreamingMarkdownBlock[] = visible.map((token, index) => ({
+      const prev = prefixRef.current;
+      const canReusePrefix =
+        prev.offset > 0
+        && !prev.hasLinkDefs
+        && content.length >= prev.offset
+        && content.startsWith(prev.source);
+
+      let baseOffset = 0;
+      let fullChunks: MarkdownBlock[][] = [];
+      let partialCommitted: MarkdownBlock[] = [];
+      let tail = content;
+
+      if (canReusePrefix) {
+        const candidateTail = content.slice(prev.offset);
+        // If a newly arrived chunk introduces a link reference definition `[ref]: url`,
+        // fall back once to full-document lex so earlier blocks resolve the ref.
+        if (!LINK_DEF_LINE_RE.test(candidateTail)) {
+          baseOffset = prev.offset;
+          fullChunks = prev.fullChunks;
+          partialCommitted = prev.partialCommitted;
+          tail = candidateTail;
+        }
+      }
+
+      // Fast path: if streaming a single oversized unbroken paragraph (>2048 chars)
+      // with no blank-line or block-level structural markers, it will render as
+      // `StreamingPlainBlock` anyway — skip O(N) `marked.lexer(tail)` completely!
+      if (
+        isStreaming
+        && tail.length > MAX_ACTIVE_RICH_BLOCK_CHARS
+        && !tail.includes('\n\n')
+        && !BLOCK_STRUCTURE_RE.test(tail)
+        && !LINK_DEF_LINE_RE.test(tail)
+      ) {
+        const syntheticBlock: MarkdownBlock = {
+          type: 'paragraph',
+          raw: tail,
+          token: { type: 'paragraph', raw: tail, text: tail, tokens: [] } as Token,
+          active: true,
+          definitionsSignature: '',
+        };
+        return {
+          chunks: buildRenderChunks(fullChunks, partialCommitted, [syntheticBlock]),
+          links: EMPTY_LINKS,
+          failed: false,
+        };
+      }
+
+      const rawTokens = markedInstance.lexer(tail);
+      const links = rawTokens.links;
+      const hasLinks = hasAnyKeys(links);
+
+      // Find visible token indices in `rawTokens` so we can freeze closed prefix blocks.
+      const visibleRawIndices: number[] = [];
+      for (let i = 0; i < rawTokens.length; i++) {
+        const t = rawTokens[i];
+        if (t.type !== 'space' && t.type !== 'def') {
+          visibleRawIndices.push(i);
+        }
+      }
+
+      // Freeze every token strictly before the last non-list separator block
+      // (leaving at least the last 2 visible blocks unfrozen so loose lists and
+      // setext headings always parse identically to full-document Marked).
+      let freezeRawEnd = 0;
+      if (isStreaming && !hasLinks && visibleRawIndices.length >= 3) {
+        let separatorRawIdx = -1;
+        for (let v = visibleRawIndices.length - 2; v >= 1; v--) {
+          const rawIdx = visibleRawIndices[v];
+          if (rawTokens[rawIdx].type !== 'list') {
+            separatorRawIdx = rawIdx;
+            break;
+          }
+        }
+        if (separatorRawIdx > 0) {
+          freezeRawEnd = separatorRawIdx;
+        }
+      }
+
+      // Compute exact character advance for the newly frozen slice, verifying verbatim
+      // offset alignment against `tail` so `committedOffset` can never drift.
+      let nextFullChunks = fullChunks;
+      let nextPartial = partialCommitted;
+      let nextOffset = baseOffset;
+      if (freezeRawEnd > 0) {
+        let relPos = 0;
+        let alignedEnd = 0;
+        for (let i = 0; i < freezeRawEnd; i++) {
+          const rawStr = rawTokens[i].raw;
+          if (!tail.startsWith(rawStr, relPos)) {
+            break;
+          }
+          relPos += rawStr.length;
+          alignedEnd = i + 1;
+        }
+        if (alignedEnd > 0 && relPos > 0) {
+          const newlyFrozen: MarkdownBlock[] = [];
+          for (let i = 0; i < alignedEnd; i++) {
+            const tok = rawTokens[i];
+            if (tok.type === 'space' || tok.type === 'def') continue;
+            newlyFrozen.push({
+              type: tok.type,
+              raw: tok.raw,
+              token: tok,
+              active: false,
+              definitionsSignature: '',
+            });
+          }
+          if (newlyFrozen.length > 0) {
+            const updated = appendToChunks(fullChunks, partialCommitted, newlyFrozen);
+            nextFullChunks = updated.fullChunks;
+            nextPartial = updated.partialCommitted;
+            nextOffset = baseOffset + relPos;
+            prefixRef.current = {
+              source: content.slice(0, nextOffset),
+              offset: nextOffset,
+              fullChunks: nextFullChunks,
+              partialCommitted: nextPartial,
+              hasLinkDefs: false,
+            };
+          }
+          freezeRawEnd = alignedEnd;
+        } else {
+          freezeRawEnd = 0;
+        }
+      } else if (baseOffset === 0) {
+        prefixRef.current = {
+          source: '',
+          offset: 0,
+          fullChunks: [],
+          partialCommitted: [],
+          hasLinkDefs: hasLinks,
+        };
+      }
+
+      // Build tail blocks (typically only 1-2 blocks during steady-state streaming!).
+      const tailVisible: Token[] = [];
+      for (let i = freezeRawEnd; i < rawTokens.length; i++) {
+        const tok = rawTokens[i];
+        if (tok.type !== 'space' && tok.type !== 'def') {
+          tailVisible.push(tok);
+        }
+      }
+
+      const tailLastIdx = tailVisible.length - 1;
+      const tailBlocks: MarkdownBlock[] = tailVisible.map((token, idx) => ({
         type: token.type,
         raw: token.raw,
         token,
-        active: index === lastIndex,
-        definitionsSignature: referencedDefinitionsSignature(token, tokens.links),
+        active: isStreaming && idx === tailLastIdx,
+        definitionsSignature: hasLinks ? referencedDefinitionsSignature(token, links) : '',
       }));
+
       return {
-        blocks,
-        links: tokens.links,
+        chunks: buildRenderChunks(nextFullChunks, nextPartial, tailBlocks),
+        links: hasLinks ? links : EMPTY_LINKS,
         failed: false,
       };
     } catch {
+      prefixRef.current = createEmptyPrefixState();
       return {
-        blocks: [],
-        links: {} as Links,
+        chunks: [] as MarkdownBlock[][],
+        links: EMPTY_LINKS,
         failed: true,
       };
     }
-  }, [content]);
+  }, [content, isStreaming]);
 
   if (parsed.failed) {
     return <StreamingPlainBlock text={content} />;
@@ -280,82 +596,15 @@ function StreamingMarkdownContent({ content, katexReady }: { content: string; ka
 
   return (
     <>
-      {parsed.blocks.map((block, index) => (
-        <StreamingBlock
-          key={index}
-          block={block}
+      {parsed.chunks.map((chunk, chunkIdx) => (
+        <MarkdownBlockChunk
+          key={chunkIdx}
+          blocks={chunk}
+          startIndex={chunkIdx * BLOCK_CHUNK_SIZE}
           links={parsed.links}
-          index={index}
           katexReady={katexReady}
         />
       ))}
-    </>
-  );
-}
-
-function StaticMarkdownContent({ content, katexReady }: { content: string; katexReady: boolean }) {
-  // Parse markdown and extract code blocks (memoizing HTML per text segment).
-  const segments = useMemo(() => {
-    const segments: Array<
-      | { type: 'text'; html: { __html: string } }
-      | { type: 'code'; content: string; language?: string }
-    > = [];
-    const codeBlockRegex = /```(\w*)\n([\s\S]*?)```/g;
-    let lastIndex = 0;
-    let match;
-
-    while ((match = codeBlockRegex.exec(content)) !== null) {
-      if (match.index > lastIndex) {
-        const textContent = content.substring(lastIndex, match.index);
-        if (textContent.trim()) {
-          segments.push({ type: 'text', html: parseMarkdown(textContent) });
-        }
-      }
-
-      segments.push({
-        type: 'code',
-        content: match[2],
-        language: match[1] || 'plaintext',
-      });
-
-      lastIndex = match.index + match[0].length;
-    }
-
-    if (lastIndex < content.length) {
-      const remaining = content.substring(lastIndex);
-      const unclosedMatch = remaining.match(/```(\w*)\n([\s\S]*)$/);
-      if (unclosedMatch) {
-        const textBefore = remaining.substring(0, unclosedMatch.index);
-        if (textBefore.trim()) {
-          segments.push({ type: 'text', html: parseMarkdown(textBefore) });
-        }
-        segments.push({
-          type: 'code',
-          content: unclosedMatch[2],
-          language: unclosedMatch[1] || 'plaintext',
-        });
-      } else if (remaining.trim()) {
-        segments.push({ type: 'text', html: parseMarkdown(remaining) });
-      }
-    }
-
-    return segments;
-  }, [content, katexReady]);
-
-  return (
-    <>
-      {segments.map((segment, idx) => {
-        if (segment.type === 'code') {
-          return (
-            <CodeBlock
-              key={`code-${idx}`}
-              code={segment.content}
-              language={segment.language || 'plaintext'}
-            />
-          );
-        }
-        return <div key={`text-${idx}`} dangerouslySetInnerHTML={segment.html} />;
-      })}
     </>
   );
 }
@@ -365,8 +614,8 @@ function StaticMarkdownContent({ content, katexReady }: { content: string; katex
  *
  * Pass `plainText` to render content as preformatted text without any markdown
  * parsing (e.g. tool output that may contain markdown special chars like #).
- * While `isStreaming`, completed top-level blocks stay memoized and only the
- * active tail is reparsed.
+ * Uses an O(1) incremental prefix-freeze block parser while streaming and keeps
+ * completed blocks & `<CodeBlock>` instances mounted seamlessly on completion.
  */
 export const MarkdownContent = memo(function MarkdownContent({
   content,
@@ -374,8 +623,11 @@ export const MarkdownContent = memo(function MarkdownContent({
   plainText = false,
   isStreaming = false,
 }: MarkdownContentProps) {
-  const trimmedContent = useMemo(() => content.trimEnd(), [content]);
-  const maybeHasMath = !plainText && hasPotentialMathDelimiters(trimmedContent);
+  const normalizedContent = useMemo(() => {
+    const trimmed = content.trimEnd();
+    return trimmed.includes('\r') ? trimmed.replace(/\r\n?/g, '\n') : trimmed;
+  }, [content]);
+  const maybeHasMath = !plainText && hasPotentialMathDelimiters(normalizedContent);
   const [katexReady, setKatexReady] = useState(() => isKatexLoaded());
 
   useEffect(() => {
@@ -387,7 +639,7 @@ export const MarkdownContent = memo(function MarkdownContent({
     return subscribeKatexLoaded(() => setKatexReady(true));
   }, [maybeHasMath, katexReady]);
 
-  const handleClick = (e: React.MouseEvent) => {
+  const handleClick = useCallback((e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
     const a = target.closest('a');
     if (a && a.href) {
@@ -396,7 +648,7 @@ export const MarkdownContent = memo(function MarkdownContent({
         .then(({ openUrl }) => openUrl(a.href))
         .catch(console.error);
     }
-  };
+  }, []);
 
   if (plainText) {
     return (
@@ -405,16 +657,18 @@ export const MarkdownContent = memo(function MarkdownContent({
         style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}
         onClick={handleClick}
       >
-        {trimmedContent}
+        {normalizedContent}
       </div>
     );
   }
 
   return (
     <div className={className} onClick={handleClick}>
-      {isStreaming
-        ? <StreamingMarkdownContent content={trimmedContent} katexReady={katexReady} />
-        : <StaticMarkdownContent content={trimmedContent} katexReady={katexReady} />}
+      <BlockMarkdownContent
+        content={normalizedContent}
+        isStreaming={isStreaming}
+        katexReady={katexReady}
+      />
     </div>
   );
 });

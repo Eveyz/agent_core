@@ -36,6 +36,12 @@ pub(crate) enum AgentConversationApprovalUpdate {
         tool_input: serde_json::Value,
         danger_level: String,
         explanation: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_prefix_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggested_exact_rule: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        risk_flags: Vec<String>,
     },
     Resolved {
         conversation_id: String,
@@ -221,6 +227,9 @@ impl AgentConversationRuntime {
                 tool_input,
                 danger_level,
                 explanation,
+                suggested_prefix_rule,
+                suggested_exact_rule,
+                risk_flags,
             }
             | AgentEvent::SubagentApprovalRequired {
                 prompt_id,
@@ -228,6 +237,9 @@ impl AgentConversationRuntime {
                 tool_input,
                 danger_level,
                 explanation,
+                suggested_prefix_rule,
+                suggested_exact_rule,
+                risk_flags,
                 ..
             } => {
                 let approval = AgentConversationApprovalUpdate::Required {
@@ -239,6 +251,9 @@ impl AgentConversationRuntime {
                     tool_input,
                     danger_level,
                     explanation,
+                    suggested_prefix_rule,
+                    suggested_exact_rule,
+                    risk_flags,
                 };
                 turn.pending.insert(prompt_id, approval.clone());
                 Some(approval)
@@ -393,8 +408,11 @@ mod tests {
                 prompt_id: "approval".to_string(),
                 tool_name: "shell".to_string(),
                 tool_input: serde_json::json!({"cmd": "pytest"}),
-                danger_level: "medium".to_string(),
+                danger_level: "system".to_string(),
                 explanation: "Run tests".to_string(),
+                suggested_prefix_rule: Some("shell(\"pytest *\")".to_string()),
+                suggested_exact_rule: Some("shell(\"pytest\")".to_string()),
+                risk_flags: Vec::new(),
             },
         );
 

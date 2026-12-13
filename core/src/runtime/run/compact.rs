@@ -585,16 +585,29 @@ impl Run {
         let full_transcript = self.full_transcript.clone();
         let source_prefix_sha256 = self.transcript_hasher.finalize_hex();
         let model_window = self.context.raw_messages().to_vec();
+        self.model_window_dirty
+            .store(true, std::sync::atomic::Ordering::Release);
         // Invalidate queued snapshot writers before taking the shared lock.
-        // A writer already holding the lock completes first; this commit then
-        // replaces it. A queued writer observes the newer generation and skips.
-        self.session_snapshot_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Never overwrite the terminal sentinel (`u64::MAX`).
+        let Ok(prev_gen) = self.session_snapshot_gen.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |g| if g == u64::MAX { None } else { Some(g + 1) },
+        ) else {
+            return;
+        };
+        let generation = prev_gen + 1;
+        let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
+        let dirty_flag = self.model_window_dirty.clone();
+        let usage_snap = self.usage_snapshot.read().clone();
         match tokio::task::spawn_blocking(move || {
             let _guard = snapshot_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gen_arc.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                return Ok(false);
+            }
             session_manager.save_live_model_window_checkpoint_arc(
                 &session_id,
                 prompt_id.as_deref(),
@@ -602,11 +615,23 @@ impl Run {
                 &full_transcript,
                 &model_window,
                 Some(&source_prefix_sha256),
-            )
+            )?;
+            let _ = session_manager.save_usage_snapshot(&session_id, &usage_snap);
+            dirty_flag.store(false, std::sync::atomic::Ordering::Release);
+            Ok::<bool, anyhow::Error>(true)
         })
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(true)) => {
+                // Checkpoint is now durable in SQLite; release the temporary
+                // duplicate copy of the model window in production builds.
+                if !cfg!(test) {
+                    let mut mw = self.model_window_snapshot.write();
+                    mw.clear();
+                    mw.shrink_to_fit();
+                }
+            }
+            Ok(Ok(false)) => {}
             Ok(Err(error)) => {
                 tracing::warn!(%error, "failed to persist compacted model window");
             }

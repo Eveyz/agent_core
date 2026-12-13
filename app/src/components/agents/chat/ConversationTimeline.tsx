@@ -86,7 +86,11 @@ export interface ConversationTimelineProps {
   waitReason?: string | null;
   deliveryStatus: (messageId?: string, completedLabel?: string) => string | null;
   onSetInput: (val: string) => void;
-  onRespondApproval: (approval: AgentConversationApprovalRequired, choice: string) => void;
+  onRespondApproval: (
+    approval: AgentConversationApprovalRequired,
+    choice: string,
+    options?: { feedback?: string; usePrefix?: boolean },
+  ) => void;
   onRetryInterrupted: () => void;
   onMarkRead?: (sequence: number) => void;
   maxEntrySequence?: number;

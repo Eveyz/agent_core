@@ -21,7 +21,7 @@ use crate::hooks::HookRegistry;
 use crate::memory::MemoryManager;
 use crate::memory::reflection::ReflectionDaemon;
 use crate::mode::AgentMode;
-use crate::permission::{PermissionConfig, PermissionPolicy};
+use crate::permission::{LivePermissionStore, PermissionConfig, PermissionPolicy};
 use crate::prompt;
 use crate::reflector::Reflector;
 use crate::skills::SkillManager;
@@ -95,6 +95,9 @@ pub struct Brain {
     session_last_turn_at: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// Guard preventing overlapping Brain-owned background memory maintenance sweeps.
     maintenance_in_flight: Arc<std::sync::atomic::AtomicBool>,
+    /// Shared live permission store (survives `Arc::make_mut` config updates so
+    /// active Runs/Subagents hot-reload rules & share session approvals in O(1)).
+    live_permissions: Arc<LivePermissionStore>,
 }
 
 impl Brain {
@@ -137,6 +140,11 @@ impl Brain {
             );
         }
 
+        let live_permissions = Arc::new(LivePermissionStore::new(
+            config.permissions.clone(),
+            None,
+        ));
+
         Ok(Self {
             config,
             memory,
@@ -157,6 +165,7 @@ impl Brain {
             tool_execution_mode: ToolExecutionMode::Parallel,
             session_last_turn_at: Arc::new(Mutex::new(HashMap::new())),
             maintenance_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            live_permissions,
         })
     }
 
@@ -184,7 +193,19 @@ impl Brain {
     pub fn load_config(path: &str) -> Result<Self> {
         let config =
             Config::load(path).with_context(|| format!("failed to load config: {path}"))?;
-        Self::from_config(config)
+        let brain = Self::from_config(config)?;
+        brain.set_config_path(PathBuf::from(path));
+        Ok(brain)
+    }
+
+    /// Return the shared [`LivePermissionStore`] backing all Runs on this Brain.
+    pub fn live_permissions(&self) -> Arc<LivePermissionStore> {
+        Arc::clone(&self.live_permissions)
+    }
+
+    /// Configure the on-disk `config.toml` path for persistent permission rules.
+    pub fn set_config_path(&self, path: PathBuf) {
+        self.live_permissions.set_config_path(path);
     }
 
     fn build_memory(config: &Config) -> Option<Arc<Mutex<MemoryManager>>> {
@@ -602,6 +623,8 @@ impl Brain {
             }
         }
         self.reflector = Self::build_reflector(&config);
+        self.live_permissions
+            .update_config(config.permissions.clone());
         self.config = config;
     }
 
@@ -802,9 +825,19 @@ impl Brain {
         registry
     }
 
-    /// Build a fresh PermissionPolicy for a Run (from config defaults).
+    /// Build a PermissionPolicy backed by this Brain's shared [`LivePermissionStore`].
     pub fn build_permission_policy(&self) -> PermissionPolicy {
-        PermissionPolicy::with_builtin_defaults().with_config(&self.config.permissions)
+        PermissionPolicy::from_live_store(self.live_permissions.clone(), None, None)
+    }
+
+    /// Build a session- and workspace-scoped PermissionPolicy backed by this
+    /// Brain's shared [`LivePermissionStore`].
+    pub fn build_permission_policy_for(
+        &self,
+        session_id: Option<String>,
+        workspace_dir: Option<PathBuf>,
+    ) -> PermissionPolicy {
+        PermissionPolicy::from_live_store(self.live_permissions.clone(), session_id, workspace_dir)
     }
 
     /// The recovery engine (stateless strategy, shared).
@@ -1004,6 +1037,26 @@ impl Brain {
 
     pub fn set_permission_mode(&mut self, mode: crate::permission::PermissionMode) {
         self.config.permissions.mode = mode;
+    }
+
+    /// Create a lightweight, isolated clone of this [`Brain`] for unattended or
+    /// scoped runs (such as scheduled tasks) without mutating the parent Brain's
+    /// active model, mode, or live permission store and without reloading memory
+    /// or skill catalogs.
+    pub fn clone_with_permission_override(
+        &self,
+        model: Option<&str>,
+        mode: AgentMode,
+        permissions: PermissionConfig,
+    ) -> Result<Self> {
+        let mut cloned = self.clone();
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            cloned.switch_model(m)?;
+        }
+        cloned.current_mode = Arc::new(Mutex::new(mode));
+        cloned.config.permissions = permissions.clone();
+        cloned.live_permissions = Arc::new(LivePermissionStore::new(permissions, None));
+        Ok(cloned)
     }
 }
 
@@ -1254,5 +1307,33 @@ default = { model_id = "mock" }
         assert!(brain.has_reflection_daemon());
         assert!(brain.reflection_config_error().is_none());
         assert_eq!(brain.reflection_effective_model(), Some("test/default"));
+    }
+
+    #[test]
+    fn clone_with_permission_override_isolates_mode_and_permissions() {
+        let brain = Brain::from_config(test_config()).unwrap();
+        brain.set_mode(AgentMode::Build);
+        let mut perm = brain.permissions().clone();
+        perm.mode = crate::permission::PermissionMode::Standard;
+        perm.sandbox_mode = crate::permission::OsSandboxMode::ReadOnly;
+
+        let scoped = brain
+            .clone_with_permission_override(Some("test/default"), AgentMode::Ask, perm)
+            .unwrap();
+        assert_eq!(scoped.mode(), AgentMode::Ask);
+        assert_eq!(brain.mode(), AgentMode::Build);
+        assert_eq!(
+            scoped.permissions().sandbox_mode,
+            crate::permission::OsSandboxMode::ReadOnly
+        );
+        assert_eq!(
+            scoped.live_permissions().config_snapshot().sandbox_mode,
+            crate::permission::OsSandboxMode::ReadOnly
+        );
+        assert!(
+            brain
+                .clone_with_permission_override(Some("nonexistent/model"), AgentMode::Ask, PermissionConfig::default())
+                .is_err()
+        );
     }
 }

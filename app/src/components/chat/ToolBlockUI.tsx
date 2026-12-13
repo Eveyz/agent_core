@@ -1,9 +1,13 @@
 import { useState, useMemo, useEffect, memo, useCallback } from 'react';
-import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import { formatTime } from '../../utils/format';
 import { MarkdownContent } from './MarkdownContent';
 import { CodeBlock } from './CodeBlock';
+import {
+  CollapsibleRegion,
+  handleDisclosureKeyDown,
+  useCollapsiblePresence,
+} from './CollapsiblePanel';
 import { useTranslation } from 'react-i18next';
 import { getToolIcon } from './toolIcons';
 import { parseMcpToolName, progressiveToolVerbKey, basename as pathBasename } from './turnHelpers';
@@ -218,6 +222,11 @@ const ToolBlockUI = memo(function ToolBlockUI({
   const rowActive = Boolean(active || isPreparing);
   const [collapsed, setCollapsed] = useState(true);
   const [copied, setCopied] = useState(false);
+  const bodyPresence = useCollapsiblePresence(!collapsed && isExpandable);
+
+  const toggleCollapsed = useCallback(() => {
+    if (isExpandable) setCollapsed((c) => !c);
+  }, [isExpandable]);
 
   useEffect(() => {
     if (!active && is_error) {
@@ -242,14 +251,14 @@ const ToolBlockUI = memo(function ToolBlockUI({
   }, [copied]);
 
   const formattedArgs = useMemo(() => {
-    if (collapsed || !args) return '';
+    if (!bodyPresence.mounted || !args) return '';
     if (typeof args === 'string') return args;
     try {
       return JSON.stringify(args, null, 2);
     } catch {
       return String(args);
     }
-  }, [collapsed, args]);
+  }, [bodyPresence.mounted, args]);
 
   const displayLabel = useMemo(() => {
     // preparing = model still composing tool args; show the same progressive
@@ -372,9 +381,9 @@ const ToolBlockUI = memo(function ToolBlockUI({
   const hideInput = isSearch || name.startsWith('todo_') || name.startsWith('skill_') || name === 'archival_memory_search' || name === 'conversation_search';
 
   const jsonResult = useMemo(() => {
-    if (!result || isSearch) return null;
+    if (!bodyPresence.mounted || !result || isSearch) return null;
     return tryFormatJson(result);
-  }, [result, isSearch]);
+  }, [bodyPresence.mounted, result, isSearch]);
 
   const ToolIcon = getToolIcon(name);
   const isSearching = rowActive && (name === 'tavily_search' || name === 'webfetch');
@@ -383,9 +392,11 @@ const ToolBlockUI = memo(function ToolBlockUI({
     <div className="step-block">
       <div
         className={`step-row ${rowActive ? 'step-row-active' : ''} ${is_error ? 'step-row-error' : ''} ${isExpandable ? 'step-row-pointer' : 'step-row-default'}`}
-        onClick={() => {
-          if (isExpandable) setCollapsed(!collapsed);
-        }}
+        role={isExpandable ? 'button' : undefined}
+        tabIndex={isExpandable ? 0 : undefined}
+        aria-expanded={isExpandable ? !collapsed : undefined}
+        onClick={toggleCollapsed}
+        onKeyDown={isExpandable ? (e) => handleDisclosureKeyDown(e, toggleCollapsed) : undefined}
       >
         <ToolIcon
           size={13}
@@ -406,16 +417,17 @@ const ToolBlockUI = memo(function ToolBlockUI({
             <span className="approval-status-badge status-denied approval-badge-style">{t('chat.tools.denied')}</span>
           )}
           {isExpandable && (
-            collapsed ? (
-              <ChevronRightIcon size={12} className="step-chevron" />
-            ) : (
-              <ChevronDownIcon size={12} className="step-chevron" />
-            )
+            <ChevronRightIcon
+              size={12}
+              aria-hidden="true"
+              className={`step-chevron${!collapsed ? ' is-open' : ''}`}
+            />
           )}
         </div>
       </div>
-      {!collapsed && isExpandable && (
-        <div className="step-body">
+      <CollapsibleRegion presence={bodyPresence}>
+        {() => (
+          <div className="step-body">
           {formattedArgs && !hideInput && (
             <div className="tool-section">
               <div className="tool-io-panel">
@@ -484,7 +496,8 @@ const ToolBlockUI = memo(function ToolBlockUI({
             </div>
           )}
         </div>
-      )}
+        )}
+      </CollapsibleRegion>
     </div>
   );
 });

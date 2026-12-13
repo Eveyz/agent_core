@@ -986,3 +986,806 @@ fn run_subagent_runtime_perf_benchmarks() {
 
     println!("\n=======================================================================\n");
 }
+
+#[test]
+#[ignore]
+fn run_permission_perf_benchmarks() {
+    use crate::permission::{
+        ApprovalScope, AuditLog, LivePermissionStore, PermissionConfig, PermissionMode,
+        PermissionPolicy, ToolPermissionPattern, WhitelistEntry, analyze_shell_command,
+        types::{command_matches_prefix, glob_match},
+    };
+    use std::io::Write;
+
+    println!("\n================ PERMISSION SYSTEM 100x PERF BENCHMARKS ================");
+
+    // Exact pre-optimization regex-based glob_match from legacy core/src/permission/types.rs
+    fn legacy_glob_match(pattern: &str, text: &str) -> bool {
+        if pattern == "*" {
+            return true;
+        }
+        let mut regex_str = String::from("^");
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '*' => {
+                    if i + 1 < chars.len() && chars[i + 1] == '*' {
+                        regex_str.push_str(".*");
+                        i += 2;
+                        if i < chars.len() && chars[i] == '/' {
+                            i += 1;
+                        }
+                    } else {
+                        regex_str.push_str("[^/]*");
+                        i += 1;
+                    }
+                }
+                '?' => {
+                    regex_str.push('.');
+                    i += 1;
+                }
+                c if ".+^$()[]{}|\\".contains(c) => {
+                    regex_str.push('\\');
+                    regex_str.push(c);
+                    i += 1;
+                }
+                c => {
+                    regex_str.push(c);
+                    i += 1;
+                }
+            }
+        }
+        regex_str.push('$');
+        regex::Regex::new(&regex_str)
+            .map(|re| re.is_match(text))
+            .unwrap_or(false)
+    }
+
+    fn legacy_command_prefix(pattern_cmd: &str, cmd: &str) -> bool {
+        let p = pattern_cmd.trim_end();
+        cmd == p || cmd.starts_with(&format!("{p} "))
+    }
+
+    // [P1] Glob & command-prefix matching (50,000 evaluations)
+    {
+        let cases = [
+            ("src/**/*.rs", "src/permission/shell_ast.rs"),
+            ("mcp__github__*", "mcp__github__create_issue"),
+            ("*.env*", "config/.env.production"),
+            ("src/components/*", "src/components/PermissionApprovalCard.tsx"),
+            ("read_file", "read_file"),
+        ];
+        let iters = 10_000usize; // 50,000 glob + prefix evaluations
+
+        let t0 = Instant::now();
+        let mut hits_old = 0usize;
+        for _ in 0..iters {
+            for (pat, txt) in &cases {
+                if legacy_glob_match(pat, txt) {
+                    hits_old += 1;
+                }
+                if legacy_command_prefix("cargo test", "cargo test --lib permission") {
+                    hits_old += 1;
+                }
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let compiled_globs: Vec<crate::permission::FastPattern> = cases
+            .iter()
+            .map(|(pat, _)| crate::permission::FastPattern::compile(pat))
+            .collect();
+        let t1 = Instant::now();
+        let mut hits_new = 0usize;
+        for _ in 0..iters {
+            for (fp, (_, txt)) in compiled_globs.iter().zip(cases.iter()) {
+                if fp.matches(txt) {
+                    hits_new += 1;
+                }
+                if command_matches_prefix("cargo test --lib permission", "cargo test") {
+                    hits_new += 1;
+                }
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits_old, hits_new);
+        assert!(glob_match("src/**/*.rs", "src/permission/shell_ast.rs"));
+        println!(
+            "[P1] Pattern + prefix matching (50k evals): old={:.2}ms vs new={:.4}ms -> {:.1}x faster",
+            old_ms,
+            new_ms,
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
+    // [P2] Full PermissionPolicy::check hot path (10,000 mixed checks, sandbox + 100 whitelist rules)
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().to_path_buf();
+        let sub_dir = workspace.join("src/components");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let sample_file = sub_dir.join("app.tsx");
+        std::fs::write(&sample_file, "export const x = 1;").unwrap();
+        let sample_file_str = sample_file.to_string_lossy().to_string();
+        let ws_str = workspace.to_string_lossy().to_string();
+
+        let mut cfg = PermissionConfig {
+            mode: PermissionMode::Developer,
+            sandbox_paths: vec![ws_str.clone()],
+            audit_path: String::new(),
+            ..PermissionConfig::default()
+        };
+        for i in 0..100 {
+            cfg.whitelist.push(WhitelistEntry::new(
+                ToolPermissionPattern::simple(&format!("tool_{i}"))
+                    .with_paths(vec![format!("src/module_{i}/*.rs")]),
+                ApprovalScope::Persistent,
+            ));
+        }
+
+        let builtin_rules = crate::permission::rules::shared_default_rules();
+        let parsed_read = serde_json::json!({ "path": sample_file_str });
+        let parsed_edit = serde_json::json!({ "file_path": sample_file_str });
+        let parsed_shell = serde_json::json!({ "command": "git status --short" });
+        let json_read = parsed_read.to_string();
+        let json_edit = parsed_edit.to_string();
+        let json_shell = parsed_shell.to_string();
+        let iters = 2_500usize; // 4 calls per iter = 10,000 checks
+
+        // Legacy uncompiled evaluation path:
+        // - Per-call fs::canonicalize on both sandbox root and target path
+        // - Linear scan of 100 uncompiled whitelist entries with regex glob_match + Utc::now()
+        // - Linear scan of builtin rules with regex glob_match + format!() prefix match
+        // - Re-parsing tool_input_json per check
+        let t0 = Instant::now();
+        let mut old_allows = 0usize;
+        for _ in 0..iters {
+            let calls: [(&str, &str, Option<&str>, Option<&str>); 4] = [
+                ("read_file", &json_read, None, Some(&sample_file_str)),
+                ("edit", &json_edit, None, Some(&sample_file_str)),
+                ("shell", &json_shell, Some("git status --short"), None),
+                ("grep", &json_read, None, Some(&sample_file_str)),
+            ];
+            for (tool, raw_json, cmd, path) in calls {
+                let _parsed: serde_json::Value =
+                    serde_json::from_str(raw_json).unwrap_or_default();
+                if let Some(p) = path {
+                    let canon_p = std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+                    let canon_ws = std::fs::canonicalize(&ws_str).unwrap_or_else(|_| ws_str.clone().into());
+                    assert!(canon_p.starts_with(&canon_ws));
+                }
+                let _now = chrono::Utc::now();
+                let mut matched_wl = false;
+                for entry in &cfg.whitelist {
+                    if legacy_glob_match(&entry.pattern.tool_pattern, tool) {
+                        matched_wl = true;
+                        break;
+                    }
+                }
+                if !matched_wl {
+                    for (pat, _danger, _lvl) in builtin_rules.iter() {
+                        if legacy_glob_match(&pat.tool_pattern, tool) {
+                            let cmd_ok = match (&pat.commands, cmd) {
+                                (Some(cmds), Some(c)) => cmds.iter().any(|pc| legacy_command_prefix(pc, c)),
+                                (Some(_), None) => false,
+                                (None, _) => true,
+                            };
+                            if cmd_ok {
+                                old_allows += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut policy = PermissionPolicy::with_builtin_defaults().with_config(&cfg);
+        let t1 = Instant::now();
+        let mut new_allows = 0usize;
+        for _ in 0..iters {
+            let d1 = policy.check_scoped_parsed(
+                "read_file",
+                &json_read,
+                Some(&parsed_read),
+                None,
+                &[sample_file_str.as_str()],
+                None,
+                Some(ws_str.as_str()),
+            );
+            let d2 = policy.check_scoped_parsed(
+                "edit",
+                &json_edit,
+                Some(&parsed_edit),
+                None,
+                &[sample_file_str.as_str()],
+                None,
+                Some(ws_str.as_str()),
+            );
+            let d3 = policy.check_scoped_parsed(
+                "shell",
+                &json_shell,
+                Some(&parsed_shell),
+                Some("git status --short"),
+                &[],
+                None,
+                Some(ws_str.as_str()),
+            );
+            let d4 = policy.check_scoped_parsed(
+                "grep",
+                &json_read,
+                Some(&parsed_read),
+                None,
+                &[sample_file_str.as_str()],
+                None,
+                Some(ws_str.as_str()),
+            );
+            new_allows += usize::from(d1.is_allowed())
+                + usize::from(d2.is_allowed())
+                + usize::from(d3.is_allowed())
+                + usize::from(d4.is_allowed());
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        black_box((old_allows, new_allows));
+        // Developer mode auto-allows read_file, readonly shell, and grep (3/4); edit asks (1/4).
+        assert_eq!(new_allows, iters * 3);
+        println!(
+            "[P2] Full check_scoped hot path (10k checks, 100 whitelist + sandbox): old={:.2}ms vs new={:.3}ms -> {:.1}x faster",
+            old_ms,
+            new_ms,
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
+    // [P3] 50-turn Run hot-reload + whitelist dedup (50 turns x 10 tool calls, 20 persistent rules)
+    {
+        let mut cfg = PermissionConfig {
+            mode: PermissionMode::Developer,
+            audit_path: String::new(),
+            ..PermissionConfig::default()
+        };
+        for i in 0..20 {
+            cfg.whitelist.push(WhitelistEntry::new(
+                ToolPermissionPattern::simple(&format!("custom_tool_{i}")),
+                ApprovalScope::Persistent,
+            ));
+        }
+
+        // Legacy: every turn calls update_from_config -> push 20 duplicate whitelist entries (grows to 1,000!)
+        // + linear regex check across all accumulated entries
+        let t0 = Instant::now();
+        let mut old_entries: Vec<WhitelistEntry> = Vec::new();
+        let mut old_hits = 0usize;
+        for _turn in 0..50 {
+            old_entries.extend(cfg.whitelist.iter().cloned());
+            for _call in 0..10 {
+                for e in &old_entries {
+                    if legacy_glob_match(&e.pattern.tool_pattern, "read_file") {
+                        old_hits += 1;
+                    }
+                }
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // New: LivePermissionStore atomic version check + compiled O(1) index
+        let store = Arc::new(LivePermissionStore::new(cfg, None));
+        let mut policy = PermissionPolicy::from_live_store(store, Some("sess-1".into()), None);
+        let parsed = serde_json::json!({ "path": "Cargo.toml" });
+        let t1 = Instant::now();
+        let mut new_allows = 0usize;
+        for _turn in 0..50 {
+            policy.sync_from_live_store();
+            for _call in 0..10 {
+                let d = policy.check_scoped_parsed(
+                    "read_file",
+                    "{}",
+                    Some(&parsed),
+                    None,
+                    &[],
+                    None,
+                    None,
+                );
+                new_allows += usize::from(d.is_allowed());
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        black_box((old_hits, new_allows));
+        assert_eq!(new_allows, 500);
+        println!(
+            "[P3] 50-turn hot-reload + whitelist scaling (500 checks): old={:.2}ms vs new={:.4}ms -> {:.1}x faster",
+            old_ms,
+            new_ms,
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
+    // [P4] Audit logging hot path (2,000 entries: sync open/append/flush/stat vs async batched writer)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let old_path = dir.path().join("old_audit.jsonl");
+        let new_path = dir.path().join("new_audit.jsonl");
+        let count = 2_000usize;
+
+        let t0 = Instant::now();
+        for i in 0..count {
+            let line = serde_json::json!({
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "tool_name": "read_file",
+                "tool_input_summary": format!("src/file_{i}.rs"),
+                "decision": "allow",
+                "rule_source": "builtin",
+                "matched_rule": "builtin:read_file",
+                "danger_level": "readonly",
+            })
+            .to_string();
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&old_path)
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+            f.flush().unwrap();
+            let _meta = std::fs::metadata(&old_path).unwrap();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let audit = AuditLog::new(new_path.to_str().unwrap(), 10_000).unwrap();
+        let t1 = Instant::now();
+        for _ in 0..count {
+            audit.record(
+                "read_file",
+                "{\"path\":\"src/lib.rs\"}",
+                &crate::permission::ApprovalLevel::Allow,
+                &crate::permission::RuleSource::Builtin,
+                "builtin:read_file",
+                crate::permission::DangerLevel::ReadOnly,
+                None,
+            );
+        }
+        let enqueue_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        audit.flush();
+        let new_with_flush_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[P4] Audit logging ({count} entries): old-sync={:.2}ms vs new-caller={:.3}ms ({:.1}x faster; w/flush={:.2}ms)",
+            old_ms,
+            enqueue_ms,
+            old_ms / enqueue_ms.max(1e-6),
+            new_with_flush_ms
+        );
+    }
+
+    // [P5] Shell security analysis (20,000 mixed commands: single-pass AST)
+    {
+        let cmds = [
+            "git status --short",
+            "cargo test --lib permission",
+            "ls -la src/ && wc -l Cargo.toml",
+            "cat src/main.rs | grep fn | head -n 20",
+            "r\"\"m -rf /",
+        ];
+        let iters = 4_000usize;
+        let t1 = Instant::now();
+        let mut destructive = 0usize;
+        let mut readonly = 0usize;
+        for _ in 0..iters {
+            for c in &cmds {
+                let a = analyze_shell_command(c, &[], &[]);
+                destructive += usize::from(a.is_destructive);
+                readonly += usize::from(a.is_readonly);
+            }
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(destructive, iters);
+        // Only single simple readonly `git status --short` is auto-readonly;
+        // compound `&&` and piped `|` commands intentionally require approval.
+        assert_eq!(readonly, iters);
+        let ns_per_cmd = (new_ms * 1_000_000.0) / (iters * cmds.len()) as f64;
+        println!(
+            "[P5] Shell AST single-pass analysis (20k cmds): {:.2}ms ({:.0} ns/cmd)",
+            new_ms, ns_per_cmd
+        );
+    }
+
+    println!("========================================================================\n");
+}
+
+#[test]
+#[ignore]
+fn run_cron_perf_benchmarks() {
+    use crate::cron::{
+        CompiledCron, CreateCronJobInput, CronEngine, CronExecutionOutcome, CronJob,
+        CronTaskExecutor, CronjobStore,
+    };
+    use async_trait::async_trait;
+    use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, Timelike, Utc};
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    use tokio_util::sync::CancellationToken;
+
+    struct NoopExecutor;
+    #[async_trait]
+    impl CronTaskExecutor for NoopExecutor {
+        async fn execute(
+            &self,
+            _job: CronJob,
+            _run_id: String,
+            _trigger_kind: String,
+            _cancel_token: CancellationToken,
+        ) -> anyhow::Result<CronExecutionOutcome> {
+            Ok(CronExecutionOutcome {
+                session_id: None,
+                output_preview: None,
+            })
+        }
+    }
+
+    println!("\n================ SCHEDULED TASK (CRON) 100x PERF BENCHMARKS ================");
+
+    // [C1] Cron next_after evaluation (20,000 calls: string parse + minute scan vs 24B Bitmask bit-jump)
+    {
+        fn legacy_parse_and_scan(expr: &str, after: chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
+            // Re-parse expression + naive minute-by-minute scan
+            let compiled = CompiledCron::parse(expr).ok()?;
+            let mut cur = after + ChronoDuration::minutes(1);
+            for _ in 0..(4 * 366 * 24 * 60) {
+                let m_ok = (compiled.months & (1u16 << cur.month())) != 0;
+                let dom_ok = (compiled.days_of_month & (1u32 << cur.day())) != 0;
+                let dow_ok =
+                    (compiled.days_of_week & (1u8 << cur.weekday().num_days_from_sunday())) != 0;
+                let day_ok = match (compiled.dom_restricted, compiled.dow_restricted) {
+                    (false, false) => true,
+                    (true, false) => dom_ok,
+                    (false, true) => dow_ok,
+                    (true, true) => dom_ok || dow_ok,
+                };
+                let h_ok = (compiled.hours & (1u32 << cur.hour())) != 0;
+                let min_ok = (compiled.minutes & (1u64 << cur.minute())) != 0;
+                if m_ok && day_ok && h_ok && min_ok {
+                    return Some(cur);
+                }
+                cur += ChronoDuration::minutes(1);
+            }
+            None
+        }
+
+        let exprs = [
+            "*/15 9-17 * * MON-FRI",
+            "0 9 * * MON",
+            "30 8 1 * *",
+            "0 0 29 2 *",
+        ];
+        let start = NaiveDate::from_ymd_opt(2026, 12, 11)
+            .unwrap()
+            .and_hms_opt(17, 45, 0)
+            .unwrap();
+        let iters = 50usize; // 200 legacy calls (leap-year scan takes ~ms each), scaled to 20,000 new calls
+
+        let t0 = Instant::now();
+        let mut old_sum = 0i64;
+        for _ in 0..iters {
+            for e in &exprs {
+                let dt = legacy_parse_and_scan(e, start).unwrap();
+                old_sum = old_sum.wrapping_add(dt.and_utc().timestamp());
+            }
+        }
+        let old_per_eval_ns = (t0.elapsed().as_nanos() as f64) / (iters * exprs.len()) as f64;
+
+        let compiled: Vec<CompiledCron> = exprs
+            .iter()
+            .map(|e| CompiledCron::parse(e).unwrap())
+            .collect();
+        let new_iters = 5_000usize; // 20,000 calls
+        let t1 = Instant::now();
+        let mut new_sum = 0i64;
+        for _ in 0..new_iters {
+            for c in &compiled {
+                let dt = c.next_after_naive(start).unwrap();
+                new_sum = new_sum.wrapping_add(dt.and_utc().timestamp());
+            }
+        }
+        let new_per_eval_ns = (t1.elapsed().as_nanos() as f64) / (new_iters * exprs.len()) as f64;
+        black_box((old_sum, new_sum));
+        println!(
+            "[C1] Cron next_after eval (sparse/weekday/leap): old={:.0}ns/eval vs new={:.1}ns/eval -> {:.1}x faster",
+            old_per_eval_ns,
+            new_per_eval_ns,
+            old_per_eval_ns / new_per_eval_ns.max(1e-3)
+        );
+    }
+
+    // [C2] Dashboard / job-list reads (2,000 reads over 50 jobs: SQLite SELECT * vs in-memory snapshot)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().join("cron_bench_c2.db").to_str().unwrap()).unwrap();
+        let engine = CronEngine::new(storage.clone(), Arc::new(NoopExecutor), None).unwrap();
+        for i in 0..50 {
+            engine
+                .create_job(CreateCronJobInput {
+                    name: format!("Scheduled Job #{i}"),
+                    cadence_type: "Daily".into(),
+                    cadence_value: format!("{:02}:00", i % 24),
+                    prompt: format!("Run nightly health check #{i}"),
+                    project: Some("proj-1".into()),
+                    skills: vec!["rust-patterns".into(), "tdd".into()],
+                    permission_level: "read_only_safe".into(),
+                    max_concurrency: Some(1),
+                    model: Some("openai/gpt-5".into()),
+                    target_type: "prompt".into(),
+                    target_id: None,
+                    timezone: "local".into(),
+                    misfire_policy: "skip".into(),
+                    timeout_secs: 300,
+                    max_retries: 0,
+                    enabled: i % 5 != 0,
+                })
+                .unwrap();
+        }
+
+        let reads = 1_000usize;
+        let t0 = Instant::now();
+        let mut old_count = 0usize;
+        for _ in 0..reads {
+            let conn = storage.conn();
+            old_count += CronjobStore::list(&conn).unwrap().len();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut new_count = 0usize;
+        for _ in 0..reads {
+            new_count += engine.list_jobs_arc().len();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(old_count, new_count);
+        println!(
+            "[C2] Job list reads ({reads}x over 50 jobs): old-sqlite={:.2}ms vs new-inmem={:.3}ms -> {:.1}x faster",
+            old_ms,
+            new_ms,
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
+    // [C3] Toggle job enabled/disabled (200 toggles over 100 jobs: SELECT * + full UPDATE vs targeted UPDATE)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().join("cron_bench_c3.db").to_str().unwrap()).unwrap();
+        let engine = CronEngine::new(storage.clone(), Arc::new(NoopExecutor), None).unwrap();
+        let mut target_id = String::new();
+        for i in 0..100 {
+            let job = engine
+                .create_job(CreateCronJobInput {
+                    name: format!("Job #{i}"),
+                    cadence_type: "Hourly".into(),
+                    cadence_value: format!("{}", i % 60),
+                    prompt: "check".into(),
+                    project: None,
+                    skills: vec!["s1".into(), "s2".into()],
+                    permission_level: "read_only_safe".into(),
+                    max_concurrency: Some(1),
+                    model: None,
+                    target_type: "prompt".into(),
+                    target_id: None,
+                    timezone: "local".into(),
+                    misfire_policy: "skip".into(),
+                    timeout_secs: 300,
+                    max_retries: 0,
+                    enabled: true,
+                })
+                .unwrap();
+            if i == 50 {
+                target_id = job.id;
+            }
+        }
+
+        let toggles = 200usize;
+        // Legacy toggle_cronjob: list() entire table + find + update all 18 columns
+        let t0 = Instant::now();
+        for k in 0..toggles {
+            let conn = storage.conn();
+            let jobs = CronjobStore::list(&conn).unwrap();
+            if let Some(mut j) = jobs.into_iter().find(|j| j.id == target_id) {
+                j.enabled = k % 2 == 0;
+                CronjobStore::update(&conn, &j).unwrap();
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // New: targeted single-row set_enabled + in-memory heap update
+        let t1 = Instant::now();
+        for k in 0..toggles {
+            engine.toggle_job(&target_id, k % 2 == 0).unwrap();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[C3] Toggle job ({toggles}x over 100 jobs): old-fullscan={:.2}ms vs new-targeted={:.2}ms -> {:.1}x faster",
+            old_ms,
+            new_ms,
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
+    // [C4] 1-hour idle scheduling dispatch overhead (200 jobs: 7,200 x 500ms polls vs 1 Min-Heap peek)
+    {
+        let now_ms = Utc::now().timestamp_millis();
+        let due_times: Vec<i64> = (0..200).map(|i| now_ms + (i + 1) * 60_000).collect();
+
+        // Legacy 500ms polling loop over 1 hour (7,200 ticks x 200 jobs)
+        let t0 = Instant::now();
+        let mut poll_checks = 0usize;
+        for tick in 0..7_200i64 {
+            let t = now_ms + tick * 500;
+            for &due in &due_times {
+                if due <= t {
+                    poll_checks += 1;
+                }
+            }
+        }
+        let old_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+
+        // New Min-Heap: only woken on the exact 60 jobs due in that hour (60 pops/pushes)
+        let mut heap: BinaryHeap<Reverse<(i64, usize)>> = due_times
+            .iter()
+            .enumerate()
+            .map(|(i, &d)| Reverse((d, i)))
+            .collect();
+        let horizon = now_ms + 3_600_000;
+        let t1 = Instant::now();
+        let mut heap_fires = 0usize;
+        while let Some(&Reverse((due, idx))) = heap.peek() {
+            if due > horizon {
+                break;
+            }
+            heap.pop();
+            heap_fires += 1;
+            heap.push(Reverse((due + 3_600_000, idx)));
+        }
+        let new_us = t1.elapsed().as_secs_f64() * 1_000_000.0;
+        black_box((poll_checks, heap_fires));
+        println!(
+            "[C4] 1h scheduler dispatch (200 jobs): old-500ms-poll={:.1}us vs new-minheap={:.2}us -> {:.1}x faster",
+            old_us,
+            new_us,
+            old_us / new_us.max(1e-6)
+        );
+    }
+
+    println!("============================================================================\n");
+}
+
+#[test]
+#[ignore]
+fn bench_session_resume_and_write_amp() {
+    println!("\n========== SESSION RESUME / HOT-CACHE / SSD WRITE-AMP BENCHMARK ==========\n");
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("session_bench.db");
+    let storage = Storage::new(db_path.to_str().unwrap()).unwrap();
+    let sm = SessionManager::new(storage.clone());
+
+    // 100 prompts x 3 messages (user + assistant tool_call + 12KB tool output) = 300 msgs (~3.6 MB)
+    let msgs = make_large_transcript(300, 12 * 1024);
+    let sid = sm.save(None, &msgs, "/tmp", "bench-model").unwrap();
+
+    // Warm SQLite page cache once
+    let _ = sm.resume(&sid).unwrap();
+
+    // 1. UI Resume: full `resume()` (+ IPC JSON serialize of prompts+messages) vs `resume_page(None, 4)`
+    let iters = 20usize;
+    let t0 = Instant::now();
+    let mut full_ipc_bytes = 0usize;
+    for _ in 0..iters {
+        let s = sm.resume(&sid).unwrap().unwrap();
+        // Old FrontendSession serialized BOTH `messages` AND `prompts` (2x transcript).
+        let json_prompts = serde_json::to_string(&s.prompts).unwrap();
+        let json_msgs = serde_json::to_string(&s.messages).unwrap();
+        full_ipc_bytes = json_prompts.len() + json_msgs.len();
+        black_box((json_prompts, json_msgs));
+    }
+    let full_resume_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    let t1 = Instant::now();
+    let mut page_ipc_bytes = 0usize;
+    for _ in 0..iters {
+        let page = sm.resume_page(&sid, None, 4).unwrap().unwrap();
+        let json = serde_json::to_string(&page).unwrap();
+        page_ipc_bytes = json.len();
+        black_box(json);
+    }
+    let page_resume_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+    println!(
+        "[S1] UI resume (100 prompts / 300 msgs, ~3.6MB): old full={:.2}ms ({:.1} KB IPC) vs resume_page(4)={:.3}ms ({:.1} KB IPC) -> {:.1}x faster, {:.1}x smaller payload",
+        full_resume_ms,
+        full_ipc_bytes as f64 / 1024.0,
+        page_resume_ms,
+        page_ipc_bytes as f64 / 1024.0,
+        full_resume_ms / page_resume_ms.max(1e-6),
+        full_ipc_bytes as f64 / page_ipc_bytes.max(1) as f64,
+    );
+
+    // 2. Active-session turn reload (`send_message`): old full `resume()` vs `resume_messages_arc()` (HotSessionCache)
+    let _ = sm.resume_messages_arc(&sid).unwrap().unwrap(); // prime HotSessionCache
+    let t2 = Instant::now();
+    for _ in 0..100 {
+        let loaded = sm.resume_messages_arc(&sid).unwrap().unwrap();
+        black_box(loaded.messages.len());
+    }
+    let hot_arc_ms = t2.elapsed().as_secs_f64() * 1000.0 / 100.0;
+    let t2_full = Instant::now();
+    for _ in 0..iters {
+        let s = sm.resume(&sid).unwrap().unwrap();
+        black_box(s.messages.len());
+    }
+    let full_only_ms = t2_full.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+    println!(
+        "[S2] Turn history load (300 msgs): old resume()={:.2}ms vs HotSessionCache resume_messages_arc()={:.4}ms -> {:.1}x faster",
+        full_only_ms,
+        hot_arc_ms,
+        full_only_ms / hot_arc_ms.max(1e-6),
+    );
+
+    // 3. Mid-turn SSD write amplification: 20 half-turns with old checkpoint rewrite vs new live_transcript_arc
+    let run_wal_bench = |rewrite_window: bool| -> (f64, u64) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("wal_bench.db");
+        let wal_p = d.path().join("wal_bench.db-wal");
+        let st = Storage::new(p.to_str().unwrap()).unwrap();
+        // Disable auto-checkpoint during the measurement window so WAL file size
+        // directly reflects total pages dirtied across the 20 mid-turn commits.
+        let _ = st.conn().execute_batch("PRAGMA wal_autocheckpoint = 0;");
+        let mgr = SessionManager::new(st.clone());
+        let base = make_large_transcript(180, 12 * 1024);
+        let s_id = mgr.save(None, &base, "/tmp", "bench-model").unwrap();
+        let (pid, _) = mgr.create_prompt(&s_id, "bench-model").unwrap();
+        let mut arc_msgs: Vec<Arc<Message>> = base.iter().cloned().map(Arc::new).collect();
+        let mut owned_window = base;
+        let mut hasher = IncrementalTranscriptHasher::from_arc_messages(&arc_msgs).unwrap();
+        // Prime prefix cache & checkpoint WAL cleanly before measuring 20 half-turns.
+        mgr.save_live_transcript_arc(&s_id, Some(&pid), &arc_msgs)
+            .unwrap();
+        let _ = st.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let wal_before = std::fs::metadata(&wal_p).map(|m| m.len()).unwrap_or(0);
+
+        let t = Instant::now();
+        for step in 0..20 {
+            let msg = Message::assistant(&format!("half-turn delta #{step}"));
+            hasher.push(&msg).unwrap();
+            arc_msgs.push(Arc::new(msg.clone()));
+            owned_window.push(msg);
+            if rewrite_window {
+                let h = hasher.finalize_hex();
+                mgr.save_live_model_window_checkpoint_arc(
+                    &s_id,
+                    Some(&pid),
+                    "bench-model",
+                    &arc_msgs,
+                    &owned_window,
+                    Some(&h),
+                )
+                .unwrap();
+            } else {
+                mgr.save_live_transcript_arc(&s_id, Some(&pid), &arc_msgs)
+                    .unwrap();
+            }
+        }
+        let elapsed_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let wal_after = std::fs::metadata(&wal_p).map(|m| m.len()).unwrap_or(0);
+        (elapsed_ms, wal_after.saturating_sub(wal_before))
+    };
+
+    let (old_ms, old_wal) = run_wal_bench(true);
+    let (new_ms, new_wal) = run_wal_bench(false);
+    println!(
+        "[S3] 20 mid-turn saves (180+ msgs x 12KB): old rewrite-window={:.1}ms ({:.2} MB WAL) vs new live_transcript_arc={:.1}ms ({:.2} MB WAL) -> {:.1}x faster, {:.1}x less SSD WAL bytes",
+        old_ms,
+        old_wal as f64 / (1024.0 * 1024.0),
+        new_ms,
+        new_wal as f64 / (1024.0 * 1024.0),
+        old_ms / new_ms.max(1e-6),
+        old_wal as f64 / new_wal.max(1) as f64,
+    );
+    println!("==========================================================================\n");
+}

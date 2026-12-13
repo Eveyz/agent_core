@@ -34,6 +34,12 @@ export const selectActiveSessionEntries = createSelector(
   (entries, sessionId) => (sessionId ? entries[sessionId] ?? EMPTY_ENTRIES : EMPTY_ENTRIES),
 );
 
+export function selectStructureRevision(state: Rootish): number {
+  const sessionId = state.project.activeSessionId;
+  if (!sessionId) return 0;
+  return state.chat.structureRevision?.[sessionId] ?? 0;
+}
+
 export const selectActiveSessionTodos = createSelector(
   [(state: Rootish) => state.chat.todo, sid],
   (todo, sessionId) => (sessionId ? todo[sessionId] ?? EMPTY_TODOS : EMPTY_TODOS),
@@ -70,7 +76,11 @@ export function selectEntryById(state: Rootish, entryId: string): ChatEntry | un
   if (!list) return undefined;
   let index = entryIndexes.get(list);
   if (!index) {
-    index = new Map(list.map((entry) => [entry.id, entry]));
+    index = new Map<string, ChatEntry>();
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      index.set(entry.id, entry);
+    }
     entryIndexes.set(list, index);
   }
   return index.get(entryId);
@@ -144,16 +154,30 @@ export function pendingApprovalEqual(
   );
 }
 
-export const selectActivePendingApproval = createSelector(
+const EMPTY_PENDING_APPROVALS: ApprovalBlock[] = [];
+
+function pendingApprovalArraysEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!pendingApprovalEqual(a[i] as ApprovalBlock | null, b[i] as ApprovalBlock | null)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export const selectPendingApprovals = createSelector(
   [selectActiveSessionEntries, (state: Rootish) => state.chat.subagents, sid],
-  (entries, subagentsMap, sessionId): ApprovalBlock | null => {
-    if (!sessionId) return null;
+  (entries, subagentsMap, sessionId): ApprovalBlock[] => {
+    if (!sessionId) return EMPTY_PENDING_APPROVALS;
     const subagents = subagentsMap[sessionId] ?? EMPTY_SUBAGENTS;
+    const list: ApprovalBlock[] = [];
     for (const entry of entries) {
       if (entry.type !== 'turn' || !entry.blocks) continue;
       for (const b of entry.blocks) {
         if (b.type === 'approval' && b.status === 'pending') {
-          return b;
+          list.push(b);
         }
       }
     }
@@ -161,12 +185,26 @@ export const selectActivePendingApproval = createSelector(
       if (!sa.blocks) continue;
       for (const b of sa.blocks) {
         if (b.type === 'approval' && b.status === 'pending') {
-          return b;
+          list.push(
+            b.subagent_name
+              ? b
+              : { ...b, subagent_id: sa.id, subagent_name: sa.role_name || sa.id.slice(0, 8) },
+          );
         }
       }
     }
-    return null;
-  }
+    return list.length > 0 ? list : EMPTY_PENDING_APPROVALS;
+  },
+  {
+    memoizeOptions: {
+      resultEqualityCheck: pendingApprovalArraysEqual,
+    },
+  },
+);
+
+export const selectActivePendingApproval = createSelector(
+  [selectPendingApprovals],
+  (approvals): ApprovalBlock | null => approvals[0] ?? null,
 );
 
 export type ClarificationBlock = Extract<import('./types').TurnBlock, { type: 'clarification' }>;

@@ -88,6 +88,7 @@ pub fn build_provider_body_with_base_url(
             temperature,
             max_tokens,
             thinking_enabled,
+            reasoning_effort,
             supports_images,
         ),
     }
@@ -213,6 +214,14 @@ fn build_chat_completions_body_with_base_url(
     //   during Turn N keep the exact same `content: visible` on Turn N+1 instead of
     //   flipping to `<think>…</think>\nvisible` (which invalidates prefix KV cache).
     // - Final / blocked prose assistant replies do not re-feed old CoT tokens on later turns.
+    let is_post_prose_nudge = |next: Option<&Message>| -> bool {
+        next.is_some_and(|m| {
+            m.role == Role::System
+                && m.content.as_deref().is_some_and(|c| {
+                    c.starts_with("[System]") || c.starts_with("[Runtime requirement]")
+                })
+        })
+    };
     let has_historical_thinking = messages.iter().enumerate().any(|(idx, m)| {
         if m.role != Role::Assistant {
             return false;
@@ -222,8 +231,8 @@ fn build_chat_completions_body_with_base_url(
             return false;
         }
         let before_last_user = last_user_idx.is_some_and(|u| idx < u);
-        let prose_only_followed =
-            !m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()) && idx + 1 < messages.len();
+        let prose_only_followed = !m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+            && is_post_prose_nudge(messages.get(idx + 1));
         before_last_user || prose_only_followed
     });
     // Mid-conversation system nudges immediately after a prose-only assistant
@@ -233,7 +242,7 @@ fn build_chat_completions_body_with_base_url(
     let has_post_prose_system = messages.windows(2).any(|pair| {
         pair[0].role == Role::Assistant
             && !pair[0].tool_calls.as_ref().is_some_and(|c| !c.is_empty())
-            && pair[1].role == Role::System
+            && is_post_prose_nudge(Some(&pair[1]))
     });
     let api_messages = if has_images
         || has_active_reasoning_tools
@@ -244,7 +253,7 @@ fn build_chat_completions_body_with_base_url(
     {
         let mut out: Vec<Value> = Vec::with_capacity(messages.len());
         for (idx, msg) in messages.iter().enumerate() {
-            let after_prose_assistant = msg.role == Role::System
+            let after_prose_assistant = is_post_prose_nudge(Some(msg))
                 && out.last().is_some_and(|prev| {
                     prev.get("role").and_then(Value::as_str) == Some("assistant")
                         && prev.get("tool_calls").is_none()
@@ -287,7 +296,7 @@ fn build_chat_completions_body_with_base_url(
             let is_prose_only_assistant = msg.role == Role::Assistant
                 && !msg.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
             let strip_historical_think = last_user_idx.is_some_and(|u| idx < u)
-                || (is_prose_only_assistant && idx + 1 < messages.len());
+                || (is_prose_only_assistant && is_post_prose_nudge(messages.get(idx + 1)));
             out.push(chat_completions_message_value(
                 msg,
                 has_images,
@@ -761,7 +770,8 @@ fn build_responses_body(
     if thinking_enabled || reasoning_effort.is_some() {
         let mut reasoning = json!({ "summary": "auto" });
         if let Some(effort) = reasoning_effort {
-            reasoning["effort"] = json!(effort);
+            let normalized = normalize_openai_responses_effort(model_id, effort);
+            reasoning["effort"] = json!(normalized);
         }
         body["reasoning"] = reasoning;
         body["include"] = json!(["reasoning.encrypted_content"]);
@@ -787,6 +797,39 @@ fn build_responses_body(
         body["tools"] = json!(mapped);
     }
     body
+}
+
+fn normalize_openai_responses_effort<'a>(model_id: &str, effort: &'a str) -> &'a str {
+    let lower = effort.trim();
+    if lower.eq_ignore_ascii_case("max") {
+        // OpenAI Responses API accepts low / medium / high (and xhigh on GPT-5/Codex).
+        let id = model_id.to_ascii_lowercase();
+        if id.starts_with("gpt-5") || id.contains("codex") {
+            return "xhigh";
+        }
+        return "high";
+    }
+    if lower.eq_ignore_ascii_case("xhigh") {
+        let id = model_id.to_ascii_lowercase();
+        if id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") {
+            return "high";
+        }
+    }
+    lower
+}
+
+fn anthropic_thinking_budget_for_effort(reasoning_effort: Option<&str>) -> u32 {
+    match reasoning_effort
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("low") => 4_096,
+        Some("medium") => 10_240,
+        Some("high") => 24_576,
+        Some("xhigh") => 32_768,
+        Some("max") => 48_000,
+        _ => 10_000,
+    }
 }
 
 fn anthropic_blocks_from_content(content: Value) -> Vec<Value> {
@@ -856,6 +899,7 @@ fn build_anthropic_messages_body(
     temperature: Option<f64>,
     max_tokens: Option<u32>,
     thinking_enabled: bool,
+    reasoning_effort: Option<&str>,
     supports_images: bool,
 ) -> Value {
     let include_images = supports_images;
@@ -958,8 +1002,11 @@ fn build_anthropic_messages_body(
         }
     }
 
-    let effective_max_tokens = if thinking_enabled {
-        max_tokens.unwrap_or(16_384).max(12_000)
+    let thinking_active = thinking_enabled || reasoning_effort.is_some();
+    let desired_budget = anthropic_thinking_budget_for_effort(reasoning_effort);
+    let effective_max_tokens = if thinking_active {
+        let min_for_budget = desired_budget.saturating_add(4_096).max(12_000);
+        max_tokens.unwrap_or(16_384).max(min_for_budget)
     } else {
         max_tokens.unwrap_or(8_192)
     };
@@ -973,8 +1020,8 @@ fn build_anthropic_messages_body(
     if !system_parts.is_empty() {
         body["system"] = json!(system_parts.join("\n\n"));
     }
-    if thinking_enabled {
-        let budget = 10_000
+    if thinking_active {
+        let budget = desired_budget
             .min(effective_max_tokens.saturating_sub(2_048))
             .max(1_024);
         body["thinking"] = json!({
@@ -1124,6 +1171,7 @@ mod tests {
             None,
             Some(2048),
             true,
+            None,
             true,
         );
         assert_eq!(body["system"].as_str(), Some("sys"));
@@ -1301,6 +1349,7 @@ mod tests {
             Some(0.7),
             Some(8_192),
             true,
+            None,
             false,
         );
 
@@ -1364,6 +1413,7 @@ mod tests {
             Some(0.2),
             None,
             false,
+            None,
             false,
         );
         assert_eq!(body["temperature"], 0.2);

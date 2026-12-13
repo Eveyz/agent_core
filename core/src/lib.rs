@@ -18,10 +18,12 @@ pub mod mcp;
 pub mod memory;
 pub mod mode;
 pub mod model_capabilities;
+pub mod model_discovery;
 pub mod paths;
 pub mod permission;
 pub mod project;
 pub mod prompt;
+pub mod provider_catalog;
 pub mod reflector;
 pub mod runtime;
 pub mod session;
@@ -91,6 +93,16 @@ pub use model_capabilities::{
     DEFAULT_CONTEXT_TOKENS, ModelCapabilities, format_context_label, lookup_capabilities,
     resolve_context_tokens, resolve_max_output_tokens, resolve_supports_images,
 };
+pub use model_discovery::{
+    CapabilitySource, ConnectionTestResponse, DiscoverModelsRequest, DiscoverModelsResponse,
+    DiscoveredModel, discover_provider_models, resolve_effective_capabilities,
+    test_provider_connection,
+};
+pub use provider_catalog::{
+    AuthKind, DiscoveryMode, ProviderCategory, ProviderPresetInfo, RecommendedModel,
+    RegionalEndpoint, ThinkingWireStyle, all_provider_presets, match_preset, preset_by_id,
+    resolve_thinking_wire,
+};
 pub use tokio_util::sync::CancellationToken;
 pub use tools::{Tool, ToolRegistry, ToolUpdateFn, build_tool_by_name};
 pub use types::{
@@ -108,7 +120,12 @@ pub use compressor::{
     CompressionResult, Compressor, RollingSummary, SummarizeRequest, SummaryFiles, TurnSummary,
     merge_summary,
 };
-pub use cron::{CronJob, CronJobRun, CronjobStore};
+pub use cron::{
+    CompiledCron, CreateCronJobInput, CronDashboardSnapshot, CronDashboardStats, CronEngine,
+    CronEvent, CronEventCallback, CronExecutionOutcome, CronJob, CronJobRun, CronJobView,
+    CronPermissionProfile, CronScheduler, CronTargetType, CronTaskExecutor, CronTimezone,
+    CronjobStore, MisfirePolicy, SchedulePreview, ScheduleSpec, cron_session_id, preview_schedule,
+};
 pub use error_recovery::{RecoveryAction, RecoveryContext, RecoveryEngine};
 pub use eval::{
     CollectOpts, EvalMode, EvalRunOptions, HARNESS_FAIL_TAGS, HarnessConfig, ModelInfo, RunLedger,
@@ -121,12 +138,15 @@ pub use mcp::{
 };
 pub use permission::{
     ApprovalChoice, ApprovalLevel, ApprovalPrompt, ApprovalScope, AuditEntry, AuditLog, AuditStats,
-    ConfigRule, DangerLevel, PermissionConfig, PermissionDecision, PermissionMode,
+    CommandAnalysis, ConfigRule, DangerLevel, LivePermissionStore, OsSandboxMode, OsSandboxSpec,
+    PermissionConfig, PermissionDecision, PermissionGovernanceSnapshot, PermissionMode,
     PermissionPolicy, PermissionRule, RuleSource, ToolPermissionPattern, WhitelistEntry,
-    WhitelistManager, is_destructive_command,
+    WhitelistManager, analyze_shell_command, is_destructive_command, is_readonly_command,
+    os_sandbox_available, os_sandbox_backend_name,
 };
 pub use project::{
-    Project, ProjectManager, default_project_path, documents_dir, sanitize_project_folder_name,
+    Project, ProjectManager, SidebarSessionMeta, default_project_path, documents_dir,
+    sanitize_project_folder_name,
 };
 pub use reflector::{Digester, Reflector, Suggestion, SuggestionAction, SuggestionKind};
 pub use runtime::{
@@ -139,8 +159,9 @@ pub use runtime::{
 };
 pub use rusqlite;
 pub use session::{
-    Prompt, Session, SessionArtifact, SessionCounts, SessionManager, SessionMeta,
-    SubagentResultLike, classify_artifact_kind, is_trackable_session_artifact,
+    LoadedSessionTranscript, Prompt, PromptHeader, Session, SessionArtifact, SessionCounts,
+    SessionManager, SessionMeta, SessionPage, SubagentResultLike, classify_artifact_kind,
+    is_trackable_session_artifact,
 };
 pub use workspace_isolation::{
     ApplyBackReport, IsolatedWorkspaceProvision, IsolationKind, SessionWorkspaceMode,

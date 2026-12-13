@@ -602,6 +602,73 @@ Shenzhen ok
     const turn = state.entries['s-cache'].find((entry) => entry.type === 'turn');
     expect(turn?.cacheHitRate).toBe(0.84);
   });
+
+  it('records generation_metrics events and restores persisted tokensPerSec on resume', async () => {
+    const { reducer, userMessageSent, runIdSet, agentEventsBatch } = await loadModules();
+    let state = reducer(undefined, { type: '@@INIT' });
+    state = reducer(state, userMessageSent({ text: 'explain rust', model: 'm1', sessionId: 's-speed' }));
+    state = reducer(state, runIdSet({ runId: 'run-speed', sessionId: 's-speed' }));
+    state = reducer(
+      state,
+      agentEventsBatch([
+        { event: 'turn_started', run_id: 'run-speed', turn_id: 'turn-1', index: 0 },
+        {
+          event: 'model_streaming',
+          run_id: 'run-speed',
+          turn_id: 'turn-1',
+          message_id: 'msg-1',
+          delta: { Text: 'Ownership ensures memory safety.' },
+        },
+        {
+          event: 'generation_metrics',
+          run_id: 'run-speed',
+          turn_id: 'turn-1',
+          output_tokens: 180,
+          duration_ms: 3000,
+          tokens_per_sec: 60.0,
+        },
+      ]),
+    );
+
+    const liveTurn = state.entries['s-speed'].find((entry) => entry.type === 'turn');
+    expect(liveTurn?.tokensPerSec).toBe(60.0);
+    expect(liveTurn?.outputTokens).toBe(180);
+    expect(liveTurn?.generationMs).toBe(3000);
+    expect(liveTurn?.streamStartedAt).toBeUndefined();
+
+    // Hydrating from persisted prompts restores latest assistant tokensPerSec.
+    let restored = reducer(undefined, { type: '@@INIT' });
+    restored = reducer(restored, {
+      type: 'project/resumeSession/fulfilled',
+      payload: {
+        meta: { id: 's-speed-restore' },
+        messages: [],
+        prompts: [{
+          id: 'p-speed',
+          session_id: 's-speed-restore',
+          turn_index: 1,
+          status: 'completed',
+          model: 'openai/gpt-4o',
+          token_usage: {},
+          started_at: null,
+          ended_at: null,
+          created_at: '',
+          messages: [
+            { role: 'user', content: 'run diagnostics' },
+            { role: 'assistant', content: 'step 1', metadata: { tokensPerSec: 32.5, outputTokens: 65, generationMs: 2000 } },
+            { role: 'tool', content: 'ok', tool_call_id: 'c1', name: 'bash' },
+            { role: 'assistant', content: 'final answer', metadata: { tokensPerSec: 74.2, outputTokens: 148, generationMs: 1995 } },
+          ],
+        }],
+      },
+      meta: { arg: 's-speed-restore' },
+    });
+
+    const restoredTurn = restored.entries['s-speed-restore'].find((entry) => entry.type === 'turn');
+    expect(restoredTurn?.tokensPerSec).toBe(74.2);
+    expect(restoredTurn?.outputTokens).toBe(148);
+    expect(restoredTurn?.generationMs).toBe(1995);
+  });
 });
 
 describe('runtime notice and error events', () => {
@@ -1273,5 +1340,205 @@ describe('durable multi-plan todos', () => {
     const thinkingBlocks = turn?.blocks?.filter((b) => b.type === 'thinking') ?? [];
     expect(thinkingBlocks).toHaveLength(1);
     expect(thinkingBlocks[0].type === 'thinking' && thinkingBlocks[0].message_id).toBe('msg-2');
+  });
+});
+
+describe('paginated session resume, cron force refresh, and memory hygiene', () => {
+  it('re-hydrates an already-loaded cron session when resumeSession is dispatched with force: true', async () => {
+    const { reducer } = await loadModules();
+    const { resumeSession } = await import('../project/projectSlice');
+
+    const makePrompt = (id: string, turnIndex: number, text: string) => ({
+      id,
+      session_id: 'cron-1',
+      turn_index: turnIndex,
+      model: 'm1',
+      status: 'completed',
+      token_usage: {},
+      started_at: null,
+      ended_at: null,
+      created_at: '2026-01-01T00:00:00Z',
+      messages: [
+        { role: 'user', content: text },
+        { role: 'assistant', content: `Reply to ${text}` },
+      ],
+    });
+
+    let state = reducer(undefined, { type: '@@INIT' });
+    state = reducer(
+      state,
+      resumeSession.fulfilled(
+        {
+          meta: { id: 'cron-1', title: 'Cron', session_type: 'cron' } as any,
+          prompts: [makePrompt('p0', 0, 'Run 1')],
+          total_prompts: 1,
+          has_more: false,
+          oldest_turn_index: 0,
+        },
+        'req-1',
+        'cron-1',
+      ),
+    );
+    expect(state.allPrompts['cron-1']).toHaveLength(1);
+
+    // Without force: skips overwriting already-loaded session entries
+    state = reducer(
+      state,
+      resumeSession.fulfilled(
+        {
+          meta: { id: 'cron-1', title: 'Cron', session_type: 'cron' } as any,
+          prompts: [makePrompt('p0', 0, 'Run 1'), makePrompt('p1', 1, 'Run 2')],
+          total_prompts: 2,
+          has_more: false,
+          oldest_turn_index: 0,
+        },
+        'req-2',
+        'cron-1',
+      ),
+    );
+    expect(state.allPrompts['cron-1']).toHaveLength(1);
+
+    // With force: true: replaces entries with fresh backend tail page
+    state = reducer(
+      state,
+      resumeSession.fulfilled(
+        {
+          meta: { id: 'cron-1', title: 'Cron', session_type: 'cron' } as any,
+          prompts: [makePrompt('p0', 0, 'Run 1'), makePrompt('p1', 1, 'Run 2')],
+          total_prompts: 2,
+          has_more: false,
+          oldest_turn_index: 0,
+        },
+        'req-3',
+        { sessionId: 'cron-1', force: true },
+      ),
+    );
+    expect(state.allPrompts['cron-1']).toHaveLength(2);
+    expect(state.entries['cron-1'].some((e) => e.text === 'Run 2')).toBe(true);
+  });
+
+  it('prepends older pages via fetchOlderPrompts and preserves live subagents', async () => {
+    const { reducer } = await loadModules();
+    const { resumeSession, fetchOlderPrompts } = await import('../project/projectSlice');
+
+    const makePrompt = (id: string, turnIndex: number) => ({
+      id,
+      session_id: 's-page',
+      turn_index: turnIndex,
+      model: 'm1',
+      status: 'completed',
+      token_usage: {},
+      started_at: null,
+      ended_at: null,
+      created_at: '2026-01-01T00:00:00Z',
+      messages: [
+        { role: 'user', content: `Turn ${turnIndex}` },
+        { role: 'assistant', content: `Answer ${turnIndex}` },
+      ],
+    });
+
+    let state = reducer(undefined, { type: '@@INIT' });
+    state = reducer(
+      state,
+      resumeSession.fulfilled(
+        {
+          meta: { id: 's-page', title: 'Long Session' } as any,
+          prompts: [makePrompt('p2', 2), makePrompt('p3', 3)],
+          total_prompts: 4,
+          has_more: true,
+          oldest_turn_index: 2,
+          prompt_headers: [0, 1, 2, 3].map((idx) => ({
+            id: `p${idx}`,
+            session_id: 's-page',
+            turn_index: idx,
+            model: 'm1',
+            status: 'completed',
+            started_at: null,
+            ended_at: null,
+            created_at: '2026-01-01T00:00:00Z',
+            user_preview: `Turn ${idx}`,
+          })),
+        },
+        'req-1',
+        's-page',
+      ),
+    );
+
+    // Simulate a live running subagent tracked in state.subagents (respect Immer frozen state)
+    state = {
+      ...state,
+      subagents: {
+        ...state.subagents,
+        's-page': {
+          'live-call-1': {
+            id: 'live-call-1',
+            role_name: 'explorer',
+            task: 'Scan files',
+            status: 'working',
+            blocks: [],
+            startTime: 1000,
+          },
+        },
+      },
+    };
+
+    expect(state.hasMorePrompts?.['s-page']).toBe(true);
+    expect(state.oldestTurnIndex?.['s-page']).toBe(2);
+    expect(state.promptHeaders?.['s-page']).toHaveLength(4);
+
+    state = reducer(
+      state,
+      fetchOlderPrompts.fulfilled(
+        {
+          meta: { id: 's-page', title: 'Long Session' } as any,
+          prompts: [makePrompt('p0', 0), makePrompt('p1', 1)],
+          total_prompts: 4,
+          has_more: false,
+          oldest_turn_index: 0,
+        },
+        'req-2',
+        { sessionId: 's-page', beforeTurnIndex: 2, limit: 4 },
+      ),
+    );
+
+    expect(state.allPrompts['s-page'].map((p) => p.id)).toEqual(['p0', 'p1', 'p2', 'p3']);
+    expect(state.hasMorePrompts?.['s-page']).toBe(false);
+    expect(state.oldestTurnIndex?.['s-page']).toBe(0);
+    // Live subagent must NOT be wiped by rebuildEntries during pagination!
+    expect(state.subagents['s-page']['live-call-1']?.status).toBe('working');
+  });
+
+  it('reclaims per-run tracking maps on terminal events while preserving lastRunId', async () => {
+    const { reducer, userMessageSent, runIdSet, agentEventsBatch } = await loadModules();
+    let state = reducer(undefined, { type: '@@INIT' });
+
+    // Run 1 completes
+    state = reducer(state, userMessageSent({ text: 'first', model: 'm1', sessionId: 's1' }));
+    state = reducer(state, runIdSet({ runId: 'run-1', sessionId: 's1' }));
+    state = reducer(
+      state,
+      agentEventsBatch([
+        { event: 'turn_started', run_id: 'run-1', seq: 1, event_id: 'e1', turn_id: 't1', index: 0 },
+        { event: 'run_completed', run_id: 'run-1', seq: 2, event_id: 'e2', final_text: 'ok1' },
+      ]),
+    );
+    expect(state.lastRunId.s1).toBe('run-1');
+    expect(state.lastSeqByRun['run-1']).toBe(2);
+    expect(state.appliedEventIdsByRun['run-1']).toBeUndefined();
+
+    // Run 2 starts & completes -> older finished run-1 mapping & lastSeqByRun are pruned
+    state = reducer(state, userMessageSent({ text: 'second', model: 'm1', sessionId: 's1' }));
+    state = reducer(state, runIdSet({ runId: 'run-2', sessionId: 's1' }));
+    state = reducer(
+      state,
+      agentEventsBatch([
+        { event: 'turn_started', run_id: 'run-2', seq: 1, event_id: 'e3', turn_id: 't2', index: 0 },
+        { event: 'run_completed', run_id: 'run-2', seq: 2, event_id: 'e4', final_text: 'ok2' },
+      ]),
+    );
+    expect(state.lastRunId.s1).toBe('run-2');
+    expect(state.runIdToSessionId['run-1']).toBeUndefined();
+    expect(state.lastSeqByRun['run-1']).toBeUndefined();
+    expect(state.appliedEventIdsByRun['run-2']).toBeUndefined();
   });
 });

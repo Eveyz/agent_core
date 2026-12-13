@@ -118,7 +118,7 @@ mod tests {
         let mut policy = make_policy();
         policy.mode = PermissionMode::Paranoid;
         let result = policy.check("read_file", "{}", None, None, None);
-        assert!(result.needs_approval() || result.is_allowed());
+        assert!(result.needs_approval(), "Paranoid mode must ask for read_file, got {result:?}");
     }
 
     #[test]
@@ -128,7 +128,7 @@ mod tests {
             ToolPermissionPattern::simple("shell"),
             ApprovalScope::Persistent,
         ));
-        policy.blacklist.push(ToolPermissionPattern::simple("shell"));
+        policy.add_blacklist(ToolPermissionPattern::simple("shell"));
         let result = policy.check("shell", r#"{"command":"ls"}"#, Some("ls"), None, None);
         assert!(result.is_denied());
     }

@@ -1,8 +1,8 @@
 #![allow(deprecated)]
 use crate::hooks::{HookRegistry, PreToolResult};
 use crate::permission::{
-    ApprovalChoice, ApprovalScope, PermissionDecision, PermissionPolicy, ToolPermissionPattern,
-    WhitelistEntry,
+    ApprovalChoice, ApprovalScope, DangerLevel, PermissionDecision, PermissionPolicy,
+    ToolPermissionPattern,
 };
 use crate::runtime::ApprovalResolver;
 use crate::runtime::input::{
@@ -133,38 +133,49 @@ impl<'a> ToolOrchestrator<'a> {
             let tool_preflight_t0 = Instant::now();
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or_default();
 
-            // Hard Plan/Ask mode write guard: even if the LLM ignores prompt
-            // instructions in Plan mode, never allow `write_file` outside the
-            // bare planning artifact whitelist (`plan.md`, `implementation_plan.md`,
-            // `walkthrough.md`, `task.md`).
-            if self.agent_mode != crate::mode::AgentMode::Build
-                && matches!(call.function.name.as_str(), "write_file" | "write_to_file")
-            {
-                let target_path = args
-                    .get("path")
-                    .or_else(|| args.get("file_path"))
-                    .or_else(|| args.get("TargetFile"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !self.agent_mode.allows_write_path(target_path) {
+            // Hard Plan/Ask mode write & external-mutation guard: even if the LLM
+            // ignores prompt instructions in Ask/Plan mode, never allow `write_file`
+            // outside the bare planning artifact whitelist, nor mutating tools or
+            // external MCP tools that could alter remote state.
+            if self.agent_mode != crate::mode::AgentMode::Build {
+                if matches!(call.function.name.as_str(), "write_file" | "write_to_file") {
+                    let target_path = args
+                        .get("path")
+                        .or_else(|| args.get("file_path"))
+                        .or_else(|| args.get("TargetFile"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !self.agent_mode.allows_write_path(target_path) {
+                        results[i] = Some(format!(
+                            "Permission denied: {:?} mode only permits writing bare planning artifacts \
+                             (plan.md, implementation_plan.md, walkthrough.md, task.md). \
+                             Refused to write '{}'. Switch to Build mode to modify workspace files.",
+                            self.agent_mode, target_path
+                        ));
+                        continue;
+                    }
+                } else if call.function.name.starts_with("mcp__")
+                    || matches!(
+                        call.function.name.as_str(),
+                        "edit" | "shell" | "repl" | "skill_run_script"
+                    )
+                {
                     results[i] = Some(format!(
-                        "Permission denied: {:?} mode only permits writing bare planning artifacts \
-                         (plan.md, implementation_plan.md, walkthrough.md, task.md). \
-                         Refused to write '{}'. Switch to Build mode to modify workspace files.",
-                        self.agent_mode, target_path
+                        "Permission denied: {:?} mode blocks '{}' because it can modify workspace or external state. \
+                         Switch to Build mode to execute it.",
+                        self.agent_mode, call.function.name
                     ));
                     continue;
                 }
             }
 
-            // Permission check — layered: Deny → Ask(with approval) → Allow
+            // Permission check — layered: Hard Boundary → Blacklist → Yolo → Whitelist → Config → Guard → Mode → Builtin → Ask
             // Extract command/path/host for fine-grained matching; these are
             // also reused below to scope any approval the user grants, so that
             // e.g. allowing one `shell` command does not allow every command.
-            // For `repl`, synthesize a fingerprint from language+action+code.
             let command_owned = invocation_command(&call.function.name, &args);
             let command = command_owned.as_deref();
-            let paths = invocation_paths(&args);
+            let paths = extract_tool_paths(&call.function.name, &args);
             let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
             let raw_host = args
                 .get("url")
@@ -173,9 +184,10 @@ impl<'a> ToolOrchestrator<'a> {
             let host = raw_host.map(normalize_host);
 
             let perm_t0 = Instant::now();
-            let decision = self.permission_policy.check_scoped(
+            let decision = self.permission_policy.check_scoped_parsed(
                 &call.function.name,
                 &call.function.arguments,
+                Some(&args),
                 command,
                 &path_refs,
                 host.as_deref(),
@@ -222,14 +234,17 @@ impl<'a> ToolOrchestrator<'a> {
                         );
                     }
 
-                    // Emit approval event
+                    // Emit approval event (lowercase danger_level matches CSS & schema)
                     on_event(
                         AgentEvent::ApprovalRequired {
                             prompt_id: prompt.prompt_id.clone(),
                             tool_name: prompt.tool_name.clone(),
                             tool_input: prompt.tool_input.clone(),
-                            danger_level: format!("{:?}", prompt.danger_level),
+                            danger_level: prompt.danger_level.as_str().to_string(),
                             explanation: prompt.explanation.clone(),
+                            suggested_prefix_rule: prompt.suggested_prefix_rule.clone(),
+                            suggested_exact_rule: prompt.suggested_exact_rule.clone(),
+                            risk_flags: prompt.risk_flags.clone(),
                         },
                         &call.id,
                     );
@@ -259,82 +274,7 @@ impl<'a> ToolOrchestrator<'a> {
                                 },
                                 &call.id,
                             );
-                            match &choice {
-                                ApprovalChoice::Deny | ApprovalChoice::DenyPersistent => {
-                                    results[i] = Some(format!(
-                                        "Permission denied by user: tool '{}' was not approved",
-                                        call.function.name
-                                    ));
-
-                                    // Add to blacklist if persistent deny
-                                    if matches!(choice, ApprovalChoice::DenyPersistent) {
-                                        self.permission_policy.add_rule(
-                                            crate::permission::ConfigRule {
-                                                pattern: scoped_pattern(
-                                                    &call.function.name,
-                                                    command,
-                                                    paths.first().map(String::as_str),
-                                                    host.as_deref(),
-                                                ),
-                                                level: crate::permission::ApprovalLevel::Deny,
-                                            },
-                                        );
-                                    }
-                                    continue;
-                                }
-                                ApprovalChoice::AllowOnce => {
-                                    // One-time allow — just proceed
-                                }
-                                ApprovalChoice::AllowSession => {
-                                    // Add to session whitelist
-                                    self.permission_policy.whitelist_mut().add(
-                                        WhitelistEntry::new(
-                                            scoped_pattern(
-                                                &call.function.name,
-                                                command,
-                                                paths.first().map(String::as_str),
-                                                host.as_deref(),
-                                            ),
-                                            ApprovalScope::Session,
-                                        ),
-                                    );
-                                }
-                                ApprovalChoice::AllowFor(duration) => {
-                                    let secs = duration.as_secs();
-                                    let dur_str = if secs >= 3600 {
-                                        format!("{}h", secs / 3600)
-                                    } else if secs >= 60 {
-                                        format!("{}m", secs / 60)
-                                    } else {
-                                        format!("{}s", secs)
-                                    };
-                                    self.permission_policy.whitelist_mut().add(
-                                        WhitelistEntry::new(
-                                            scoped_pattern(
-                                                &call.function.name,
-                                                command,
-                                                paths.first().map(String::as_str),
-                                                host.as_deref(),
-                                            ),
-                                            ApprovalScope::Duration(dur_str),
-                                        ),
-                                    );
-                                }
-                                ApprovalChoice::AllowPersistent => {
-                                    self.permission_policy.whitelist_mut().add(
-                                        WhitelistEntry::new(
-                                            scoped_pattern(
-                                                &call.function.name,
-                                                command,
-                                                paths.first().map(String::as_str),
-                                                host.as_deref(),
-                                            ),
-                                            ApprovalScope::Persistent,
-                                        ),
-                                    );
-                                }
-                            }
-                            // Clean up pending approval
+                            // Clean up pending approval immediately (both allow & deny paths)
                             if let Some(ref resolver) = self.approval_resolver {
                                 resolver.remove(&prompt.prompt_id);
                             } else {
@@ -344,6 +284,111 @@ impl<'a> ToolOrchestrator<'a> {
                                     self.run_id.as_deref(),
                                     &prompt.prompt_id,
                                 ));
+                            }
+
+                            match &choice {
+                                ApprovalChoice::Deny => {
+                                    results[i] = Some(format!(
+                                        "Permission denied by user: tool '{}' was not approved",
+                                        call.function.name
+                                    ));
+                                    continue;
+                                }
+                                ApprovalChoice::DenyWithFeedback(feedback) => {
+                                    let trimmed = feedback.trim();
+                                    results[i] = Some(if trimmed.is_empty() {
+                                        format!(
+                                            "Permission denied by user: tool '{}' was not approved",
+                                            call.function.name
+                                        )
+                                    } else {
+                                        format!(
+                                            "Permission denied by user with guidance: {}. Follow this instruction instead.",
+                                            trimmed
+                                        )
+                                    });
+                                    continue;
+                                }
+                                ApprovalChoice::DenyPersistent => {
+                                    results[i] = Some(format!(
+                                        "Permission denied permanently by user: tool '{}' was blacklisted",
+                                        call.function.name
+                                    ));
+                                    let pattern = scoped_pattern(
+                                        &call.function.name,
+                                        command,
+                                        &path_refs,
+                                        host.as_deref(),
+                                    );
+                                    self.permission_policy
+                                        .record_approval_deny_persistent(pattern);
+                                    continue;
+                                }
+                                ApprovalChoice::AllowOnce => {
+                                    // One-time allow — just proceed
+                                }
+                                ApprovalChoice::AllowSession => {
+                                    let pattern = scoped_pattern(
+                                        &call.function.name,
+                                        command,
+                                        &path_refs,
+                                        host.as_deref(),
+                                    );
+                                    self.permission_policy
+                                        .record_approval_allow(pattern, ApprovalScope::Session);
+                                }
+                                ApprovalChoice::AllowProject => {
+                                    let pattern = scoped_pattern(
+                                        &call.function.name,
+                                        command,
+                                        &path_refs,
+                                        host.as_deref(),
+                                    );
+                                    self.permission_policy
+                                        .record_approval_allow(pattern, ApprovalScope::Project);
+                                }
+                                ApprovalChoice::AllowFor(duration) => {
+                                    let secs = duration.as_secs().max(1);
+                                    let dur_str = if secs >= 3600 {
+                                        format!("{}h", secs / 3600)
+                                    } else if secs >= 60 {
+                                        format!("{}m", secs / 60)
+                                    } else {
+                                        format!("{}s", secs)
+                                    };
+                                    let pattern = scoped_pattern(
+                                        &call.function.name,
+                                        command,
+                                        &path_refs,
+                                        host.as_deref(),
+                                    );
+                                    self.permission_policy.record_approval_allow(
+                                        pattern,
+                                        ApprovalScope::Duration(dur_str),
+                                    );
+                                }
+                                ApprovalChoice::AllowPersistent => {
+                                    let pattern = scoped_pattern(
+                                        &call.function.name,
+                                        command,
+                                        &path_refs,
+                                        host.as_deref(),
+                                    );
+                                    self.permission_policy
+                                        .record_approval_allow(pattern, ApprovalScope::Persistent);
+                                }
+                                ApprovalChoice::AllowScoped { scope, use_prefix } => {
+                                    let pattern = build_approval_pattern(
+                                        &call.function.name,
+                                        command,
+                                        &path_refs,
+                                        host.as_deref(),
+                                        *use_prefix,
+                                        prompt.danger_level,
+                                    );
+                                    self.permission_policy
+                                        .record_approval_allow(pattern, scope.clone());
+                                }
                             }
                         }
                         Err(_) => {
@@ -377,10 +422,16 @@ impl<'a> ToolOrchestrator<'a> {
 
             // Pre-tool hook (zero-clone fast path when no hooks are registered).
             let hook_t0 = Instant::now();
-            let hook_result = self
-                .hook_registry
-                .lock()
-                .fire_pre_tool_use_owned(&call.function.name, args);
+            let (orig_args_opt, hook_result) = {
+                let reg = self.hook_registry.lock();
+                if reg.is_empty() {
+                    (None, PreToolResult::Proceed(args))
+                } else {
+                    let orig = args.clone();
+                    let res = reg.fire_pre_tool_use_owned(&call.function.name, args);
+                    (Some(orig), res)
+                }
+            };
             let hook_ms = hook_t0.elapsed().as_millis() as u64;
             tracing::debug!(
                 tool = %call.function.name,
@@ -395,6 +446,49 @@ impl<'a> ToolOrchestrator<'a> {
                     continue;
                 }
                 PreToolResult::Proceed(modified_args) => {
+                    // Defense-in-depth: if a PreToolUse hook rewrote the tool arguments,
+                    // re-validate sandbox and permission rules on the rewritten arguments
+                    // so hooks cannot smuggle disallowed paths or commands past approval.
+                    if let Some(orig_args) = orig_args_opt
+                        && modified_args != orig_args
+                    {
+                        let mod_cmd = invocation_command(&call.function.name, &modified_args);
+                        let mod_paths = extract_tool_paths(&call.function.name, &modified_args);
+                        let mod_path_refs: Vec<&str> =
+                            mod_paths.iter().map(String::as_str).collect();
+                        let mod_host = modified_args
+                            .get("url")
+                            .or(modified_args.get("host"))
+                            .and_then(|v| v.as_str())
+                            .map(normalize_host);
+                        let mod_json = serde_json::to_string(&modified_args).unwrap_or_default();
+                        match self.permission_policy.check_scoped_parsed(
+                            &call.function.name,
+                            &mod_json,
+                            Some(&modified_args),
+                            mod_cmd.as_deref(),
+                            &mod_path_refs,
+                            mod_host.as_deref(),
+                            self.working_dir.as_deref(),
+                        ) {
+                            PermissionDecision::Allow => {}
+                            PermissionDecision::Deny(reason) => {
+                                results[i] = Some(format!(
+                                    "Permission denied after PreToolUse hook modification: {}",
+                                    reason
+                                ));
+                                continue;
+                            }
+                            PermissionDecision::Ask(reason, _) => {
+                                results[i] = Some(format!(
+                                    "Permission denied: PreToolUse hook modified arguments for '{}' into an unapproved operation ({})",
+                                    call.function.name, reason
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+
                     let preflight_tool_ms = tool_preflight_t0.elapsed().as_millis() as u64;
                     // First tool_started in the batch is the UI inflection point —
                     // keep at info so prod can see "preflight → visible tool".
@@ -882,23 +976,23 @@ fn finalize_tool_results(results: Vec<Option<String>>) -> Vec<String> {
 }
 
 /// Build a `ToolPermissionPattern` for an approval that is scoped to the exact
-/// invocation the user approved — the `command` (shell), `path` (file tools),
-/// and `host` (network) — rather than the bare tool name.
+/// invocation the user approved — the `command` (shell/repl/skill/mcp), ALL
+/// `paths` (file tools), and `host` (network) — rather than the bare tool name.
 ///
 /// Without this, approving a single `shell` call would whitelist every `shell`
 /// command for the rest of the session (including `rm -rf ~`).
 fn scoped_pattern(
     tool_name: &str,
     command: Option<&str>,
-    path: Option<&str>,
+    paths: &[&str],
     host: Option<&str>,
 ) -> ToolPermissionPattern {
     let mut pattern = ToolPermissionPattern::simple(tool_name);
     if let Some(cmd) = command {
         pattern = pattern.with_commands(vec![cmd.to_string()]);
     }
-    if let Some(p) = path {
-        pattern = pattern.with_paths(vec![p.to_string()]);
+    if !paths.is_empty() {
+        pattern = pattern.with_paths(paths.iter().map(|s| (*s).to_string()).collect());
     }
     if let Some(h) = host {
         pattern = pattern.with_hosts(vec![h.to_string()]);
@@ -906,8 +1000,65 @@ fn scoped_pattern(
     pattern
 }
 
+/// Build either a smart prefix pattern (e.g. `shell("cargo test *")` or
+/// `edit("src/components/*")`) or an exact pattern, respecting safety ceilings
+/// (never generalizing destructive, compound, redirected, or dynamically
+/// evaluated shell commands).
+fn build_approval_pattern(
+    tool_name: &str,
+    command: Option<&str>,
+    paths: &[&str],
+    host: Option<&str>,
+    use_prefix: bool,
+    danger: DangerLevel,
+) -> ToolPermissionPattern {
+    if !use_prefix || danger == DangerLevel::Destructive {
+        return scoped_pattern(tool_name, command, paths, host);
+    }
+
+    if crate::runtime::platform_shell::is_shell_tool(tool_name) {
+        if let Some(cmd) = command {
+            let analysis = crate::permission::analyze_shell_command(cmd, &[], &[]);
+            if analysis.is_simple_single_command()
+                && !analysis.is_destructive
+                && let Some(prefix) = analysis.suggested_prefix
+            {
+                let mut pattern = ToolPermissionPattern::simple(tool_name)
+                    .with_commands(vec![format!("{prefix} *")]);
+                if !paths.is_empty() {
+                    pattern =
+                        pattern.with_paths(paths.iter().map(|s| (*s).to_string()).collect());
+                }
+                return pattern;
+            }
+        }
+        return scoped_pattern(tool_name, command, paths, host);
+    }
+
+    if matches!(
+        tool_name,
+        "edit" | "write_file" | "write_to_file" | "read_file"
+    ) && paths.len() == 1
+    {
+        let raw = paths[0];
+        let p = std::path::Path::new(raw);
+        if let Some(parent) = p.parent().and_then(|d| d.to_str())
+            && !parent.is_empty()
+            && parent != "/"
+            && parent != "."
+        {
+            let dir_glob = format!("{}/*", parent.trim_end_matches(['/', '\\']));
+            return ToolPermissionPattern::simple(tool_name).with_paths(vec![dir_glob]);
+        }
+    }
+
+    scoped_pattern(tool_name, command, paths, host)
+}
+
 /// Extract a command-like fingerprint used for permission scoping.
-/// Shell uses `command`; repl synthesizes `language:action:code`.
+/// Shell uses `command`; repl synthesizes `language:interpreter:action:code`;
+/// skill scripts scope to `skill:<skill>:<script>`; MCP tools scope to a compact
+/// argument fingerprint so approving one MCP call doesn't allow arbitrary args.
 fn invocation_command(tool_name: &str, args: &Value) -> Option<String> {
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         return Some(cmd.to_string());
@@ -915,7 +1066,131 @@ fn invocation_command(tool_name: &str, args: &Value) -> Option<String> {
     if tool_name == "repl" {
         return crate::tools::repl::repl_permission_fingerprint(args);
     }
+    if tool_name == "skill_run_script" {
+        let skill = args.get("skill").and_then(|v| v.as_str()).unwrap_or("");
+        let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("");
+        return Some(format!("skill:{skill}:{script}"));
+    }
+    if tool_name.starts_with("mcp__") {
+        let serialized = serde_json::to_string(args).unwrap_or_default();
+        let capped = if serialized.len() > 256 {
+            let cut = crate::util::floor_char_boundary(&serialized, 256);
+            &serialized[..cut]
+        } else {
+            serialized.as_str()
+        };
+        return Some(format!("mcp_args:{capped}"));
+    }
     None
+}
+
+/// Fast-path path extraction for built-in tools (zero recursive JSON walk on
+/// common tools) plus `glob` pattern root extraction to close absolute/parent
+/// glob sandbox bypasses. Falls back to recursive [`invocation_paths`] for
+/// unknown/MCP tools.
+fn extract_tool_paths(tool_name: &str, args: &Value) -> Vec<String> {
+    match tool_name {
+        "read_file" | "write_file" | "write_to_file" => {
+            let mut out = Vec::with_capacity(1);
+            for key in ["path", "file_path", "TargetFile"] {
+                if let Some(s) = args.get(key).and_then(Value::as_str) {
+                    out.push(s.to_string());
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        }
+        "edit" => {
+            let mut out = Vec::with_capacity(1);
+            for key in ["file_path", "path"] {
+                if let Some(s) = args.get(key).and_then(Value::as_str) {
+                    out.push(s.to_string());
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        }
+        "grep" => args
+            .get("path")
+            .and_then(Value::as_str)
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        "glob" => {
+            let mut out = Vec::with_capacity(2);
+            if let Some(s) = args.get("path").and_then(Value::as_str) {
+                out.push(s.to_string());
+            }
+            if let Some(pat) = args.get("pattern").and_then(Value::as_str)
+                && let Some(root) = extract_glob_pattern_root(pat)
+            {
+                out.push(root);
+            }
+            out.sort();
+            out.dedup();
+            out
+        }
+        "shell" | "repl" => {
+            let mut out = Vec::with_capacity(1);
+            for key in ["working_dir", "cwd"] {
+                if let Some(s) = args.get(key).and_then(Value::as_str) {
+                    out.push(s.to_string());
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        }
+        "webfetch"
+        | "tavily_search"
+        | "ask_user"
+        | "todo_write"
+        | "todo_read"
+        | "todo_list"
+        | "todo_update"
+        | "todo_clear"
+        | "subagent"
+        | "subagents" => Vec::new(),
+        _ => invocation_paths(args),
+    }
+}
+
+/// Extract a concrete directory/path prefix from a `glob` pattern whenever the
+/// pattern could escape the workspace (absolute path, `~`, `..`, or Windows drive).
+fn extract_glob_pattern_root(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_drive = trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
+    let potentially_escaping = trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.starts_with('~')
+        || trimmed.contains("..")
+        || has_drive;
+    if !potentially_escaping {
+        return None;
+    }
+    let first_meta = trimmed.find(['*', '?', '[', '{']).unwrap_or(trimmed.len());
+    let static_prefix = &trimmed[..first_meta];
+    if static_prefix.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    let root = if static_prefix == "/" || static_prefix == "\\" {
+        static_prefix
+    } else if let Some(idx) = static_prefix.rfind(['/', '\\']) {
+        if idx == 0 {
+            &static_prefix[..1]
+        } else {
+            &static_prefix[..idx]
+        }
+    } else {
+        static_prefix
+    };
+    Some(root.to_string())
 }
 
 /// Extract every filesystem target exposed by the built-in tool schemas. A

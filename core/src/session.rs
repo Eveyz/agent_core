@@ -540,12 +540,13 @@ impl SessionMeta {
         } else {
             ""
         };
-        let time = &self.start_time[..self.start_time.len().min(16)];
+        let time: String = self.start_time.chars().take(16).collect();
+        let short_id: String = self.id.chars().take(8).collect();
         format!(
             "{}{}{} | {} msgs | {} | {} | {}",
             archived,
             sub,
-            &self.id[..8],
+            short_id,
             self.message_count,
             time,
             self.title,
@@ -560,6 +561,61 @@ pub struct Session {
     pub meta: SessionMeta,
     pub messages: Vec<Message>,
     pub prompts: Vec<Prompt>,
+}
+
+/// Lightweight prompt summary for Overview / TOC / pagination without loading
+/// megabytes of historical tool results and assistant bodies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromptHeader {
+    pub id: String,
+    pub session_id: String,
+    pub turn_index: u32,
+    pub model: String,
+    pub status: String,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub created_at: String,
+    /// First ~120 chars of the opening user message for display labels.
+    pub user_preview: String,
+}
+
+/// Keyset-paginated session slice for fast UI resume (`O(page)` SQLite reads,
+/// IPC payload, and JS heap instead of transferring the full conversation).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionPage {
+    pub meta: SessionMeta,
+    /// Prompts in this page (`turn_index ASC`), with messages ready for UI display.
+    pub prompts: Vec<Prompt>,
+    /// Total persisted prompts in this session.
+    pub total_prompts: u32,
+    /// Whether older prompts exist before `oldest_turn_index`.
+    pub has_more: bool,
+    /// Lowest `turn_index` in `prompts` (cursor for fetching the next older page).
+    pub oldest_turn_index: Option<u32>,
+    /// Lightweight headers for all prompts (sent on initial tail load so
+    /// Overview / Plans / Subagents stay complete without full messages).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_headers: Vec<PromptHeader>,
+}
+
+/// Zero-copy active-session transcript loaded behind `Arc<Message>` together
+/// with its precomputed rolling SHA-256 hasher. Shared between `SessionManager`'s
+/// bounded hot-session LRU cache, `send_message`, `RunManager`, and `Run` so
+/// consecutive turns avoid full SQLite reloads, deep `Message` cloning, and
+/// full-transcript SHA-256 re-hashing.
+#[derive(Clone)]
+pub struct LoadedSessionTranscript {
+    pub meta: SessionMeta,
+    pub messages: Vec<Arc<Message>>,
+    pub(crate) hasher: IncrementalTranscriptHasher,
+}
+
+impl LoadedSessionTranscript {
+    /// Hex SHA-256 digest matching `SessionManager::transcript_prefix_sha256`
+    /// in O(1) without re-serializing historical messages.
+    pub fn prefix_sha256(&self) -> String {
+        self.hasher.finalize_hex()
+    }
 }
 
 // ── Session Manager ──────────────────────────────────────────────────
@@ -628,6 +684,53 @@ pub fn row_to_meta(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
 }
 
 const MAX_CACHED_SESSION_PREFIXES: usize = 32;
+const MAX_HOT_SESSIONS: usize = 4;
+
+struct HotSessionEntry {
+    msg_count: usize,
+    max_msg_index: i64,
+    max_row_id: i64,
+    min_row_id: i64,
+    messages: Vec<Arc<Message>>,
+    hasher: IncrementalTranscriptHasher,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct HotSessionCache {
+    entries: HashMap<String, HotSessionEntry>,
+    tick: u64,
+}
+
+impl HotSessionCache {
+    fn touch_get(&mut self, session_id: &str) -> Option<&HotSessionEntry> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let entry = self.entries.get_mut(session_id)?;
+        entry.last_used = tick;
+        Some(entry)
+    }
+
+    fn put(&mut self, session_id: String, mut entry: HotSessionEntry) {
+        if self.entries.len() >= MAX_HOT_SESSIONS && !self.entries.contains_key(&session_id) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.last_used = self.tick;
+        self.entries.insert(session_id, entry);
+    }
+
+    fn invalidate(&mut self, session_id: &str) {
+        self.entries.remove(session_id);
+    }
+}
 
 struct CachedSessionRow {
     prompt_id: String,
@@ -649,6 +752,9 @@ struct CachedSessionPrefix {
     data_version: i64,
     db_max_row_id: i64,
     rows: Vec<CachedSessionRow>,
+    /// Optional rolling SHA-256 over the cached prefix so O(delta) appends
+    /// (e.g. `append_cron_turn`) never reload or re-hash historical messages.
+    transcript_hasher: Option<IncrementalTranscriptHasher>,
     last_used: u64,
 }
 
@@ -697,6 +803,9 @@ trait SessionMsgRef {
     fn arc_ptr(&self) -> Option<*const Message> {
         None
     }
+    fn to_arc(&self) -> Option<Arc<Message>> {
+        None
+    }
 }
 
 impl SessionMsgRef for Message {
@@ -720,6 +829,11 @@ impl SessionMsgRef for Arc<Message> {
     #[inline]
     fn arc_ptr(&self) -> Option<*const Message> {
         Some(Arc::as_ptr(self))
+    }
+
+    #[inline]
+    fn to_arc(&self) -> Option<Arc<Message>> {
+        Some(Arc::clone(self))
     }
 }
 
@@ -807,6 +921,12 @@ pub struct SessionManager {
     /// (guarded by SQLite `PRAGMA data_version` + row count/max id), turning
     /// incremental append saves from O(N) full-table reads into O(delta) writes.
     prefix_cache: Mutex<SessionPrefixCache>,
+    /// Bounded LRU cache (up to 4 active sessions) of zero-copy `Arc<Message>`
+    /// canonical transcripts + rolling SHA-256 hashers, guarded by SQLite
+    /// `(COUNT(*), MAX(msg_index), MAX(id), MIN(id))` and prompt status.
+    hot_cache: Mutex<HotSessionCache>,
+    /// Serializes multi-run chronological appends into a cron job's dedicated chat session.
+    cron_append_lock: Mutex<()>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -824,6 +944,8 @@ impl SessionManager {
         Self {
             storage,
             prefix_cache: Mutex::new(SessionPrefixCache::default()),
+            hot_cache: Mutex::new(HotSessionCache::default()),
+            cron_append_lock: Mutex::new(()),
         }
     }
 
@@ -866,6 +988,33 @@ impl SessionManager {
             model_id,
             full_transcript.len(),
             &source_prefix_sha256,
+            model_window,
+        )
+    }
+
+    /// Zero-copy `Arc<Message>` + optional precomputed SHA-256 variant of
+    /// [`save_model_window_checkpoint`].
+    pub fn save_model_window_checkpoint_arc(
+        &self,
+        session_id: &str,
+        model_id: &str,
+        full_transcript: &[Arc<Message>],
+        model_window: &[Message],
+        precomputed_prefix_sha256: Option<&str>,
+    ) -> Result<()> {
+        let owned;
+        let hash = match precomputed_prefix_sha256 {
+            Some(h) if !h.is_empty() => h,
+            _ => {
+                owned = Self::transcript_prefix_sha256_items(full_transcript)?;
+                &owned
+            }
+        };
+        self.save_model_window_checkpoint_with_hash(
+            session_id,
+            model_id,
+            full_transcript.len(),
+            hash,
             model_window,
         )
     }
@@ -923,6 +1072,42 @@ impl SessionManager {
             model_window,
             None,
         )
+    }
+
+    /// Atomically persist ONLY the live canonical transcript (`O(Δ)` rows in
+    /// `session_messages`) WITHOUT rewriting `session_model_windows`.
+    ///
+    /// Used by mid-turn snapshots so uncompacted / post-compaction turns never
+    /// cause `O(N^2)` JSON write amplification on `session_model_windows`
+    /// (`load_model_window_checkpoint` already replays messages appended after
+    /// the last compaction checkpoint).
+    pub(crate) fn save_live_transcript_arc(
+        &self,
+        session_id: &str,
+        prompt_id: Option<&str>,
+        full_transcript: &[Arc<Message>],
+    ) -> Result<()> {
+        validate_transcript_items(full_transcript)?;
+        let meta = self
+            .get_meta(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' does not exist"))?;
+        self.save_full_impl(
+            Some(session_id),
+            full_transcript,
+            &meta.cwd,
+            &meta.model_used,
+            None,
+            "main",
+            None,
+            prompt_id,
+            None,
+            false,
+        )?;
+        let snapshot = Self::snapshot_path(session_id);
+        if snapshot.exists() {
+            std::fs::remove_file(snapshot)?;
+        }
+        Ok(())
     }
 
     /// Zero-copy `Arc<Message>` + precomputed SHA-256 variant of
@@ -986,32 +1171,68 @@ impl SessionManager {
         full_transcript: &[Message],
         active_model_id: &str,
     ) -> Result<Option<Vec<Message>>> {
+        self.load_model_window_checkpoint_items(session_id, full_transcript, active_model_id, None)
+    }
+
+    /// Zero-copy `Arc<Message>` variant of [`load_model_window_checkpoint`].
+    /// When `source_message_count == full_transcript.len()` and
+    /// `precomputed_full_sha256` is supplied, validates the checkpoint in O(1)
+    /// without re-serializing or re-hashing the full transcript.
+    pub fn load_model_window_checkpoint_arc(
+        &self,
+        session_id: &str,
+        full_transcript: &[Arc<Message>],
+        active_model_id: &str,
+        precomputed_full_sha256: Option<&str>,
+    ) -> Result<Option<Vec<Message>>> {
+        self.load_model_window_checkpoint_items(
+            session_id,
+            full_transcript,
+            active_model_id,
+            precomputed_full_sha256,
+        )
+    }
+
+    fn load_model_window_checkpoint_items<M: SessionMsgRef>(
+        &self,
+        session_id: &str,
+        full_transcript: &[M],
+        active_model_id: &str,
+        precomputed_full_sha256: Option<&str>,
+    ) -> Result<Option<Vec<Message>>> {
         let checkpoint: Option<(usize, String, String, String)> = self
             .storage
             .read_conn()
-            .query_row(
+            .prepare_cached(
                 "SELECT source_message_count, source_prefix_sha256, model_id, messages_json
                  FROM session_model_windows WHERE session_id = ?1",
-                rusqlite::params![session_id],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as usize,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                    ))
-                },
-            )
+            )?
+            .query_row(rusqlite::params![session_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as usize,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            })
             .optional()?;
         let Some((source_message_count, expected_hash, checkpoint_model_id, messages_json)) =
             checkpoint
         else {
             return Ok(None);
         };
-        if source_message_count > full_transcript.len()
-            || Self::transcript_prefix_sha256(&full_transcript[..source_message_count])?
-                != expected_hash
+        let hash_matches = if source_message_count > full_transcript.len() {
+            false
+        } else if source_message_count == full_transcript.len()
+            && let Some(pre) = precomputed_full_sha256
+            && !pre.is_empty()
         {
+            pre == expected_hash
+        } else {
+            Self::transcript_prefix_sha256_items(&full_transcript[..source_message_count])?
+                == expected_hash
+        };
+        if !hash_matches {
             self.storage.conn().execute(
                 "DELETE FROM session_model_windows WHERE session_id = ?1",
                 rusqlite::params![session_id],
@@ -1021,7 +1242,11 @@ impl SessionManager {
 
         let persisted_window: Vec<Message> = serde_json::from_str(&messages_json)?;
         let mut model_window = messages_from_snapshot(persisted_window);
-        model_window.extend_from_slice(&full_transcript[source_message_count..]);
+        model_window.extend(
+            full_transcript[source_message_count..]
+                .iter()
+                .map(|m| m.as_message().clone()),
+        );
         if checkpoint_model_id != active_model_id {
             crate::hygiene::strip_all_thinking(&mut model_window);
         }
@@ -1036,22 +1261,25 @@ impl SessionManager {
         session_id: &str,
         active_model_id: &str,
     ) -> Vec<Message> {
-        let full = self
-            .resume(session_id)
-            .ok()
-            .flatten()
-            .map(|session| session.messages)
-            .unwrap_or_default();
-        match self.load_model_window_checkpoint(session_id, &full, active_model_id) {
+        let Some(loaded) = self.resume_messages_arc(session_id).ok().flatten() else {
+            return Vec::new();
+        };
+        let full_hash = loaded.prefix_sha256();
+        match self.load_model_window_checkpoint_arc(
+            session_id,
+            &loaded.messages,
+            active_model_id,
+            Some(&full_hash),
+        ) {
             Ok(Some(window)) => window,
-            Ok(None) => full,
+            Ok(None) => loaded.messages.iter().map(|m| (**m).clone()).collect(),
             Err(error) => {
                 tracing::warn!(
                     %error,
                     session_id,
                     "failed to load model-window for idle usage"
                 );
-                full
+                loaded.messages.iter().map(|m| (**m).clone()).collect()
             }
         }
     }
@@ -1092,17 +1320,6 @@ impl SessionManager {
         if !path.exists() {
             return Ok(false);
         }
-        if let (Some(meta), Ok(modified)) =
-            (self.get_meta(session_id)?, path.metadata()?.modified())
-        {
-            let snapshot_time: chrono::DateTime<Utc> = modified.into();
-            if let Ok(sqlite_time) = chrono::DateTime::parse_from_rfc3339(&meta.updated_at) {
-                if snapshot_time <= sqlite_time.with_timezone(&Utc) {
-                    std::fs::remove_file(&path)?;
-                    return Ok(false);
-                }
-            }
-        }
         let json = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(e) => {
@@ -1125,6 +1342,21 @@ impl SessionManager {
                 return Ok(false);
             }
         };
+        // Compare persisted SQLite message count instead of `sessions.updated_at`
+        // vs filesystem mtime — metadata updates (rename/pin/create_prompt) bump
+        // `updated_at` without committing transcript messages.
+        let sqlite_msg_count: usize = {
+            let db = self.storage.read_conn();
+            db.prepare_cached("SELECT COUNT(*) FROM session_messages WHERE session_id = ?1")?
+                .query_row(rusqlite::params![session_id], |row| {
+                    Ok(row.get::<_, i64>(0)? as usize)
+                })
+                .unwrap_or(0)
+        };
+        if sqlite_msg_count >= messages.len() {
+            let _ = std::fs::remove_file(&path);
+            return Ok(false);
+        }
         if let Err(e) = validate_transcript(&messages) {
             let quarantine = path.with_extension("json.invalid");
             tracing::warn!(
@@ -1156,6 +1388,69 @@ impl SessionManager {
         prompt_id: &str,
     ) -> Result<()> {
         self.save_canonical_transcript_inner(session_id, messages, Some(prompt_id))
+    }
+
+    /// Zero-copy `Arc<Message>` terminal transcript persistence WITHOUT
+    /// rewriting `session_model_windows` (used when no unpersisted compaction
+    /// Persist the terminal canonical transcript without rewriting
+    /// `session_model_windows` (used on terminal completion when no compaction
+    /// occurred during the Run).
+    pub fn save_canonical_transcript_for_prompt_arc(
+        &self,
+        session_id: &str,
+        messages: &[Arc<Message>],
+        prompt_id: &str,
+    ) -> Result<()> {
+        validate_transcript_items(messages)?;
+        let meta = self
+            .get_meta(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' does not exist"))?;
+        self.save_full_impl(
+            Some(session_id),
+            messages,
+            &meta.cwd,
+            &meta.model_used,
+            None,
+            "main",
+            None,
+            Some(prompt_id),
+            None,
+            true,
+        )?;
+        let snapshot = Self::snapshot_path(session_id);
+        if snapshot.exists() {
+            std::fs::remove_file(snapshot)?;
+        }
+        Ok(())
+    }
+
+    /// Zero-copy `Arc<Message>` variant of [`save_canonical_transcript`].
+    pub fn save_canonical_transcript_arc(
+        &self,
+        session_id: &str,
+        messages: &[Arc<Message>],
+    ) -> Result<()> {
+        validate_transcript_items(messages)?;
+        let meta = self
+            .get_meta(session_id)?
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' does not exist"))?;
+        self.save_full_impl(
+            Some(session_id),
+            messages,
+            &meta.cwd,
+            &meta.model_used,
+            None,
+            "main",
+            None,
+            None,
+            None,
+            true,
+        )?;
+        let snapshot = Self::snapshot_path(session_id);
+        if snapshot.exists() {
+            std::fs::remove_file(snapshot)?;
+        }
+        Ok(())
     }
 
     /// Atomically persist the terminal canonical transcript AND the model-window
@@ -1239,7 +1534,52 @@ impl SessionManager {
             .filter(|prompt| prompt.turn_index < target.turn_index)
             .flat_map(|prompt| prompt.messages.clone())
             .collect();
-        self.save_canonical_transcript(session_id, &messages)
+        self.save_canonical_transcript(session_id, &messages)?;
+        let _ = self.clear_usage_snapshot(session_id);
+        Ok(())
+    }
+
+    /// Persist a lightweight `ContextUsageSnapshot` JSON blob on the `sessions`
+    /// row so idle `get_context_usage` reads <2 KB in <0.2ms without loading
+    /// the full transcript or constructing a `ToolRegistry`.
+    /// Intentionally leaves `updated_at` untouched so sidebar ordering doesn't jump.
+    pub fn save_usage_snapshot(
+        &self,
+        session_id: &str,
+        snapshot: &crate::context::ContextUsageSnapshot,
+    ) -> Result<()> {
+        let json = serde_json::to_string(snapshot)?;
+        let db = self.storage.conn();
+        db.prepare_cached("UPDATE sessions SET usage_snapshot_json = ?1 WHERE id = ?2")?
+            .execute(rusqlite::params![json, session_id])?;
+        Ok(())
+    }
+
+    /// Clear cached idle context usage (e.g. after rewind or cron append) so
+    /// the next query recomputes accurately.
+    pub fn clear_usage_snapshot(&self, session_id: &str) -> Result<()> {
+        let db = self.storage.conn();
+        db.prepare_cached("UPDATE sessions SET usage_snapshot_json = '' WHERE id = ?1")?
+            .execute(rusqlite::params![session_id])?;
+        Ok(())
+    }
+
+    /// Load the cached `ContextUsageSnapshot` for an idle session (read pool).
+    pub fn load_usage_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::context::ContextUsageSnapshot>> {
+        let db = self.storage.read_conn();
+        let raw: Option<String> = db
+            .prepare_cached(
+                "SELECT COALESCE(usage_snapshot_json, '') FROM sessions WHERE id = ?1",
+            )?
+            .query_row(rusqlite::params![session_id], |row| row.get(0))
+            .optional()?;
+        let Some(json) = raw.filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str(&json).ok())
     }
 
     // ── Prompt lifecycle ────────────────────────────────────────────
@@ -1675,6 +2015,10 @@ impl SessionManager {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = Utc::now().to_rfc3339();
         let msg_count = messages.len() as u32;
+        // Split messages into prompt ranges before touching `sessions` so
+        // `prompt_count` is written in a single INSERT/UPDATE statement.
+        let prompt_ranges = Self::split_into_prompt_ranges(messages);
+        let prompt_count = prompt_ranges.len() as u32;
 
         let exists = match session_id {
             Some(id) => {
@@ -1690,12 +2034,12 @@ impl SessionManager {
             if mark_ended {
                 tx.execute(
                     "UPDATE sessions SET message_count = ?1, prompt_count = ?2, updated_at = ?3, end_time = ?4, cwd = ?5, model_used = ?6 WHERE id = ?7",
-                    rusqlite::params![msg_count, 0, now, now, cwd, model_used, id],
+                    rusqlite::params![msg_count, prompt_count, now, now, cwd, model_used, id],
                 )?;
             } else {
                 tx.execute(
                     "UPDATE sessions SET message_count = ?1, prompt_count = ?2, updated_at = ?3, cwd = ?4, model_used = ?5 WHERE id = ?6",
-                    rusqlite::params![msg_count, 0, now, cwd, model_used, id],
+                    rusqlite::params![msg_count, prompt_count, now, cwd, model_used, id],
                 )?;
             }
             id.to_string()
@@ -1707,23 +2051,18 @@ impl SessionManager {
             let title = Self::auto_title_items(messages);
             let parent = parent_session_id.unwrap_or("");
             let proj = project_id.unwrap_or("");
+            let norm_type = if session_type.is_empty() {
+                "main"
+            } else {
+                session_type
+            };
             tx.execute(
                 "INSERT INTO sessions (id, title, start_time, message_count, prompt_count, cwd, model_used, parent_session_id, session_type, project_id, mode, created_at, updated_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-                rusqlite::params![new_id, title, now, msg_count, 0, cwd, model_used, parent, session_type, proj, "build", now],
+                rusqlite::params![new_id, title, now, msg_count, prompt_count, cwd, model_used, parent, norm_type, proj, "build", now],
             )?;
             new_id
         };
-
-        // Split messages into prompt ranges (each User message starts a new prompt).
-        let prompt_ranges = Self::split_into_prompt_ranges(messages);
-        let prompt_count = prompt_ranges.len() as u32;
-
-        // Update prompt count
-        tx.execute(
-            "UPDATE sessions SET prompt_count = ?1 WHERE id = ?2",
-            rusqlite::params![prompt_count, id],
-        )?;
 
         tx.execute(
             "DELETE FROM prompts WHERE session_id = ?1 AND turn_index >= ?2",
@@ -1752,6 +2091,27 @@ impl SessionManager {
         // Upsert prompts (preserve lifecycle status for existing ones)
         // and collect resolved prompt_ids for incremental message diffing.
         let last_prompt_idx = prompt_ranges.len().saturating_sub(1);
+        // Guard against `binding_prompt_id` colliding with an earlier turn_index
+        // (e.g. if a Run appended a second non-steer User message): move `bound`
+        // to `last_prompt_idx` cleanly without leaving a `turn_index` gap or
+        // assigning `bound` to two different prompt ranges.
+        if let Some(bound) = binding_prompt_id
+            && !prompt_ranges.is_empty()
+        {
+            let earlier_slot = existing_prompts
+                .iter()
+                .find(|&(&tidx, (pid, _))| tidx < last_prompt_idx as i64 && pid == bound)
+                .map(|(&tidx, _)| tidx);
+            if let Some(slot) = earlier_slot {
+                // Free the earlier slot's UNIQUE(session_id, turn_index) before
+                // assigning a fresh completed prompt row to `slot`.
+                tx.execute(
+                    "UPDATE prompts SET turn_index = ?1 WHERE id = ?2",
+                    rusqlite::params![-(slot + 1), bound],
+                )?;
+                existing_prompts.remove(&slot);
+            }
+        }
         let mut resolved_prompt_ids: Vec<String> = Vec::with_capacity(prompt_ranges.len());
         for (prompt_idx, range) in prompt_ranges.iter().enumerate() {
             let turn_idx = prompt_idx as i64;
@@ -1847,19 +2207,27 @@ impl SessionManager {
         let data_version: i64 = tx
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .unwrap_or(0);
-        let (db_count, db_max_idx, db_max_row_id): (usize, i64, i64) = if exists {
-            tx.prepare_cached(
-                "SELECT COUNT(*), COALESCE(MAX(msg_index), -1), COALESCE(MAX(id), 0) \
-                 FROM session_messages WHERE session_id = ?1",
-            )?
-            .query_row(rusqlite::params![id], |row| {
-                Ok((row.get::<_, i64>(0)? as usize, row.get(1)?, row.get(2)?))
-            })?
-        } else {
-            (0, -1, 0)
-        };
+        let (db_count, db_max_idx, db_max_row_id, db_min_row_id): (usize, i64, i64, i64) =
+            if exists {
+                tx.prepare_cached(
+                    "SELECT COUNT(*), COALESCE(MAX(msg_index), -1), \
+                            COALESCE(MAX(id), 0), COALESCE(MIN(id), 0) \
+                     FROM session_messages WHERE session_id = ?1",
+                )?
+                .query_row(rusqlite::params![id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as usize,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })?
+            } else {
+                (0, -1, 0, 0)
+            };
 
         let mut cached_prefix_rows: Vec<CachedSessionRow> = Vec::new();
+        let mut cached_hasher: Option<IncrementalTranscriptHasher> = None;
         let mut first_diff: Option<usize> = None;
         let mut has_stale_tail = false;
 
@@ -1889,6 +2257,12 @@ impl SessionManager {
                 }
                 first_diff = Some(diff);
                 has_stale_tail = db_count > diff;
+                if !has_stale_tail
+                    && let Some(ref prev_hasher) = entry.transcript_hasher
+                    && prev_hasher.count() == diff
+                {
+                    cached_hasher = Some(prev_hasher.clone());
+                }
                 cached_prefix_rows.reserve(messages.len());
                 for i in 0..diff {
                     let prev = &entry.rows[i];
@@ -1903,6 +2277,7 @@ impl SessionManager {
         } else if !exists || db_count == 0 {
             first_diff = Some(0);
             has_stale_tail = false;
+            cached_hasher = Some(IncrementalTranscriptHasher::new());
         }
 
         let first_diff = if let Some(diff) = first_diff {
@@ -1918,6 +2293,7 @@ impl SessionManager {
             let mut rows = stmt.query(rusqlite::params![id])?;
             let mut diff = 0usize;
             let mut stale = false;
+            let mut cold_hasher = IncrementalTranscriptHasher::new();
             while let Some(row) = rows.next()? {
                 let row_idx: i64 = row.get(0)?;
                 if diff >= messages.len() || row_idx != diff as i64 {
@@ -1983,6 +2359,7 @@ impl SessionManager {
                             weak_arc: messages[diff].weak_arc(),
                             digest,
                         });
+                        let _ = cold_hasher.push(msg);
                         diff += 1;
                         continue;
                     }
@@ -1994,6 +2371,9 @@ impl SessionManager {
                 stale = true;
             }
             has_stale_tail = stale;
+            if cold_hasher.count() == diff {
+                cached_hasher = Some(cold_hasher);
+            }
             diff
         };
 
@@ -2002,6 +2382,14 @@ impl SessionManager {
                 "DELETE FROM session_messages WHERE session_id = ?1 AND msg_index >= ?2",
             )?
             .execute(rusqlite::params![id, first_diff as i64])?;
+            // Immediately drop any invalidated model-window checkpoint on a
+            // rewound/rewritten branch so overflow pages are freed promptly.
+            if model_window_checkpoint.is_none() {
+                tx.prepare_cached(
+                    "DELETE FROM session_model_windows WHERE session_id = ?1 AND source_message_count > ?2",
+                )?
+                .execute(rusqlite::params![id, first_diff as i64])?;
+            }
         }
 
         if first_diff < messages.len() {
@@ -2060,6 +2448,9 @@ impl SessionManager {
                     model,
                     &metadata,
                 );
+                if let Some(ref mut hasher) = cached_hasher {
+                    let _ = hasher.push(msg);
+                }
                 cached_prefix_rows.push(CachedSessionRow {
                     prompt_id: prompt_id.to_string(),
                     weak_arc: item.weak_arc(),
@@ -2104,48 +2495,83 @@ impl SessionManager {
             )?;
         }
 
-        let new_max_row_id: i64 = if cached_prefix_rows.is_empty() {
-            0
+        let (new_max_row_id, new_min_row_id): (i64, i64) = if cached_prefix_rows.is_empty() {
+            (0, 0)
         } else if first_diff == messages.len() && !has_stale_tail {
-            db_max_row_id
+            (db_max_row_id, db_min_row_id)
         } else {
             tx.prepare_cached(
-                "SELECT COALESCE(MAX(id), 0) FROM session_messages WHERE session_id = ?1",
+                "SELECT COALESCE(MAX(id), 0), COALESCE(MIN(id), 0) \
+                 FROM session_messages WHERE session_id = ?1",
             )?
-            .query_row(rusqlite::params![id], |row| row.get(0))?
+            .query_row(rusqlite::params![id], |row| Ok((row.get(0)?, row.get(1)?)))?
         };
 
         // Commit the transaction. If we crash before this point, everything
         // is rolled back automatically by SQLite (WAL mode).
         tx.commit()?;
 
-        // Update bounded in-memory prefix cache only after commit succeeds.
+        // Update bounded in-memory prefix cache & hot-session cache only after commit succeeds.
         if cached_prefix_rows.len() == messages.len() {
+            let final_hasher = cached_hasher.filter(|h| h.count() == messages.len());
+            let hot_arc_msgs: Option<Vec<Arc<Message>>> =
+                if final_hasher.is_some() && !messages.is_empty() {
+                    let collected: Vec<Arc<Message>> =
+                        messages.iter().filter_map(|m| m.to_arc()).collect();
+                    (collected.len() == messages.len()).then_some(collected)
+                } else {
+                    None
+                };
+            if let (Some(arc_msgs), Some(h)) = (hot_arc_msgs, &final_hasher) {
+                self.hot_cache.lock().put(
+                    id.clone(),
+                    HotSessionEntry {
+                        msg_count: arc_msgs.len(),
+                        max_msg_index: arc_msgs.len() as i64 - 1,
+                        max_row_id: new_max_row_id,
+                        min_row_id: new_min_row_id,
+                        messages: arc_msgs,
+                        hasher: h.clone(),
+                        last_used: 0,
+                    },
+                );
+            } else {
+                self.hot_cache.lock().invalidate(&id);
+            }
             self.prefix_cache.lock().put(
                 id.clone(),
                 CachedSessionPrefix {
                     data_version,
                     db_max_row_id: new_max_row_id,
                     rows: cached_prefix_rows,
+                    transcript_hasher: final_hasher,
                     last_used: 0,
                 },
             );
         } else {
             self.prefix_cache.lock().invalidate(&id);
+            self.hot_cache.lock().invalidate(&id);
         }
 
         Ok(id)
     }
 
     /// Split a flat message list into prompt index ranges.
-    /// Each group starts with a User message and includes all subsequent
-    /// messages until the next User (or end of list).
+    /// Each group starts with a non-steer User message and includes all subsequent
+    /// messages (including `[USER STEER MID-RUN]` injections) until the next User
+    /// message (or end of list).
     fn split_into_prompt_ranges<M: SessionMsgRef>(messages: &[M]) -> Vec<std::ops::Range<usize>> {
+        const STEER_PREFIX: &str = "[USER STEER MID-RUN]";
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
         let mut start = 0usize;
 
         for (idx, item) in messages.iter().enumerate() {
-            if item.as_message().role == crate::types::Role::User && idx > start {
+            let msg = item.as_message();
+            let is_mid_run_steer = msg
+                .content
+                .as_deref()
+                .is_some_and(|c| c.starts_with(STEER_PREFIX));
+            if msg.role == crate::types::Role::User && !is_mid_run_steer && idx > start {
                 ranges.push(start..idx);
                 start = idx;
             }
@@ -2173,17 +2599,17 @@ impl SessionManager {
         let db = self.storage.read_conn();
         let sql = if include_archived {
             format!(
-                "{META_SELECT} WHERE COALESCE(session_type, 'main') != 'subagent' \
-                 ORDER BY updated_at DESC LIMIT 100"
+                "{META_SELECT} WHERE session_type != 'subagent' \
+                 ORDER BY updated_at DESC LIMIT 200"
             )
         } else {
             format!(
-                "{META_SELECT} WHERE archived = 0 AND COALESCE(session_type, 'main') != 'subagent' \
-                 ORDER BY updated_at DESC LIMIT 100"
+                "{META_SELECT} WHERE archived = 0 AND session_type != 'subagent' \
+                 ORDER BY updated_at DESC LIMIT 200"
             )
         };
 
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
         let rows = stmt.query_map([], |row| row_to_meta(row))?;
 
         let mut sessions = Vec::new();
@@ -2200,10 +2626,10 @@ impl SessionManager {
         let pattern = format!("%{}%", keyword);
         let sql = format!(
             "{META_SELECT} WHERE (title LIKE ?1 OR summary LIKE ?1) \
-             AND COALESCE(session_type, 'main') != 'subagent' \
+             AND session_type != 'subagent' \
              ORDER BY updated_at DESC LIMIT ?2"
         );
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
 
         let rows = stmt.query_map(rusqlite::params![pattern, limit as i64], |row| {
             row_to_meta(row)
@@ -2220,7 +2646,7 @@ impl SessionManager {
     pub fn get_meta(&self, session_id: &str) -> Result<Option<SessionMeta>> {
         let db = self.storage.read_conn();
         let sql = format!("{META_SELECT} WHERE id = ?1");
-        let mut stmt = db.prepare(&sql)?;
+        let mut stmt = db.prepare_cached(&sql)?;
 
         let mut rows = stmt.query_map(rusqlite::params![session_id], |row| row_to_meta(row))?;
 
@@ -2234,7 +2660,7 @@ impl SessionManager {
     /// Get the project ID associated with a session.
     pub fn get_project_id(&self, session_id: &str) -> Result<Option<String>> {
         let db = self.storage.read_conn();
-        let mut stmt = db.prepare("SELECT project_id FROM sessions WHERE id = ?1")?;
+        let mut stmt = db.prepare_cached("SELECT project_id FROM sessions WHERE id = ?1")?;
         let mut rows =
             stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))?;
         match rows.next() {
@@ -2242,6 +2668,500 @@ impl SessionManager {
             Some(Err(e)) => Err(e.into()),
             None => Ok(None),
         }
+    }
+
+    fn decode_row_to_message(
+        role_str: &str,
+        content: String,
+        tool_calls_json: &str,
+        tool_call_id: String,
+        name: String,
+        model: String,
+        metadata_json: &str,
+    ) -> Message {
+        // Fast-skip trivial empty tool_calls without touching serde_json;
+        // deserialize directly into Vec<ToolCall> (no intermediate Value tree).
+        let tool_calls: Option<Vec<crate::types::ToolCall>> = {
+            let trimmed = tool_calls_json.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
+                None
+            } else {
+                serde_json::from_str::<Vec<crate::types::ToolCall>>(trimmed)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            }
+        };
+
+        // Fast-skip trivial empty metadata for ~95% of messages.
+        let metadata: Option<serde_json::Value> = {
+            let trimmed = metadata_json.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
+                None
+            } else {
+                serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .filter(|value| !value.is_null())
+            }
+        };
+
+        let (metadata, reasoning, images) = if metadata.is_some() {
+            split_ephemeral_from_metadata(metadata)
+        } else {
+            (None, None, None)
+        };
+
+        Message {
+            role: crate::types::Role::from_str(role_str),
+            content: if content.is_empty() {
+                None
+            } else {
+                Some(content)
+            },
+            tool_calls,
+            tool_call_id: if tool_call_id.is_empty() {
+                None
+            } else {
+                Some(tool_call_id)
+            },
+            name: if name.is_empty() { None } else { Some(name) },
+            model: if model.is_empty() { None } else { Some(model) },
+            metadata,
+            reasoning,
+            images,
+        }
+    }
+
+    /// UI-optimized row decoder: strips `_reasoning` without deserializing
+    /// opaque provider blobs, and keeps `_images` in `metadata` directly (avoiding
+    /// split + re-embed JSON round-trips on Tauri resume).
+    fn decode_row_to_ui_message(
+        role_str: &str,
+        content: String,
+        tool_calls_json: &str,
+        tool_call_id: String,
+        name: String,
+        model: String,
+        metadata_json: &str,
+    ) -> Message {
+        let tool_calls: Option<Vec<crate::types::ToolCall>> = {
+            let trimmed = tool_calls_json.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
+                None
+            } else {
+                serde_json::from_str::<Vec<crate::types::ToolCall>>(trimmed)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            }
+        };
+
+        let metadata: Option<serde_json::Value> = {
+            let trimmed = metadata_json.trim();
+            if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
+                None
+            } else {
+                serde_json::from_str::<serde_json::Value>(trimmed)
+                    .ok()
+                    .filter(|value| !value.is_null())
+                    .and_then(|mut value| {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.remove(REASONING_METADATA_KEY);
+                            if obj.is_empty() {
+                                return None;
+                            }
+                            if obj.len() == 1 && obj.contains_key("_value") {
+                                return obj.remove("_value");
+                            }
+                        }
+                        Some(value)
+                    })
+            }
+        };
+
+        Message {
+            role: crate::types::Role::from_str(role_str),
+            content: if content.is_empty() {
+                None
+            } else {
+                Some(content)
+            },
+            tool_calls,
+            tool_call_id: if tool_call_id.is_empty() {
+                None
+            } else {
+                Some(tool_call_id)
+            },
+            name: if name.is_empty() { None } else { Some(name) },
+            model: if model.is_empty() { None } else { Some(model) },
+            metadata,
+            reasoning: None,
+            images: None,
+        }
+    }
+
+    /// Keyset-paginated session resume for the desktop UI.
+    ///
+    /// - Initial load (`before_turn_index == None`): returns the last `limit`
+    ///   prompts with full messages plus lightweight `prompt_headers` for ALL
+    ///   prompts (so Overview/Plans/Subagents have full prompt titles/order
+    ///   without transferring megabytes of old tool outputs).
+    /// - Older page (`before_turn_index == Some(cursor)`): returns up to `limit`
+    ///   prompts with `turn_index < cursor` in chronological order (`O(page)` via
+    ///   `idx_session_msgs_prompt`).
+    pub fn resume_page(
+        &self,
+        session_id: &str,
+        before_turn_index: Option<u32>,
+        limit: usize,
+    ) -> Result<Option<SessionPage>> {
+        if before_turn_index.is_none() {
+            self.commit_snapshot(session_id)?;
+        }
+        let meta = match self.get_meta(session_id)? {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        let page_limit = limit.clamp(1, 200);
+
+        let db = self.storage.read_conn();
+        let (mut page_prompts, total_prompts, has_more, prompt_headers) = match before_turn_index {
+            None => {
+                // Initial tail load: fetch lightweight headers for all prompts in ONE query
+                // (subquery hits `idx_session_msgs_prompt(session_id, prompt_id, msg_index)`).
+                let mut hdr_stmt = db.prepare_cached(
+                    "SELECT p.id, p.session_id, p.turn_index, p.model, p.status, p.token_usage, \
+                            p.started_at, p.ended_at, p.created_at, \
+                            COALESCE(( \
+                                SELECT SUBSTR(sm.content, 1, 160) \
+                                FROM session_messages sm \
+                                WHERE sm.session_id = p.session_id \
+                                  AND sm.prompt_id = p.id \
+                                  AND sm.role = 'user' \
+                                ORDER BY sm.msg_index ASC \
+                                LIMIT 1 \
+                            ), '') \
+                     FROM prompts p \
+                     WHERE p.session_id = ?1 \
+                     ORDER BY p.turn_index ASC",
+                )?;
+                let mut all_prompts: Vec<Prompt> = Vec::new();
+                let mut headers: Vec<PromptHeader> = Vec::new();
+                let rows = hdr_stmt.query_map(rusqlite::params![session_id], |row| {
+                    let token_str: String = row.get(5)?;
+                    let preview_raw: String = row.get(9)?;
+                    let prompt = Prompt {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        turn_index: row.get::<_, i64>(2)? as u32,
+                        model: row.get(3)?,
+                        status: row.get(4)?,
+                        token_usage: serde_json::from_str(&token_str)
+                            .unwrap_or(serde_json::json!({})),
+                        started_at: row.get(6)?,
+                        ended_at: row.get(7)?,
+                        created_at: row.get(8)?,
+                        messages: Vec::new(),
+                    };
+                    Ok((prompt, preview_raw))
+                })?;
+                for row in rows {
+                    let (prompt, preview_raw) = row?;
+                    let user_preview: String = preview_raw
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(120)
+                        .collect();
+                    headers.push(PromptHeader {
+                        id: prompt.id.clone(),
+                        session_id: prompt.session_id.clone(),
+                        turn_index: prompt.turn_index,
+                        model: prompt.model.clone(),
+                        status: prompt.status.clone(),
+                        started_at: prompt.started_at.clone(),
+                        ended_at: prompt.ended_at.clone(),
+                        created_at: prompt.created_at.clone(),
+                        user_preview,
+                    });
+                    all_prompts.push(prompt);
+                }
+
+                // Legacy fallback: session has messages without rows in `prompts`.
+                if all_prompts.is_empty() && meta.message_count > 0 {
+                    drop(hdr_stmt);
+                    drop(db);
+                    let Some(full) = self.resume(session_id)? else {
+                        return Ok(None);
+                    };
+                    let total = full.prompts.len() as u32;
+                    let headers: Vec<PromptHeader> = full
+                        .prompts
+                        .iter()
+                        .map(|p| {
+                            let preview = p
+                                .messages
+                                .iter()
+                                .find(|m| m.role == crate::types::Role::User)
+                                .and_then(|m| m.content.as_deref())
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .chars()
+                                .take(120)
+                                .collect();
+                            PromptHeader {
+                                id: p.id.clone(),
+                                session_id: p.session_id.clone(),
+                                turn_index: p.turn_index,
+                                model: p.model.clone(),
+                                status: p.status.clone(),
+                                started_at: p.started_at.clone(),
+                                ended_at: p.ended_at.clone(),
+                                created_at: p.created_at.clone(),
+                                user_preview: preview,
+                            }
+                        })
+                        .collect();
+                    let start = full.prompts.len().saturating_sub(page_limit);
+                    let has_more = start > 0;
+                    let page = full.prompts[start..].to_vec();
+                    let oldest_turn_index = page.first().map(|p| p.turn_index);
+                    return Ok(Some(SessionPage {
+                        meta: full.meta,
+                        prompts: page,
+                        total_prompts: total,
+                        has_more,
+                        oldest_turn_index,
+                        prompt_headers: headers,
+                    }));
+                }
+
+                let total = all_prompts.len() as u32;
+                let start = all_prompts.len().saturating_sub(page_limit);
+                let has_more = start > 0;
+                let tail = all_prompts.split_off(start);
+                (tail, total, has_more, headers)
+            }
+            Some(cursor) => {
+                // Fetch `page_limit + 1` descending so we know `has_more` without a COUNT query.
+                let mut stmt = db.prepare_cached(
+                    "SELECT id, session_id, turn_index, model, status, token_usage, \
+                            started_at, ended_at, created_at \
+                     FROM prompts \
+                     WHERE session_id = ?1 AND turn_index < ?2 \
+                     ORDER BY turn_index DESC \
+                     LIMIT ?3",
+                )?;
+                let mut fetched: Vec<Prompt> = stmt
+                    .query_map(
+                        rusqlite::params![session_id, cursor as i64, (page_limit + 1) as i64],
+                        |row| {
+                            let token_str: String = row.get(5)?;
+                            Ok(Prompt {
+                                id: row.get(0)?,
+                                session_id: row.get(1)?,
+                                turn_index: row.get::<_, i64>(2)? as u32,
+                                model: row.get(3)?,
+                                status: row.get(4)?,
+                                token_usage: serde_json::from_str(&token_str)
+                                    .unwrap_or(serde_json::json!({})),
+                                started_at: row.get(6)?,
+                                ended_at: row.get(7)?,
+                                created_at: row.get(8)?,
+                                messages: Vec::new(),
+                            })
+                        },
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let has_more = fetched.len() > page_limit;
+                if has_more {
+                    fetched.truncate(page_limit);
+                }
+                fetched.reverse();
+                let total = meta.prompt_count.max(fetched.len() as u32);
+                (fetched, total, has_more, Vec::new())
+            }
+        };
+
+        // Load messages ONLY for prompts in this page via `idx_session_msgs_prompt`.
+        if !page_prompts.is_empty() {
+            let mut msg_stmt = db.prepare_cached(
+                "SELECT role, content, tool_calls, tool_call_id, name, model, metadata \
+                 FROM session_messages \
+                 WHERE session_id = ?1 AND prompt_id = ?2 \
+                 ORDER BY msg_index ASC",
+            )?;
+            for prompt in &mut page_prompts {
+                let msgs = msg_stmt
+                    .query_map(rusqlite::params![session_id, &prompt.id], |row| {
+                        let role_str: String = row.get(0)?;
+                        let content: String = row.get(1)?;
+                        let tool_calls_json: String = row.get(2)?;
+                        let tool_call_id: String = row.get(3)?;
+                        let name: String = row.get(4)?;
+                        let model: String = row.get(5)?;
+                        let metadata_json: String = row.get(6)?;
+                        Ok(Self::decode_row_to_ui_message(
+                            &role_str,
+                            content,
+                            &tool_calls_json,
+                            tool_call_id,
+                            name,
+                            model,
+                            &metadata_json,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                prompt.messages = msgs;
+            }
+        }
+
+        let oldest_turn_index = page_prompts.first().map(|p| p.turn_index);
+        Ok(Some(SessionPage {
+            meta,
+            prompts: page_prompts,
+            total_prompts,
+            has_more,
+            oldest_turn_index,
+            prompt_headers,
+        }))
+    }
+
+    /// Load ONLY the canonical flat message history behind `Arc<Message>` plus
+    /// its precomputed rolling SHA-256 hasher, backed by the bounded 4-session
+    /// LRU `hot_cache`.
+    ///
+    /// Compared to [`resume`], this:
+    /// - Skips `Prompt` grouping and the `p.messages.clone()` 2x duplication
+    ///   when all prompts are completed.
+    /// - Hits `hot_cache` in ~0.05ms on consecutive turns (0 SQLite row reads,
+    ///   0 JSON parsing, 0 SHA-256 re-hashing, 0 `Message` deep clones).
+    /// - Automatically falls back to prompt-aware [`resume`] when any prompt
+    ///   has `status != 'completed'` so interrupted-tail sanitization matches
+    ///   [`resume`] 100%.
+    pub fn resume_messages_arc(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<LoadedSessionTranscript>> {
+        self.commit_snapshot(session_id)?;
+        let meta = match self.get_meta(session_id)? {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+
+        let (db_count, db_max_idx, db_max_row_id, db_min_row_id, non_completed_prompts) = {
+            let db = self.storage.read_conn();
+            let (cnt, max_idx, max_id, min_id): (usize, i64, i64, i64) = db
+                .prepare_cached(
+                    "SELECT COUNT(*), COALESCE(MAX(msg_index), -1), \
+                            COALESCE(MAX(id), 0), COALESCE(MIN(id), 0) \
+                     FROM session_messages WHERE session_id = ?1",
+                )?
+                .query_row(rusqlite::params![session_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as usize,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })?;
+            if cnt == 0 {
+                return Ok(Some(LoadedSessionTranscript {
+                    meta,
+                    messages: Vec::new(),
+                    hasher: IncrementalTranscriptHasher::new(),
+                }));
+            }
+            let non_completed: i64 = db
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM prompts WHERE session_id = ?1 AND status != 'completed'",
+                )?
+                .query_row(rusqlite::params![session_id], |row| row.get(0))?;
+            (cnt, max_idx, max_id, min_id, non_completed)
+        };
+
+        let clean_contiguous = non_completed_prompts == 0 && db_max_idx == db_count as i64 - 1;
+        if clean_contiguous {
+            if let Some(entry) = self.hot_cache.lock().touch_get(session_id)
+                && entry.msg_count == db_count
+                && entry.max_msg_index == db_max_idx
+                && entry.max_row_id == db_max_row_id
+                && entry.min_row_id == db_min_row_id
+            {
+                return Ok(Some(LoadedSessionTranscript {
+                    meta,
+                    messages: entry.messages.clone(),
+                    hasher: entry.hasher.clone(),
+                }));
+            }
+
+            // Cold load: stream directly into `Vec<Arc<Message>>` + rolling SHA-256
+            // in one pass without building `Prompt` wrappers or cloning messages.
+            let (messages, hasher) = {
+                let db = self.storage.read_conn();
+                let mut stmt = db.prepare_cached(
+                    "SELECT role, content, tool_calls, tool_call_id, name, model, metadata \
+                     FROM session_messages WHERE session_id = ?1 ORDER BY msg_index ASC",
+                )?;
+                let mut rows = stmt.query(rusqlite::params![session_id])?;
+                let mut messages: Vec<Arc<Message>> = Vec::with_capacity(db_count);
+                let mut hasher = IncrementalTranscriptHasher::new();
+                while let Some(row) = rows.next()? {
+                    let role_str: String = row.get(0)?;
+                    let content: String = row.get(1)?;
+                    let tool_calls_json: String = row.get(2)?;
+                    let tool_call_id: String = row.get(3)?;
+                    let name: String = row.get(4)?;
+                    let model: String = row.get(5)?;
+                    let metadata_json: String = row.get(6)?;
+                    let msg = Self::decode_row_to_message(
+                        &role_str,
+                        content,
+                        &tool_calls_json,
+                        tool_call_id,
+                        name,
+                        model,
+                        &metadata_json,
+                    );
+                    hasher.push(&msg)?;
+                    messages.push(Arc::new(msg));
+                }
+                (messages, hasher)
+            };
+
+            if messages.len() == db_count {
+                self.hot_cache.lock().put(
+                    session_id.to_string(),
+                    HotSessionEntry {
+                        msg_count: db_count,
+                        max_msg_index: db_max_idx,
+                        max_row_id: db_max_row_id,
+                        min_row_id: db_min_row_id,
+                        messages: messages.clone(),
+                        hasher: hasher.clone(),
+                        last_used: 0,
+                    },
+                );
+            }
+            return Ok(Some(LoadedSessionTranscript {
+                meta,
+                messages,
+                hasher,
+            }));
+        }
+
+        // Interrupted / non-contiguous fallback: preserve exact `resume()` sanitization.
+        let Some(full) = self.resume(session_id)? else {
+            return Ok(None);
+        };
+        let messages: Vec<Arc<Message>> = full.messages.into_iter().map(Arc::new).collect();
+        let hasher = IncrementalTranscriptHasher::from_arc_messages(&messages)?;
+        Ok(Some(LoadedSessionTranscript {
+            meta: full.meta,
+            messages,
+            hasher,
+        }))
     }
 
     /// Load a session's messages and prompts for resume.
@@ -2274,60 +3194,16 @@ impl SessionManager {
                 let prompt_id: String = row.get(7)?;
                 let metadata_json: String = row.get(8)?;
 
-                // Fast-skip trivial empty tool_calls without touching serde_json;
-                // deserialize directly into Vec<ToolCall> (no intermediate Value tree).
-                let tool_calls: Option<Vec<crate::types::ToolCall>> = {
-                    let trimmed = tool_calls_json.trim();
-                    if trimmed.is_empty() || trimmed == "null" || trimmed == "[]" {
-                        None
-                    } else {
-                        serde_json::from_str::<Vec<crate::types::ToolCall>>(trimmed)
-                            .ok()
-                            .filter(|v| !v.is_empty())
-                    }
-                };
-
-                // Fast-skip trivial empty metadata for ~95% of messages.
-                let metadata: Option<serde_json::Value> = {
-                    let trimmed = metadata_json.trim();
-                    if trimmed.is_empty() || trimmed == "null" || trimmed == "{}" {
-                        None
-                    } else {
-                        serde_json::from_str::<serde_json::Value>(trimmed)
-                            .ok()
-                            .filter(|value| !value.is_null())
-                    }
-                };
-
-                let (metadata, reasoning, images) = if metadata.is_some() {
-                    split_ephemeral_from_metadata(metadata)
-                } else {
-                    (None, None, None)
-                };
-
-                Ok((
-                    idx,
-                    Message {
-                        role: crate::types::Role::from_str(&role_str),
-                        content: if content.is_empty() {
-                            None
-                        } else {
-                            Some(content)
-                        },
-                        tool_calls,
-                        tool_call_id: if tool_call_id.is_empty() {
-                            None
-                        } else {
-                            Some(tool_call_id)
-                        },
-                        name: if name.is_empty() { None } else { Some(name) },
-                        model: if model.is_empty() { None } else { Some(model) },
-                        metadata,
-                        reasoning,
-                        images,
-                    },
-                    prompt_id,
-                ))
+                let msg = Self::decode_row_to_message(
+                    &role_str,
+                    content,
+                    &tool_calls_json,
+                    tool_call_id,
+                    name,
+                    model,
+                    &metadata_json,
+                );
+                Ok((idx, msg, prompt_id))
             })?;
 
             let mut messages_by_prompt: std::collections::HashMap<String, Vec<(i64, Message)>> =
@@ -2363,14 +3239,71 @@ impl SessionManager {
                 })
             })?;
             let mut prompts: Vec<Prompt> = Vec::new();
+            let mut prompt_first_idx: Vec<(i64, Prompt)> = Vec::new();
             for row in prompt_rows {
                 let mut prompt = row?;
-                if let Some(mut msgs) = messages_by_prompt.remove(&prompt.id) {
+                let first_idx = if let Some(mut msgs) = messages_by_prompt.remove(&prompt.id) {
                     msgs.sort_by_key(|(idx, _)| *idx);
-                    let cleaned_msgs: Vec<Message> = msgs.into_iter().map(|(_, m)| m).collect();
+                    let first = msgs.first().map(|(i, _)| *i).unwrap_or(i64::MAX);
+                    prompt.messages = msgs.into_iter().map(|(_, m)| m).collect();
+                    first
+                } else {
+                    i64::MAX
+                };
+                prompt_first_idx.push((first_idx, prompt));
+            }
 
-                    prompt.messages = cleaned_msgs;
+            // Rescue any orphaned `session_messages` rows whose `prompt_id` no
+            // longer has a matching row in `prompts` (never silently drop messages).
+            if !messages_by_prompt.is_empty() {
+                let mut next_turn_idx = prompt_first_idx
+                    .iter()
+                    .map(|(_, p)| p.turn_index.saturating_add(1))
+                    .max()
+                    .unwrap_or(0);
+                let mut orphans: Vec<(i64, String, Vec<(i64, Message)>)> = messages_by_prompt
+                    .into_iter()
+                    .map(|(pid, mut msgs)| {
+                        msgs.sort_by_key(|(idx, _)| *idx);
+                        let first = msgs.first().map(|(i, _)| *i).unwrap_or(i64::MAX);
+                        (first, pid, msgs)
+                    })
+                    .collect();
+                orphans.sort_by_key(|(first, _, _)| *first);
+                for (first_idx, pid, msgs) in orphans {
+                    let recovered_msgs: Vec<Message> = msgs.into_iter().map(|(_, m)| m).collect();
+                    let model = recovered_msgs
+                        .iter()
+                        .find_map(|m| m.model.as_deref())
+                        .unwrap_or("")
+                        .to_string();
+                    tracing::warn!(
+                        session_id,
+                        orphan_prompt_id = %pid,
+                        recovered_messages = recovered_msgs.len(),
+                        "rescued orphaned session_messages rows without matching prompt row"
+                    );
+                    prompt_first_idx.push((
+                        first_idx,
+                        Prompt {
+                            id: pid,
+                            session_id: session_id.to_string(),
+                            turn_index: next_turn_idx,
+                            model,
+                            status: "completed".to_string(),
+                            token_usage: serde_json::json!({}),
+                            started_at: None,
+                            ended_at: None,
+                            created_at: String::new(),
+                            messages: recovered_msgs,
+                        },
+                    ));
+                    next_turn_idx = next_turn_idx.saturating_add(1);
                 }
+                prompt_first_idx.sort_by_key(|(first_idx, p)| (*first_idx, p.turn_index));
+            }
+
+            for (_, prompt) in prompt_first_idx {
                 prompts.push(prompt);
             }
 
@@ -2435,6 +3368,339 @@ impl SessionManager {
             "UPDATE sessions SET process_time_ms = ?1, thought_time_ms = ?2, updated_at = ?3 WHERE id = ?4",
             rusqlite::params![process_time_ms as i64, thought_time_ms as i64, now, session_id],
         )?;
+        Ok(())
+    }
+
+    /// Ensure the dedicated persistent chat session (`session_type = 'cron'`) for a
+    /// scheduled job exists under `project_id` and syncs its title, project, cwd, and model.
+    pub fn ensure_cron_session(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        cwd: &str,
+        model_used: &str,
+        title: &str,
+    ) -> Result<()> {
+        let mut db = self.storage.conn();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+        let exists: bool = tx
+            .prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")?
+            .exists(rusqlite::params![session_id])?;
+        if exists {
+            tx.execute(
+                "UPDATE sessions \
+                 SET title = ?1, project_id = ?2, cwd = ?3, model_used = ?4, \
+                     session_type = 'cron', updated_at = ?5 \
+                 WHERE id = ?6",
+                rusqlite::params![title, project_id, cwd, model_used, now, session_id],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO sessions \
+                 (id, title, start_time, message_count, prompt_count, cwd, model_used, \
+                  parent_session_id, session_type, project_id, mode, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, '', 'cron', ?6, 'build', ?3, ?3)",
+                rusqlite::params![session_id, title, now, cwd, model_used, project_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Update an existing cron session's title and project if it has already been created.
+    /// Returns `true` if a session row existed and was updated.
+    pub fn sync_cron_session_metadata(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        cwd: &str,
+        title: &str,
+    ) -> Result<bool> {
+        let db = self.storage.conn();
+        let now = Utc::now().to_rfc3339();
+        let changed = db.execute(
+            "UPDATE sessions \
+             SET title = ?1, project_id = ?2, cwd = ?3, session_type = 'cron', updated_at = ?4 \
+             WHERE id = ?5",
+            rusqlite::params![title, project_id, cwd, now, session_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Atomically append a scheduled run's turn messages onto the job's single dedicated
+    /// chat session in O(delta) time & RAM while anchoring the session's `model_window`
+    /// checkpoint to ONLY the latest turn (so the user sees full chronological history
+    /// without blowing up LLM context or reloading historical runs).
+    pub fn append_cron_turn(
+        &self,
+        session_id: &str,
+        project_id: &str,
+        cwd: &str,
+        model_used: &str,
+        title: &str,
+        turn_messages: &[Message],
+    ) -> Result<()> {
+        let _guard = self.cron_append_lock.lock();
+        self.ensure_cron_session(session_id, project_id, cwd, model_used, title)?;
+        if turn_messages.is_empty() {
+            return Ok(());
+        }
+
+        let mut db = self.storage.conn();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now = Utc::now().to_rfc3339();
+
+        let data_version: i64 = tx
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap_or(0);
+        let (db_count, db_max_idx, db_max_row_id): (usize, i64, i64) = tx
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(MAX(msg_index), -1), COALESCE(MAX(id), 0) \
+                 FROM session_messages WHERE session_id = ?1",
+            )?
+            .query_row(rusqlite::params![session_id], |row| {
+                Ok((row.get::<_, i64>(0)? as usize, row.get(1)?, row.get(2)?))
+            })?;
+
+        // Fast path: reuse rolling SHA-256 + prefix rows from `prefix_cache` without
+        // reading historical rows from SQLite. Cold fallback: stream rows one-by-one
+        // in O(1) RAM to reconstruct the rolling SHA-256 once.
+        let mut cached_rows: Vec<CachedSessionRow> = Vec::new();
+        let mut hasher_opt: Option<IncrementalTranscriptHasher> = None;
+        if db_count == 0 {
+            hasher_opt = Some(IncrementalTranscriptHasher::new());
+        } else if db_max_idx == db_count as i64 - 1 {
+            let mut cache = self.prefix_cache.lock();
+            if let Some(entry) = cache.touch_get(session_id)
+                && entry.data_version == data_version
+                && entry.db_max_row_id == db_max_row_id
+                && entry.rows.len() == db_count
+                && let Some(ref h) = entry.transcript_hasher
+                && h.count() == db_count
+            {
+                hasher_opt = Some(h.clone());
+                cached_rows = entry
+                    .rows
+                    .iter()
+                    .map(|r| CachedSessionRow {
+                        prompt_id: r.prompt_id.clone(),
+                        weak_arc: r.weak_arc.clone(),
+                        digest: r.digest,
+                    })
+                    .collect();
+            }
+        }
+
+        let mut hasher = if let Some(h) = hasher_opt {
+            h
+        } else {
+            let mut h = IncrementalTranscriptHasher::new();
+            let mut stmt = tx.prepare_cached(
+                "SELECT COALESCE(prompt_id, ''), role, COALESCE(content, ''), \
+                        COALESCE(tool_calls, 'null'), COALESCE(tool_call_id, ''), \
+                        COALESCE(name, ''), COALESCE(model, ''), COALESCE(metadata, 'null') \
+                 FROM session_messages WHERE session_id = ?1 ORDER BY msg_index ASC",
+            )?;
+            let mut rows = stmt.query(rusqlite::params![session_id])?;
+            while let Some(row) = rows.next()? {
+                let prompt_id: String = row.get(0)?;
+                let role_str: String = row.get(1)?;
+                let content: String = row.get(2)?;
+                let tool_calls_json: String = row.get(3)?;
+                let tool_call_id: String = row.get(4)?;
+                let name: String = row.get(5)?;
+                let model: String = row.get(6)?;
+                let metadata_json: String = row.get(7)?;
+                let digest = compute_row_digest_from_cols(
+                    &prompt_id,
+                    &role_str,
+                    &content,
+                    &tool_calls_json,
+                    &tool_call_id,
+                    &name,
+                    &model,
+                    &metadata_json,
+                );
+                let msg = Self::decode_row_to_message(
+                    &role_str,
+                    content,
+                    &tool_calls_json,
+                    tool_call_id,
+                    name,
+                    model,
+                    &metadata_json,
+                );
+                h.push(&msg)?;
+                cached_rows.push(CachedSessionRow {
+                    prompt_id,
+                    weak_arc: None,
+                    digest,
+                });
+            }
+            h
+        };
+
+        let next_turn_index: i64 = tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(turn_index), -1) + 1 FROM prompts WHERE session_id = ?1",
+            )?
+            .query_row(rusqlite::params![session_id], |row| row.get(0))?;
+
+        let turn_ranges = Self::split_into_prompt_ranges(turn_messages);
+        let mut msg_prompt_ids: Vec<String> = Vec::with_capacity(turn_messages.len());
+        for (offset, range) in turn_ranges.iter().enumerate() {
+            let pid = uuid::Uuid::new_v4().to_string();
+            let turn_idx = next_turn_index + offset as i64;
+            let prompt_model = turn_messages[range.clone()]
+                .iter()
+                .find_map(|m| m.model.as_deref())
+                .unwrap_or(model_used);
+            tx.prepare_cached(
+                "INSERT INTO prompts (id, session_id, turn_index, model, status, started_at, ended_at, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'completed', ?5, ?5, ?5)",
+            )?
+            .execute(rusqlite::params![pid, session_id, turn_idx, prompt_model, now])?;
+            for _ in range.clone() {
+                msg_prompt_ids.push(pid.clone());
+            }
+        }
+
+        let start_msg_idx = if db_max_idx >= 0 {
+            (db_max_idx + 1) as usize
+        } else {
+            0
+        };
+        {
+            let mut insert_stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO session_messages \
+                 (session_id, prompt_id, msg_index, role, content, tool_calls, tool_call_id, name, model, metadata, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (offset, msg) in turn_messages.iter().enumerate() {
+                let global_idx = start_msg_idx + offset;
+                let prompt_id = msg_prompt_ids[offset].as_str();
+                let role = msg.role.to_string();
+                let content = msg.content.as_deref().unwrap_or("");
+                let tool_calls = if msg.tool_calls.is_none() {
+                    std::borrow::Cow::Borrowed("null")
+                } else {
+                    std::borrow::Cow::Owned(
+                        serde_json::to_string(&msg.tool_calls).unwrap_or_else(|_| "[]".to_string()),
+                    )
+                };
+                let tool_call_id = msg.tool_call_id.as_deref().unwrap_or("");
+                let name = msg.name.as_deref().unwrap_or("");
+                let model = msg.model.as_deref().unwrap_or("");
+                let metadata = if msg.metadata.is_none()
+                    && msg.reasoning.as_ref().is_none_or(|r| r.is_empty())
+                    && msg.images.as_ref().is_none_or(|imgs| imgs.is_empty())
+                {
+                    std::borrow::Cow::Borrowed("null")
+                } else {
+                    std::borrow::Cow::Owned(
+                        serde_json::to_string(&merge_ephemeral_into_metadata(msg))
+                            .unwrap_or_else(|_| "{}".to_string()),
+                    )
+                };
+                insert_stmt.execute(rusqlite::params![
+                    session_id,
+                    prompt_id,
+                    global_idx as i64,
+                    role,
+                    content,
+                    tool_calls.as_ref(),
+                    tool_call_id,
+                    name,
+                    model,
+                    metadata.as_ref(),
+                    now
+                ])?;
+                hasher.push(msg)?;
+                let digest = compute_row_digest_from_cols(
+                    prompt_id,
+                    &role,
+                    content,
+                    &tool_calls,
+                    tool_call_id,
+                    name,
+                    model,
+                    &metadata,
+                );
+                cached_rows.push(CachedSessionRow {
+                    prompt_id: prompt_id.to_string(),
+                    weak_arc: None,
+                    digest,
+                });
+            }
+        }
+
+        let total_msg_count = db_count + turn_messages.len();
+        let total_prompt_count = (next_turn_index as usize) + turn_ranges.len();
+        tx.prepare_cached(
+            "UPDATE sessions \
+             SET message_count = ?1, prompt_count = ?2, updated_at = ?3, end_time = ?3, \
+                 cwd = ?4, model_used = ?5, project_id = ?6, title = ?7, session_type = 'cron', \
+                 usage_snapshot_json = '' \
+             WHERE id = ?8",
+        )?
+        .execute(rusqlite::params![
+            total_msg_count as u32,
+            total_prompt_count as u32,
+            now,
+            cwd,
+            model_used,
+            project_id,
+            title,
+            session_id
+        ])?;
+
+        // Anchor the model window checkpoint to ONLY the latest scheduled run.
+        let source_prefix_sha256 = hasher.finalize_hex();
+        let messages_json = serde_json::to_string(&SnapshotMessagesRef(turn_messages))?;
+        tx.prepare_cached(
+            "INSERT INTO session_model_windows
+                (session_id, source_message_count, source_prefix_sha256, model_id, messages_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(session_id) DO UPDATE SET
+                source_message_count = excluded.source_message_count,
+                source_prefix_sha256 = excluded.source_prefix_sha256,
+                model_id = excluded.model_id,
+                messages_json = excluded.messages_json,
+                updated_at = excluded.updated_at",
+        )?
+        .execute(rusqlite::params![
+            session_id,
+            total_msg_count as i64,
+            source_prefix_sha256,
+            model_used,
+            messages_json,
+            now
+        ])?;
+
+        let new_max_row_id: i64 = tx
+            .prepare_cached(
+                "SELECT COALESCE(MAX(id), 0) FROM session_messages WHERE session_id = ?1",
+            )?
+            .query_row(rusqlite::params![session_id], |row| row.get(0))?;
+
+        tx.commit()?;
+        self.hot_cache.lock().invalidate(session_id);
+
+        if cached_rows.len() == total_msg_count && hasher.count() == total_msg_count {
+            self.prefix_cache.lock().put(
+                session_id.to_string(),
+                CachedSessionPrefix {
+                    data_version,
+                    db_max_row_id: new_max_row_id,
+                    rows: cached_rows,
+                    transcript_hasher: Some(hasher),
+                    last_used: 0,
+                },
+            );
+        } else {
+            self.prefix_cache.lock().invalidate(session_id);
+        }
         Ok(())
     }
 
@@ -2507,13 +3773,10 @@ impl SessionManager {
 
     /// Read persisted requested skill names for `session_id` (empty if none / missing).
     pub fn get_active_skills(&self, session_id: &str) -> Result<Vec<String>> {
-        let db = self.storage.conn();
+        let db = self.storage.read_conn();
         let raw: Option<String> = db
-            .query_row(
-                "SELECT COALESCE(active_skills, '[]') FROM sessions WHERE id = ?1",
-                rusqlite::params![session_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT COALESCE(active_skills, '[]') FROM sessions WHERE id = ?1")?
+            .query_row(rusqlite::params![session_id], |row| row.get(0))
             .optional()?;
         Ok(raw
             .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
@@ -2704,6 +3967,33 @@ impl SessionManager {
             "DELETE FROM session_messages WHERE session_id = ?1",
             rusqlite::params![session_id],
         )?;
+        // Clean up A2A agent messaging rows that reference `agent_conversations`
+        // without `ON DELETE CASCADE`, so deleting a session backing an agent
+        // conversation never fails with `FOREIGN KEY constraint failed`.
+        tx.execute(
+            "DELETE FROM agent_message_tasks WHERE recipient_conversation_id IN \
+             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+             OR message_id IN (SELECT id FROM agent_messages WHERE source_conversation_id IN \
+             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+             OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1)) \
+             OR output_message_id IN (SELECT id FROM agent_messages WHERE source_conversation_id IN \
+             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+             OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1))",
+            rusqlite::params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM agent_swarm_messages WHERE message_id IN \
+             (SELECT id FROM agent_messages WHERE source_conversation_id IN \
+              (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+              OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1))",
+            rusqlite::params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM agent_messages WHERE source_conversation_id IN \
+             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+             OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1)",
+            rusqlite::params![session_id],
+        )?;
 
         let changed = tx.execute(
             "DELETE FROM sessions WHERE id = ?1",
@@ -2720,6 +4010,7 @@ impl SessionManager {
         tx.commit()?;
         agverse_edit.finish();
         self.prefix_cache.lock().invalidate(session_id);
+        self.hot_cache.lock().invalidate(session_id);
 
         // 3. Clean up isolated workspace (git worktree + branch or CoW clone) first,
         //    then remove the session directory from the filesystem (best-effort).
@@ -4806,5 +6097,388 @@ mod tests {
             !meta_dir.exists(),
             "deleting isolated session must clean up worktree/CoW directory"
         );
+    }
+
+    #[test]
+    fn append_cron_turn_accumulates_display_history_while_anchoring_fresh_model_window() {
+        let (mgr, _dir) = make_manager();
+        let sid = crate::cron::cron_session_id("job-abc");
+
+        // Run #1
+        mgr.append_cron_turn(
+            &sid,
+            "proj-1",
+            "/tmp/proj-1",
+            "openai/gpt-4o",
+            "[Scheduled] Daily Digest",
+            &[
+                Message::user("[Scheduled · 08:00] Daily Digest\n\nCheck status"),
+                Message::assistant("Run 1 OK: 0 issues."),
+            ],
+        )
+        .unwrap();
+
+        // Run #2 appends to the SAME chat session
+        mgr.append_cron_turn(
+            &sid,
+            "proj-1",
+            "/tmp/proj-1",
+            "openai/gpt-4o",
+            "[Scheduled] Daily Digest",
+            &[
+                Message::user("[Scheduled · 09:00] Daily Digest\n\nCheck status"),
+                Message::assistant("Run 2 WARN: 1 failing test."),
+            ],
+        )
+        .unwrap();
+
+        let meta = mgr.get_meta(&sid).unwrap().expect("cron session exists");
+        assert_eq!(meta.session_type, "cron");
+        assert_eq!(meta.title, "[Scheduled] Daily Digest");
+
+        let resumed = mgr.resume(&sid).unwrap().expect("resumed session");
+        assert_eq!(
+            resumed.messages.len(),
+            4,
+            "canonical chat transcript must accumulate all scheduled runs chronologically"
+        );
+        assert_eq!(
+            resumed.messages[1].content.as_deref(),
+            Some("Run 1 OK: 0 issues.")
+        );
+        assert_eq!(
+            resumed.messages[3].content.as_deref(),
+            Some("Run 2 WARN: 1 failing test.")
+        );
+
+        let window = mgr.model_context_messages_for_usage(&sid, "openai/gpt-4o");
+        assert_eq!(
+            window.len(),
+            2,
+            "model window checkpoint should stay anchored to the latest turn to prevent token bloat"
+        );
+        assert_eq!(
+            window[1].content.as_deref(),
+            Some("Run 2 WARN: 1 failing test.")
+        );
+
+        // Renaming and moving project preserves full history
+        let synced = mgr
+            .sync_cron_session_metadata(&sid, "proj-2", "/tmp/proj-2", "[Scheduled] Renamed Digest")
+            .unwrap();
+        assert!(synced);
+        let updated_meta = mgr.get_meta(&sid).unwrap().unwrap();
+        assert_eq!(updated_meta.title, "[Scheduled] Renamed Digest");
+        let after_move = mgr.resume(&sid).unwrap().unwrap();
+        assert_eq!(after_move.messages.len(), 4);
+    }
+
+    #[test]
+    fn save_live_transcript_arc_avoids_model_window_rewrite() {
+        let (mgr, _dir) = make_manager();
+        let initial = vec![Message::user("start"), Message::assistant("ack")];
+        let sid = mgr.save(None, &initial, "/tmp", "mock").unwrap();
+        let (pid, _) = mgr.create_prompt(&sid, "mock").unwrap();
+
+        let live: Vec<Arc<Message>> = vec![
+            Arc::new(Message::user("start")),
+            Arc::new(Message::assistant("ack")),
+            Arc::new(Message::user("turn 2")),
+            Arc::new(Message::assistant("working...")),
+        ];
+        mgr.save_live_transcript_arc(&sid, Some(&pid), &live)
+            .unwrap();
+
+        // Must NOT create/rewrite a `session_model_windows` row on uncompacted mid-turn saves.
+        assert_eq!(mgr.model_window_checkpoint_shape(&sid).unwrap(), None);
+        let resumed = mgr.resume(&sid).unwrap().unwrap();
+        assert_eq!(resumed.messages.len(), 4);
+        assert_eq!(resumed.prompts.last().unwrap().status, "running");
+    }
+
+    #[test]
+    fn mid_run_steer_stays_in_same_prompt_without_turn_index_gaps() {
+        let (mgr, _dir) = make_manager();
+        let sid = mgr
+            .save(
+                None,
+                &[Message::user("turn 1"), Message::assistant("reply 1")],
+                "/tmp",
+                "mock",
+            )
+            .unwrap();
+        let (pid2, turn_idx2) = mgr.create_prompt(&sid, "mock").unwrap();
+        assert_eq!(turn_idx2, 1);
+
+        let transcript = vec![
+            Arc::new(Message::user("turn 1")),
+            Arc::new(Message::assistant("reply 1")),
+            Arc::new(Message::user("turn 2")),
+            Arc::new(Message::assistant("partial")),
+            Arc::new(Message::user("[USER STEER MID-RUN]\n\nfocus on tests")),
+            Arc::new(Message::assistant("final after steer")),
+        ];
+        mgr.save_canonical_transcript_for_prompt_arc(&sid, &transcript, &pid2)
+            .unwrap();
+        mgr.finish_prompt(&pid2, "completed", &serde_json::json!({}))
+            .unwrap();
+
+        let resumed = mgr.resume(&sid).unwrap().unwrap();
+        assert_eq!(
+            resumed.prompts.len(),
+            2,
+            "mid-run steer must stay inside the active prompt"
+        );
+        assert_eq!(resumed.prompts[1].id, pid2);
+        assert_eq!(resumed.prompts[1].turn_index, 1);
+        assert_eq!(resumed.prompts[1].messages.len(), 4);
+    }
+
+    #[test]
+    fn resume_rescues_orphaned_messages_without_matching_prompt() {
+        let (mgr, _dir) = make_manager();
+        let sid = mgr
+            .save(
+                None,
+                &[
+                    Message::user("p0"),
+                    Message::assistant("a0"),
+                    Message::user("p1"),
+                    Message::assistant("a1"),
+                ],
+                "/tmp",
+                "mock",
+            )
+            .unwrap();
+        let before = mgr.resume(&sid).unwrap().unwrap();
+        let orphan_pid = before.prompts[1].id.clone();
+
+        // Simulate missing `prompts` row while `session_messages` still reference it.
+        mgr.storage
+            .conn()
+            .execute(
+                "DELETE FROM prompts WHERE id = ?1",
+                rusqlite::params![orphan_pid],
+            )
+            .unwrap();
+
+        let rescued = mgr.resume(&sid).unwrap().unwrap();
+        assert_eq!(rescued.messages.len(), 4, "orphan messages must not be dropped");
+        assert_eq!(rescued.prompts.len(), 2);
+        assert_eq!(rescued.prompts[1].id, orphan_pid);
+        assert_eq!(rescued.prompts[1].messages[0].content.as_deref(), Some("p1"));
+    }
+
+    #[test]
+    fn resume_page_keyset_pagination_headers_and_ui_decode() {
+        let (mgr, _dir) = make_manager();
+        let mut msgs = Vec::new();
+        for i in 0..8 {
+            let mut u = Message::user(&format!("User question #{i}"));
+            if i == 7 {
+                u.images = Some(vec![crate::types::ImageAttachment {
+                    path: "images/img-1.png".into(),
+                    mime_type: "image/png".into(),
+                    sha256: Some("abc123".into()),
+                    url: None,
+                }]);
+            }
+            let mut a = Message::assistant(&format!("Assistant answer #{i}"));
+            a.reasoning = Some(crate::types::ReasoningState {
+                text: Some("secret chain of thought".into()),
+                summary: Some("short summary".into()),
+                encrypted_content: Some("opaque-blob".into()),
+                signature: Some("sig-1".into()),
+            });
+            msgs.push(u);
+            msgs.push(a);
+        }
+        let sid = mgr.save(None, &msgs, "/tmp", "claude").unwrap();
+
+        // Page 1: tail 3 prompts + all 8 lightweight headers.
+        let page1 = mgr.resume_page(&sid, None, 3).unwrap().unwrap();
+        assert_eq!(page1.total_prompts, 8);
+        assert!(page1.has_more);
+        assert_eq!(page1.prompts.len(), 3);
+        assert_eq!(page1.prompts[0].turn_index, 5);
+        assert_eq!(page1.prompts[2].turn_index, 7);
+        assert_eq!(page1.oldest_turn_index, Some(5));
+        assert_eq!(page1.prompt_headers.len(), 8);
+        assert_eq!(page1.prompt_headers[0].user_preview, "User question #0");
+
+        // UI decode strips `_reasoning` while keeping `_images` in `metadata`.
+        let last_user = &page1.prompts[2].messages[0];
+        let last_asst = &page1.prompts[2].messages[1];
+        assert!(
+            last_user
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(IMAGES_METADATA_KEY))
+                .is_some(),
+            "_images must remain in metadata for frontend rendering"
+        );
+        assert!(last_asst.reasoning.is_none());
+        assert!(
+            last_asst
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(REASONING_METADATA_KEY))
+                .is_none(),
+            "_reasoning must be stripped in UI page decode"
+        );
+
+        // Page 2: older 3 prompts before turn_index 5 (turns 2, 3, 4).
+        let page2 = mgr
+            .resume_page(&sid, page1.oldest_turn_index, 3)
+            .unwrap()
+            .unwrap();
+        assert!(page2.has_more);
+        assert_eq!(
+            page2.prompts.iter().map(|p| p.turn_index).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+        assert!(page2.prompt_headers.is_empty());
+
+        // Page 3: remaining 2 prompts before turn_index 2 (turns 0, 1).
+        let page3 = mgr
+            .resume_page(&sid, page2.oldest_turn_index, 3)
+            .unwrap()
+            .unwrap();
+        assert!(!page3.has_more);
+        assert_eq!(
+            page3.prompts.iter().map(|p| p.turn_index).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn usage_snapshot_persists_loads_and_clears_on_rewind() {
+        let (mgr, _dir) = make_manager();
+        let sid = mgr
+            .save(
+                None,
+                &[
+                    Message::user("first"),
+                    Message::assistant("first reply"),
+                    Message::user("second"),
+                    Message::assistant("second reply"),
+                ],
+                "/tmp",
+                "mock",
+            )
+            .unwrap();
+        assert!(mgr.load_usage_snapshot(&sid).unwrap().is_none());
+
+        let mut snap = crate::context::ContextUsageSnapshot::empty(128_000);
+        snap.used_tokens = 4_321;
+        snap.conversation_tokens = 2_100;
+        mgr.save_usage_snapshot(&sid, &snap).unwrap();
+
+        let loaded = mgr.load_usage_snapshot(&sid).unwrap().expect("cached usage");
+        assert_eq!(loaded.used_tokens, 4_321);
+        assert_eq!(loaded.conversation_tokens, 2_100);
+
+        let second_pid = mgr.resume(&sid).unwrap().unwrap().prompts[1].id.clone();
+        mgr.truncate_before_prompt(&sid, &second_pid).unwrap();
+        assert!(
+            mgr.load_usage_snapshot(&sid).unwrap().is_none(),
+            "rewind must invalidate cached usage snapshot"
+        );
+    }
+
+    #[test]
+    fn delete_cleans_up_agent_conversation_foreign_keys() {
+        let (mgr, _dir) = make_manager();
+        let sid = mgr
+            .save(None, &[Message::user("hello")], "/tmp", "mock")
+            .unwrap();
+
+        {
+            let db = mgr.storage.conn();
+            let now = Utc::now().to_rfc3339();
+            db.execute(
+                "INSERT INTO agents (id, name, system_prompt, created_at, updated_at) \
+                 VALUES ('agent-1', 'Alpha', 'prompt', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_conversations \
+                 (id, agent_id, session_id, title, created_at, updated_at) \
+                 VALUES ('conv-1', 'agent-1', ?1, 'Chat', ?2, ?2)",
+                rusqlite::params![sid, now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_messages \
+                 (id, schema_version, context_id, from_agent_id, from_revision_id, from_display_name, \
+                  to_agent_id, to_revision_id, to_display_name, kind, parts, correlation_id, \
+                  source_conversation_id, target_conversation_id, idempotency_key, hop_count, created_at) \
+                 VALUES ('msg-1', '1', 'ctx-1', 'agent-1', 'rev-1', 'Alpha', \
+                  'agent-1', 'rev-1', 'Alpha', 'request', '[]', 'corr-1', \
+                  'conv-1', 'conv-1', 'idem-1', 0, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO agent_message_tasks \
+                 (id, message_id, recipient_agent_id, recipient_conversation_id, status, created_at, updated_at) \
+                 VALUES ('task-1', 'msg-1', 'agent-1', 'conv-1', 'pending', ?1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+        }
+
+        assert!(
+            mgr.delete(&sid).unwrap(),
+            "deleting a session referenced by agent_conversations/agent_messages must not fail FK constraints"
+        );
+        assert!(mgr.get_meta(&sid).unwrap().is_none());
+    }
+
+    #[test]
+    fn hot_session_cache_hits_and_invalidates_and_display_line_handles_utf8() {
+        let (mgr, _dir) = make_manager();
+        let sid = mgr
+            .save(
+                Some("会话短"),
+                &[Message::user("hello"), Message::assistant("world")],
+                "/tmp",
+                "mock",
+            )
+            .unwrap();
+        // Must never panic on short/multi-byte UTF-8 session IDs.
+        let meta = mgr.get_meta(&sid).unwrap().unwrap();
+        let line = meta.display_line();
+        assert!(line.contains("会话短"));
+
+        // First load populates HotSessionCache; second load reuses exact same Arc<Message> pointers.
+        let first = mgr.resume_messages_arc(&sid).unwrap().unwrap();
+        let second = mgr.resume_messages_arc(&sid).unwrap().unwrap();
+        assert_eq!(first.messages.len(), 2);
+        assert!(
+            Arc::ptr_eq(&first.messages[0], &second.messages[0]),
+            "second resume_messages_arc must hit HotSessionCache with zero-copy Arc reuse"
+        );
+
+        // Precomputed full-transcript hash validates model-window checkpoint in O(1).
+        let hash = first.prefix_sha256();
+        mgr.save_model_window_checkpoint_arc(
+            &sid,
+            "mock",
+            &first.messages,
+            &[Message::user("compacted summary")],
+            Some(&hash),
+        )
+        .unwrap();
+        let window = mgr
+            .load_model_window_checkpoint_arc(&sid, &second.messages, "mock", Some(&hash))
+            .unwrap()
+            .expect("precomputed hash must validate checkpoint");
+        assert_eq!(window.len(), 1);
+
+        // Deleting invalidates HotSessionCache.
+        assert!(mgr.delete(&sid).unwrap());
+        assert!(mgr.resume_messages_arc(&sid).unwrap().is_none());
     }
 }

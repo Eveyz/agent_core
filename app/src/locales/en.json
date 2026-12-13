@@ -74,13 +74,101 @@
         "default": "Default",
         "comfortable": "Comfortable",
         "large": "Large"
-      }
+      },
+      "setupGuide": "Setup Guide",
+      "replaySetupGuide": "Run setup guide"
+    }
+  },
+  "onboarding": {
+    "progressLabel": "Setup progress",
+    "skip": "Skip for now",
+    "close": "Close",
+    "steps": {
+      "model": "Model",
+      "preferences": "Preferences"
+    },
+    "banner": {
+      "title": "Connect a model provider to start chatting",
+      "desc": "Add an API key (OpenAI, Anthropic, Gemini, DeepSeek, etc.) or scan local Ollama models.",
+      "setupCta": "Quick setup",
+      "settingsCta": "Provider settings"
+    },
+    "step1": {
+      "title": "Connect your first model",
+      "subtitle": "Pick a provider and paste your API key — or scan local Ollama models with no key required.",
+      "chooseProvider": "Choose provider",
+      "apiKeyTag": "API key",
+      "localTag": "Local · No key",
+      "customName": "Custom",
+      "showMore": "More providers & custom endpoint…",
+      "showFewer": "Show fewer providers",
+      "providerNameLabel": "Provider name",
+      "endpointRegion": "Endpoint region",
+      "baseUrlLabel": "Base URL",
+      "apiKeyLabel": "API Key",
+      "fetchModels": "Connect & fetch",
+      "scanLocal": "Scan local models",
+      "missingBaseUrl": "Please enter a Base URL first.",
+      "missingApiKey": "Please paste your API key first.",
+      "foundModels": "Connected · found {{count}} models",
+      "noModelsFound": "Connected, but no chat models were returned. Enter a model ID below.",
+      "discoveryFailed": "Could not fetch models automatically: {{error}}",
+      "useRecommendedFallback": "Use preset recommended models instead",
+      "usingRecommended": "Loaded {{count}} recommended models",
+      "selectModels": "Models to enable ({{count}} selected)",
+      "defaultBadge": "Default",
+      "setDefault": "Set default",
+      "manualModelLabel": "Model ID (manual entry)",
+      "selectAtLeastOne": "Select or enter at least one model to continue.",
+      "keepExisting": "Keep existing models →",
+      "saveContinue": "Save & continue"
+    },
+    "step2": {
+      "title": "Set your comfort level",
+      "subtitle": "Optional defaults — you can switch permissions or open folders anytime from the chat bar.",
+      "permissionTitle": "Agent permission level",
+      "workspaceTitle": "Workspace folder (optional)",
+      "folderReady": "Workspace connected",
+      "noFolder": "Start in General Chat, or attach a local folder",
+      "openFolder": "Open folder…",
+      "changeFolder": "Change",
+      "back": "Back",
+      "startChatting": "Start chatting"
     }
   },
   "chat": {
     "emptyState": {
       "title": "What can I help you build?",
       "subtitle": "Spawn subagents, analyze code, and orchestrate complex tasks.",
+      "generalChat": "General Chat",
+      "openFolder": "Open folder…",
+      "greetings": {
+        "morning": "Good morning",
+        "afternoon": "Good afternoon",
+        "evening": "Good evening"
+      },
+      "subtitleGeneral": "What would you like to think through or build today?",
+      "subtitleWorkspace": "Ready to collaborate in {{project}}.",
+      "chips": {
+        "draftLabel": "Draft & polish",
+        "draftPrompt": "Help me outline and refine an idea I am working on.",
+        "researchLabel": "Research & compare",
+        "researchPrompt": "Help me research a topic and summarize the key trade-offs.",
+        "planLabel": "Break down a plan",
+        "planPrompt": "Help me break down a goal into clear, actionable steps.",
+        "analyzeLabel": "Analyze a file",
+        "analyzePrompt": "I will share a document or screenshot — help me extract the key takeaways."
+      },
+      "workspaceChips": {
+        "exploreLabel": "Explore codebase",
+        "explorePrompt": "Give me a concise overview of this project's architecture, key modules, and entry points.",
+        "reviewLabel": "Review git diff",
+        "reviewPrompt": "Inspect the current git diff and review my changes for bugs, edge cases, and regressions.",
+        "debugLabel": "Debug an issue",
+        "debugPrompt": "Help me trace and fix an issue in this repository.",
+        "planFeatureLabel": "Plan a feature",
+        "planFeaturePrompt": "Let us design a clear step-by-step plan for a new feature before modifying files."
+      },
       "suggestions": {
         "search": "Search for TODO comments and FIXME notes across the codebase",
         "refactor": "Refactor error handling to use thiserror and anyhow consistently",
@@ -153,7 +241,13 @@
       "retrying": "Retrying model call…",
       "retryingIn": "Retrying in {{time}}",
       "unreachable": "Unable to reach the remote model. Retrying…",
-      "unreachableRetry": "Unable to reach the remote model. Retrying {{attempt}}/{{total}} in {{seconds}}s…"
+      "unreachableRetry": "Unable to reach the remote model. Retrying {{attempt}}/{{total}} in {{seconds}}s…",
+      "rateLimitRetry": "Rate limited by model provider. Retrying {{attempt}}/{{total}} in {{seconds}}s…",
+      "serverErrorRetry": "Model service temporarily overloaded. Retrying {{attempt}}/{{total}} in {{seconds}}s…",
+      "serverErrorStatusRetry": "Model service error (HTTP {{status}}). Retrying {{attempt}}/{{total}} in {{seconds}}s…",
+      "timeoutRetry": "Model request timed out. Retrying {{attempt}}/{{total}} in {{seconds}}s…",
+      "streamInterruptedRetry": "Model stream interrupted. Retrying {{attempt}}/{{total}} in {{seconds}}s…",
+      "emptyResponseRetry": "Model returned an empty response. Retrying {{attempt}}/{{total}} in {{seconds}}s…"
     },
     "errors": {
       "providerUnavailable": "The AI provider is temporarily unavailable after repeated failures. Try again in about {{seconds}}s.",
@@ -182,23 +276,40 @@
       "viewDetails": "View Details"
     },
     "modelSelector": {
+      "title": "Model",
       "selectModel": "Select model",
-      "searchPlaceholder": "Search models...",
+      "searchPlaceholder": "Filter...",
       "noModels": "No models found",
       "noOptions": "No adjustable options for this model",
       "options": "Options",
       "thinking": "Thinking",
+      "thinkingEffort": "Thinking effort",
+      "thinkingLevel": "Thinking Level",
+      "thinkingOff": "Off",
+      "thinkingOn": "On",
+      "thinkingAlwaysOn": "Always on",
       "fast": "Fast",
       "context": "Context",
       "effort": "Effort",
       "thinkBadge": "Think",
       "saving": "Saving...",
       "effortLevels": {
+        "off": "Off",
+        "on": "On",
         "low": "Low",
         "medium": "Medium",
         "high": "High",
         "xhigh": "Extra High",
         "max": "Max"
+      },
+      "effortDescriptions": {
+        "off": "Fastest response, no reasoning tokens",
+        "on": "Enable model reasoning",
+        "low": "Light, quick reasoning",
+        "medium": "Balanced reasoning depth",
+        "high": "Deep reasoning for complex tasks",
+        "xhigh": "Extended reasoning budget",
+        "max": "Maximum reasoning depth"
       }
     },
     "contextUsage": {
@@ -222,7 +333,57 @@
     },
     "stats": {
       "turns": "{{count}} turns",
-      "cacheHit": "Cache hit: {{pct}}"
+      "cacheHit": "Cache hit: {{pct}}",
+      "speed": "{{speed}} tok/s",
+      "speedLiveTooltip": "Live generation speed",
+      "speedDetailsTooltip": "{{tokens}} output tokens in {{secs}}s"
+    },
+    "addContext": {
+      "title": "Add Context",
+      "files": "Files",
+      "images": "Images",
+      "folder": "Folder",
+      "mentions": "Mentions",
+      "actions": "Actions",
+      "mcp": "MCP",
+      "setUp": "Set up"
+    },
+    "permissions": {
+      "menuTitle": "Permission Level",
+      "triggerTooltip": "Permission level: {{level}}",
+      "customNote": "Custom config.toml policy active",
+      "levels": {
+        "strict": {
+          "label": "Strict",
+          "short": "Strict",
+          "desc": "Ask before every action"
+        },
+        "standard": {
+          "label": "Standard",
+          "short": "Standard",
+          "desc": "Auto-read files; ask before edits or commands"
+        },
+        "developer": {
+          "label": "Developer (Recommended)",
+          "short": "Developer",
+          "desc": "Auto-read & safe read-only shell; ask before edits"
+        },
+        "permissive": {
+          "label": "Permissive",
+          "short": "Permissive",
+          "desc": "Auto-edit & network; ask before system commands"
+        },
+        "yolo": {
+          "label": "YOLO",
+          "short": "YOLO",
+          "desc": "Allow everything without prompts"
+        },
+        "custom": {
+          "label": "Custom",
+          "short": "Custom",
+          "desc": "Custom policy defined in config.toml"
+        }
+      }
     },
     "tools": {
       "input": "INPUT",

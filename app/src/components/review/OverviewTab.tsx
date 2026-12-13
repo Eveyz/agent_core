@@ -1,8 +1,9 @@
 import { useState, useMemo, useEffect, useCallback, type MouseEvent } from 'react';
-import { useSelector } from 'react-redux';
+import { useSelector, useStore } from 'react-redux';
 import { invoke } from '@tauri-apps/api/core';
 import { RootState } from '../../store';
-import { selectActiveSessionEntries } from '../../features/chat/selectors';
+import { selectStructureRevision } from '../../features/chat/selectors';
+import type { ChatEntry } from '../../features/chat/types';
 import type { SessionArtifact } from '../../features/project/projectSlice';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import { viewSubagent } from '../../features/chat/chatSlice';
@@ -89,16 +90,32 @@ function todoItemStatusClass(status: TodoItem['status'] | string): string {
   return '';
 }
 
+const EMPTY_ENTRIES: ChatEntry[] = [];
+const EMPTY_SUBAGENTS: Record<string, SubagentEntry> = {};
+
 export function OverviewTab() {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
   const projects = useSelector((state: RootState) => state.project.projects);
   const activeProject = projects.find((p) => p.id === activeProjectId);
-  const entries = useSelector(selectActiveSessionEntries);
-  const subagentsMap = useSelector((state: RootState) => state.chat.subagents);
-  const allPrompts = useSelector((state: RootState) => state.chat.allPrompts);
-  const plansBySession = useSelector((state: RootState) => state.chat.plans);
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
+  const structureRevision = useSelector(selectStructureRevision);
+  const allPrompts = useSelector((state: RootState) => state.chat.allPrompts);
+  const promptHeaders = useSelector((state: RootState) => state.chat.promptHeaders);
+  const plansBySession = useSelector((state: RootState) => state.chat.plans);
+
+  const entries = useMemo(
+    () => (activeSessionId ? store.getState().chat.entries[activeSessionId] ?? EMPTY_ENTRIES : EMPTY_ENTRIES),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store, activeSessionId, structureRevision],
+  );
+
+  const sessionSubagents = useMemo(
+    () => (activeSessionId ? store.getState().chat.subagents[activeSessionId] ?? EMPTY_SUBAGENTS : EMPTY_SUBAGENTS),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store, activeSessionId, structureRevision],
+  );
 
   const [expanded, setExpanded] = useState<Set<SectionKey>>(
     new Set(['files_changed', 'todos'])
@@ -107,15 +124,32 @@ export function OverviewTab() {
   const [expandedSubagentId, setExpandedSubagentId] = useState<string | null>(null);
   const [expandedPlanId, setExpandedPlanId] = useState<string | null>(null);
 
-  const sessionSubagents = useMemo(() => {
-    if (!activeSessionId) return {};
-    return subagentsMap[activeSessionId] || {};
-  }, [subagentsMap, activeSessionId]);
-
   const prompts = useMemo(() => {
     if (!activeSessionId) return [];
-    return allPrompts[activeSessionId] || [];
-  }, [allPrompts, activeSessionId]);
+    const loaded = allPrompts[activeSessionId] || [];
+    const headers = promptHeaders?.[activeSessionId] || [];
+    if (headers.length === 0 || headers.length <= loaded.length) {
+      return loaded;
+    }
+    const loadedById = new Map(loaded.map((p) => [p.id, p]));
+    const merged = headers.map((h) => loadedById.get(h.id) ?? ({
+      id: h.id,
+      session_id: h.session_id,
+      turn_index: h.turn_index,
+      model: h.model,
+      status: h.status,
+      token_usage: {},
+      started_at: h.started_at,
+      ended_at: h.ended_at,
+      created_at: h.created_at,
+      messages: h.user_preview ? [{ role: 'user', content: h.user_preview }] : [],
+    }));
+    const headerIds = new Set(headers.map((h) => h.id));
+    for (const p of loaded) {
+      if (!headerIds.has(p.id)) merged.push(p);
+    }
+    return merged;
+  }, [allPrompts, promptHeaders, activeSessionId]);
 
   const subagentGroups = useMemo(
     () => groupSubagentsByPrompt(prompts, sessionSubagents, entries),

@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CURRENT_SCHEMA_VERSION: i64 = 4;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 const READ_POOL_SIZE: usize = 4;
 
 #[derive(Clone)]
@@ -286,6 +286,12 @@ impl Storage {
         if user_version < 4 {
             storage.migrate_v4_channel_collaboration()?;
         }
+        if user_version < 5 {
+            storage.migrate_v5_cronjobs()?;
+        }
+        if user_version < 6 {
+            storage.migrate_v6_session_perf_and_integrity()?;
+        }
         if user_version < CURRENT_SCHEMA_VERSION {
             storage
                 .db
@@ -357,6 +363,70 @@ impl Storage {
             "channel_agent_turns",
             "depth",
             "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        Ok(())
+    }
+
+    /// Schema v5: upgrade `cronjobs` and `cronjob_runs` for real scheduled
+    /// execution (target type, timezone, misfire/retry/timeout, precomputed
+    /// `next_run_at`, execution telemetry) plus composite scheduling indexes.
+    fn migrate_v5_cronjobs(&self) -> Result<()> {
+        self.add_column_if_not_exists("cronjobs", "target_type", "TEXT NOT NULL DEFAULT 'prompt'")?;
+        self.add_column_if_not_exists("cronjobs", "target_id", "TEXT")?;
+        self.add_column_if_not_exists("cronjobs", "timezone", "TEXT NOT NULL DEFAULT 'local'")?;
+        self.add_column_if_not_exists(
+            "cronjobs",
+            "misfire_policy",
+            "TEXT NOT NULL DEFAULT 'skip'",
+        )?;
+        self.add_column_if_not_exists("cronjobs", "timeout_secs", "INTEGER NOT NULL DEFAULT 300")?;
+        self.add_column_if_not_exists("cronjobs", "max_retries", "INTEGER NOT NULL DEFAULT 0")?;
+        self.add_column_if_not_exists("cronjobs", "next_run_at", "TEXT")?;
+        self.add_column_if_not_exists("cronjobs", "last_run_at", "TEXT")?;
+        self.add_column_if_not_exists("cronjobs", "last_status", "TEXT")?;
+        self.add_column_if_not_exists("cronjobs", "updated_at", "TEXT")?;
+
+        self.add_column_if_not_exists(
+            "cronjob_runs",
+            "trigger_kind",
+            "TEXT NOT NULL DEFAULT 'scheduled'",
+        )?;
+        self.add_column_if_not_exists("cronjob_runs", "duration_ms", "INTEGER")?;
+        self.add_column_if_not_exists("cronjob_runs", "output_preview", "TEXT")?;
+        self.add_column_if_not_exists("cronjob_runs", "error_message", "TEXT")?;
+        self.add_column_if_not_exists("cronjob_runs", "attempt", "INTEGER NOT NULL DEFAULT 1")?;
+
+        let db = self.db.lock();
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_cronjobs_enabled_next
+                 ON cronjobs(enabled, next_run_at);
+             CREATE INDEX IF NOT EXISTS idx_cronjob_runs_job_started
+                 ON cronjob_runs(cronjob_id, started_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_cronjob_runs_status
+                 ON cronjob_runs(status) WHERE status = 'running';",
+        )?;
+        Ok(())
+    }
+
+    /// Schema v6: add prompt-scoped message index for O(log N) keyset-paginated
+    /// tail resume, persist lightweight context-usage snapshots on `sessions`
+    /// for instant idle ring queries, normalize NULL/empty `session_type` so
+    /// sidebar listing uses composite indexes directly, and index
+    /// `agent_messages(source_conversation_id)` for clean session deletion.
+    fn migrate_v6_session_perf_and_integrity(&self) -> Result<()> {
+        self.add_column_if_not_exists(
+            "sessions",
+            "usage_snapshot_json",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        let db = self.db.lock();
+        db.execute_batch(
+            "UPDATE sessions SET session_type = 'main'
+                 WHERE session_type IS NULL OR session_type = '';
+             CREATE INDEX IF NOT EXISTS idx_session_msgs_prompt
+                 ON session_messages(session_id, prompt_id, msg_index);
+             CREATE INDEX IF NOT EXISTS idx_agent_messages_source
+                 ON agent_messages(source_conversation_id);",
         )?;
         Ok(())
     }
@@ -575,6 +645,7 @@ impl Storage {
                 worktree_branch TEXT NOT NULL DEFAULT '',
                 base_commit TEXT NOT NULL DEFAULT '',
                 source_project_path TEXT NOT NULL DEFAULT '',
+                usage_snapshot_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -694,7 +765,17 @@ impl Storage {
                 max_concurrency INTEGER,
                 model TEXT DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                target_type TEXT NOT NULL DEFAULT 'prompt',
+                target_id TEXT,
+                timezone TEXT NOT NULL DEFAULT 'local',
+                misfire_policy TEXT NOT NULL DEFAULT 'skip',
+                timeout_secs INTEGER NOT NULL DEFAULT 300,
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                next_run_at TEXT,
+                last_run_at TEXT,
+                last_status TEXT,
+                updated_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS cronjob_runs (
@@ -703,7 +784,12 @@ impl Storage {
                 session_id TEXT,
                 started_at TEXT NOT NULL,
                 finished_at TEXT,
-                status TEXT NOT NULL
+                status TEXT NOT NULL,
+                trigger_kind TEXT NOT NULL DEFAULT 'scheduled',
+                duration_ms INTEGER,
+                output_preview TEXT,
+                error_message TEXT,
+                attempt INTEGER NOT NULL DEFAULT 1
             );
 
             -- ── PLAN-0009: User-Defined Agents & Multi-Agent Workflow ──

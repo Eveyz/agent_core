@@ -1,5 +1,5 @@
 import { memo, useState, useMemo, useEffect, useCallback } from 'react';
-import { useSelector } from 'react-redux';
+import { useSelector, useStore } from 'react-redux';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import PanelRightCloseIcon from 'lucide-react/dist/esm/icons/panel-right-close.mjs';
@@ -14,7 +14,10 @@ import { OverviewTab } from '../review/OverviewTab';
 import { DocumentTab } from '../review/DocumentTab';
 import { PreviewPanel } from '../preview/PreviewPanel';
 import { RootState } from '../../store';
-import { selectActiveSessionEntries } from '../../features/chat/selectors';
+import { selectStructureRevision } from '../../features/chat/selectors';
+import type { ChatEntry } from '../../features/chat/types';
+
+const EMPTY_ENTRIES: ChatEntry[] = [];
 import {
   selectActiveSessionMeta,
   type SessionArtifact,
@@ -63,6 +66,7 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
   onToggle: () => void;
 }) {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const hasPreviewSession = useSelector(selectHasPreviewSession);
   const activePreviewId = useSelector((state: RootState) => state.preview.activePreviewId);
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
@@ -72,7 +76,13 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
     return id ? state.project.projects.find((p) => p.id === id)?.path : undefined;
   });
   const effectiveWorkspacePath = activeSession?.cwd || activeProjectPath;
-  const entries = useSelector(selectActiveSessionEntries);
+  // Subscribe only to structural revisions (tools/turns/lifecycle), never 60fps text streaming.
+  const structureRevision = useSelector(selectStructureRevision);
+  const entries = useMemo(
+    () => (activeSessionId ? store.getState().chat.entries[activeSessionId] ?? EMPTY_ENTRIES : EMPTY_ENTRIES),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store, activeSessionId, structureRevision],
+  );
   const [sessionArtifacts, setSessionArtifacts] = useState<SessionArtifact[]>([]);
 
   // Extract a stable sorted key of written artifact paths so token streaming

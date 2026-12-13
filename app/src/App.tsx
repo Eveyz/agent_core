@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useSelector, useStore, shallowEqual } from 'react-redux';
 import { RootState } from './store';
 import {
@@ -10,8 +11,7 @@ import {
   selectEntryIds,
   selectPendingApprovalCount,
   selectHasActivePendingApproval,
-  selectActivePendingApproval,
-  pendingApprovalEqual,
+  selectPendingApprovals,
   selectHasActivePendingClarification,
   selectActivePendingClarification,
   pendingClarificationEqual,
@@ -26,16 +26,30 @@ import {
   plansHydrated,
   sessionCompacted,
 } from './features/chat/chatSlice';
-import { openSettings, fetchConfig, setAppearance, setThemePreset, setFontPreset, setFontSize } from './features/settings/settingsSlice';
+import { openSettings, openOnboarding, fetchConfig, setAppearance, setThemePreset, setFontPreset, setFontSize } from './features/settings/settingsSlice';
+import { hasConfiguredProvider } from './features/settings/providerReadiness';
 import { fetchAgents } from './features/agents/agentSlice';
 import {
   fetchProjects,
+  fetchProjectSessions,
   createSession,
   renameSession,
+  resumeSession,
+  setActiveProject,
   setActiveSession,
 } from './features/project/projectSlice';
+import {
+  applyCronEvent,
+  dismissCronToast,
+  fetchCronDashboard,
+  fetchJobRuns,
+  markCronSessionRead,
+  markCronSessionUnread,
+  type CronChatUpdatedEvent,
+  type CronEvent,
+} from './features/schedules/schedulesSlice';
 import { useAppDispatch } from './hooks/useAppDispatch';
-import { useAgentEventListener } from './hooks/useAgentEventListener';
+import { useAgentEventListener, flushSessionLiveStreamsToRedux } from './hooks/useAgentEventListener';
 import { usePreviewEvents } from './hooks/usePreviewEvents';
 import { usePreviewToolHandler } from './hooks/usePreviewToolHandler';
 import { useAutoScroll } from './hooks/useAutoScroll';
@@ -46,7 +60,6 @@ import { useSessionLoader } from './hooks/useSessionLoader';
 import { useVisibilityResync } from './hooks/useVisibilityResync';
 
 import { Sidebar } from './components/layout/Sidebar';
-import { CosmicBackground } from './components/layout/CosmicBackground';
 import { EmptyState } from './components/chat/EmptyState';
 import type { SendPayload } from './components/chat/imageAttachments';
 import type { WorkflowLibraryEntry } from './features/workflow/types';
@@ -67,41 +80,30 @@ const WorkflowEditor = React.lazy(() =>
 const AgentsPage = React.lazy(() =>
   import('./components/agents/AgentsPage').then(m => ({ default: m.AgentsPage }))
 );
+const SchedulesPage = React.lazy(() =>
+  import('./components/schedules/SchedulesPage').then(m => ({ default: m.SchedulesPage }))
+);
 const SubagentDetailPage = React.lazy(() =>
   import('./components/chat/SubagentDetailPage').then(m => ({ default: m.SubagentDetailPage }))
 );
 const SettingsModal = React.lazy(() => import('./components/settings/SettingsModal'));
+const OnboardingView = React.lazy(() =>
+  import('./components/onboarding/OnboardingView').then(m => ({ default: m.OnboardingView }))
+);
 const RightSidebar = React.lazy(() =>
   import('./components/layout/RightSidebar').then(m => ({ default: m.RightSidebar }))
 );
 import type { AppView } from './components/layout/Sidebar';
 import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
+import ClockIcon from 'lucide-react/dist/esm/icons/clock.mjs';
 
 import './App.css';
 
 const SessionLoader = () => (
   <div className="empty-state">
-    <div className="star-field" />
-    <div className="cosmic-glow cosmic-glow-1" />
-    <div className="cosmic-glow cosmic-glow-2" />
-    <div className="empty-state-content">
-      <div className="solar-system">
-        <div className="sun" />
-        <div className="planet-orbit orbit-1">
-          <div className="planet planet-1" />
-        </div>
-        <div className="planet-orbit orbit-2">
-          <div className="planet planet-2" />
-        </div>
-        <div className="planet-orbit orbit-3">
-          <div className="planet planet-3" />
-        </div>
-      </div>
-      <h1 className="empty-state-title" style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-        <LoaderIcon className="animate-spin" size={24} style={{ color: 'var(--accent)' }} />
-        Resuming Session...
-      </h1>
-      <p className="empty-state-subtitle">Restoring conversation history and environment context.</p>
+    <div className="session-loader-minimal">
+      <LoaderIcon className="animate-spin" size={18} style={{ color: 'var(--accent)' }} />
+      <span>Resuming session…</span>
     </div>
   </div>
 );
@@ -131,7 +133,33 @@ function App() {
     return sid ? !!state.chat.processing[sid] : false;
   });
   const isResuming = useSelector(selectIsResumingActive);
-  const defaultModel = useSelector((state: RootState) => state.settings.config?.default_model || '');
+  const isSessionHydrated = useSelector((state: RootState) => {
+    const sid = state.project.activeSessionId;
+    if (!sid) return true;
+    return Boolean(
+      state.chat._resumedFromBackend[sid] ||
+        (state.chat.entries[sid]?.length ?? 0) > 0,
+    );
+  });
+  const activeSessionHasPersistedMessages = useSelector((state: RootState) => {
+    const sid = state.project.activeSessionId;
+    if (!sid) return false;
+    const pid = state.project.activeProjectId;
+    const list = pid ? state.project.sessions[pid] : undefined;
+    const meta = list?.find((s) => s.id === sid);
+    return meta ? meta.message_count > 0 : true;
+  });
+  const settingsConfig = useSelector((state: RootState) => state.settings.config);
+  const settingsLoading = useSelector((state: RootState) => state.settings.loading);
+  const onboardingDismissed = useSelector((state: RootState) => Boolean(state.settings.onboardingDismissed));
+  const onboardingReplaying = useSelector((state: RootState) => Boolean(state.settings.onboardingReplaying));
+  const defaultModel = settingsConfig?.default_model || '';
+  const hasUsableProvider = settingsConfig ? hasConfiguredProvider(settingsConfig) : true;
+  const showOnboarding = Boolean(
+    settingsConfig &&
+      !settingsLoading &&
+      (onboardingReplaying || (!hasUsableProvider && !onboardingDismissed)),
+  );
   const appearance = useSelector((state: RootState) => state.settings.appearance);
   const themePreset = useSelector((state: RootState) => state.settings.themePreset);
   const fontPreset = useSelector((state: RootState) => state.settings.fontPreset);
@@ -142,9 +170,13 @@ function App() {
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
   const projects = useSelector((state: RootState) => state.project.projects);
   const sessionTitle = useSelector((state: RootState) => getActiveSessionTitle(state.project));
+  const unreadCronSessions = useSelector((state: RootState) => state.schedules.unreadSessions);
+  const latestCronToast = useSelector((state: RootState) => state.schedules.latestToast);
 
   const [activeTab, setActiveTab] = useState<'code' | 'write'>('code');
   const [activeView, setActiveView] = useState<AppView>('chat');
+  const activeViewRef = useRef<AppView>(activeView);
+  activeViewRef.current = activeView;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [rightSidebarExpanded, setRightSidebarExpanded] = useState(false);
   const [rightSidebarOpenRequest, setRightSidebarOpenRequest] =
@@ -168,6 +200,12 @@ function App() {
       setActiveView("chat");
     }
   }, [activeSessionId]);
+
+  useEffect(() => {
+    if (onboardingReplaying) {
+      setActiveView("chat");
+    }
+  }, [onboardingReplaying]);
 
   useEffect(() => {
     const handleOpenRightSidebar = (e: Event) => {
@@ -245,7 +283,12 @@ function App() {
   // Track pending approvals — scroll to bottom when a new one appears
   const pendingApprovalCount = useSelector(selectPendingApprovalCount);
   const hasActivePendingApproval = useSelector(selectHasActivePendingApproval);
-  const activePendingApproval = useSelector(selectActivePendingApproval, pendingApprovalEqual);
+  const pendingApprovals = useSelector(selectPendingApprovals);
+  const [approvalQueueIdx, setApprovalQueueIdx] = useState(0);
+  const clampedApprovalIdx = pendingApprovals.length > 0
+    ? Math.min(approvalQueueIdx, pendingApprovals.length - 1)
+    : 0;
+  const activePendingApproval = pendingApprovals[clampedApprovalIdx] ?? null;
   const hasActivePendingClarification = useSelector(selectHasActivePendingClarification);
   const activePendingClarification = useSelector(
     selectActivePendingClarification,
@@ -306,6 +349,7 @@ function App() {
 
   const handleAbort = useCallback(() => {
     if (!activeSessionId) return;
+    flushSessionLiveStreamsToRedux(dispatch, activeSessionId);
     dispatch(agentAborted({ sessionId: activeSessionId }));
     invoke('abort_agent', { runId, sessionId: activeSessionId }).catch((e) =>
       console.error('Failed to abort agent:', e)
@@ -338,10 +382,98 @@ function App() {
     dispatch(fetchConfig());
     dispatch(fetchProjects());
     dispatch(fetchAgents());
+    dispatch(fetchCronDashboard());
   }, [dispatch]);
+
+  // Global push listeners for scheduled task lifecycle events & generated sessions
+  useEffect(() => {
+    let disposed = false;
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const unlisteners: Array<() => void> = [];
+
+    const scheduleRefresh = (jobId?: string) => {
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        dispatch(fetchCronDashboard());
+        const selected = store.getState().schedules.selectedJobId;
+        if (jobId && selected === jobId) {
+          dispatch(fetchJobRuns({ jobId }));
+        }
+      }, 120);
+    };
+
+    listen<CronEvent>('cronjob-event', (event) => {
+      if (disposed) return;
+      const ev = event.payload;
+      dispatch(applyCronEvent(ev));
+      scheduleRefresh(ev.job_id);
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      })
+      .catch(() => {});
+
+    listen<CronChatUpdatedEvent>('cronjob-chat-updated', (event) => {
+      if (disposed) return;
+      const payload = event.payload;
+      if (!payload?.session_id) return;
+      if (payload.project_id) {
+        dispatch(fetchProjectSessions({ projectId: payload.project_id, force: true }));
+      }
+      const viewingThisChat =
+        activeViewRef.current === 'chat' &&
+        store.getState().project.activeSessionId === payload.session_id;
+      if (viewingThisChat) {
+        dispatch(markCronSessionRead(payload.session_id));
+        dispatch(resumeSession({ sessionId: payload.session_id, force: true })).then(() => {
+          setTimeout(() => scrollToBottom('smooth'), 100);
+        });
+      } else {
+        dispatch(markCronSessionUnread(payload));
+      }
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      if (refreshTimer) clearTimeout(refreshTimer);
+      for (const fn of unlisteners) fn();
+    };
+  }, [dispatch, store, scrollToBottom]);
+
+  // Clear unread indicator and refresh messages from SQLite whenever the user opens
+  // a scheduled task chat that received new background runs while inactive.
+  useEffect(() => {
+    if (activeView !== 'chat' || !activeSessionId) return;
+    if ((unreadCronSessions[activeSessionId] ?? 0) > 0) {
+      dispatch(markCronSessionRead(activeSessionId));
+      dispatch(resumeSession({ sessionId: activeSessionId, force: true })).then(() => {
+        setTimeout(() => scrollToBottom('auto'), 100);
+      });
+    }
+  }, [activeView, activeSessionId, unreadCronSessions, dispatch, scrollToBottom]);
+
+  // Auto-dismiss floating scheduled-run toast after 8 seconds
+  useEffect(() => {
+    if (!latestCronToast) return;
+    const timer = setTimeout(() => {
+      dispatch(dismissCronToast());
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [latestCronToast, dispatch]);
 
   const handleSend = useCallback(
     async (payload: SendPayload | string) => {
+      const currentCfg = store.getState().settings.config;
+      if (currentCfg && !hasConfiguredProvider(currentCfg)) {
+        dispatch(openOnboarding());
+        return;
+      }
       const msg = typeof payload === 'string' ? payload : payload.text;
       const pendingImages = typeof payload === 'string' ? undefined : payload.images;
       const agentMentions = typeof payload === 'string' ? undefined : payload.agentMentions;
@@ -507,13 +639,14 @@ function App() {
         mimeType: img.mimeType,
       }));
 
+      const hadPriorEntries = (store.getState().chat.entries[sessionId]?.length ?? 0) > 0;
       dispatch(userMessageSent({
         text: msg,
         model: defaultModel,
         sessionId,
         images: optimisticImages,
       }));
-      scrollToBottom('auto');
+      scrollToBottom(hadPriorEntries ? 'smooth' : 'auto');
 
       const shouldRename = isNewSession || sessionTitle === 'New Session' || sessionTitle === '';
       if (shouldRename && sessionId && activeProjectId) {
@@ -596,7 +729,7 @@ function App() {
         sessionId: activeSessionId,
         images: optimisticImages.length ? optimisticImages : undefined,
       }));
-      scrollToBottom('auto');
+      scrollToBottom('smooth');
 
       try {
         const result = await invoke<{
@@ -643,6 +776,19 @@ function App() {
     dispatch(openSettings());
   }, [dispatch]);
 
+  const handleOpenScheduledSession = useCallback(
+    (sessionId: string, projectId: string | null) => {
+      const targetProjectId = projectId && projectId.trim() ? projectId : '__adhoc_chat__';
+      dispatch(markCronSessionRead(sessionId));
+      dispatch(setActiveProject(targetProjectId));
+      dispatch(fetchProjectSessions({ projectId: targetProjectId, force: true }));
+      dispatch(setActiveSession(sessionId));
+      dispatch(resumeSession({ sessionId, force: true }));
+      setActiveView('chat');
+    },
+    [dispatch],
+  );
+
   const handleToggleSidebar = useCallback(() => {
     setSidebarCollapsed((prev) => !prev);
   }, []);
@@ -688,7 +834,6 @@ function App() {
         )}
 
         <main className="main-area">
-          {activeView === "chat" && <CosmicBackground />}
           <AppHeader
             sessionTitle={sessionTitle}
             viewingSubagentPath={viewingSubagentPath}
@@ -698,7 +843,7 @@ function App() {
             onExpandSidebar={handleExpandSidebar}
             rightSidebarExpanded={rightSidebarExpanded}
             onToggleRightSidebar={activeView === "chat" ? handleToggleRightSidebar : undefined}
-            hideTitle={activeView !== "chat"}
+            hideTitle={activeView !== "chat" || showOnboarding}
           />
 
           {activeView === "agents" ? (
@@ -709,6 +854,14 @@ function App() {
             <Suspense fallback={<div style={LAZY_FALLBACK_STYLE}>Loading workflow editor...</div>}>
               <WorkflowEditor onContinueInChat={continueWorkflowInChat} />
             </Suspense>
+          ) : activeView === "schedules" ? (
+            <Suspense fallback={<div style={LAZY_FALLBACK_STYLE}>Loading scheduled tasks...</div>}>
+              <SchedulesPage onOpenSession={handleOpenScheduledSession} />
+            </Suspense>
+          ) : showOnboarding ? (
+            <Suspense fallback={<div style={LAZY_FALLBACK_STYLE}>Loading setup…</div>}>
+              <OnboardingView />
+            </Suspense>
           ) : viewingSubagentPath.length > 0 && activeSubagent ? (
             <Suspense fallback={<div style={LAZY_FALLBACK_STYLE}>Loading subagent...</div>}>
               <SubagentDetailPage
@@ -717,7 +870,7 @@ function App() {
                 defaultModel={defaultModel}
               />
             </Suspense>
-          ) : isResuming && entriesLength === 0 ? (
+          ) : (isResuming || (activeSessionId && !isSessionHydrated && activeSessionHasPersistedMessages)) && entriesLength === 0 ? (
             <SessionLoader />
           ) : entriesLength === 0 ? (
             <EmptyState onSend={handleSend} />
@@ -735,7 +888,7 @@ function App() {
             />
           )}
 
-          {activeView === "chat" && (
+          {activeView === "chat" && !showOnboarding && (
             <div className="chat-input-wrapper-relative" style={CHAT_INPUT_WRAPPER_STYLE}>
               <ChatInput
                 isProcessing={isProcessing}
@@ -746,13 +899,16 @@ function App() {
                 onBtwQuery={handleBtwQuery}
                 pendingSteerCount={pendingSteerCount}
                 disabled={
+                  !hasUsableProvider ||
                   viewingSubagentPath.length > 0 ||
                   isResuming ||
                   hasActivePendingApproval ||
                   hasActivePendingClarification
                 }
                 disabledMessage={
-                  isResuming
+                  !hasUsableProvider
+                    ? "Connect a model provider above to start chatting"
+                    : isResuming
                     ? "Resuming session..."
                     : hasActivePendingApproval
                     ? "Awaiting approval..."
@@ -763,7 +919,13 @@ function App() {
               />
               {activePendingApproval && (
                 <div className="approval-overlay-container">
-                  <ApprovalBlockUI block={activePendingApproval} isOverlay={true} />
+                  <ApprovalBlockUI
+                    block={activePendingApproval}
+                    isOverlay={true}
+                    queueIndex={clampedApprovalIdx}
+                    queueTotal={pendingApprovals.length}
+                    onQueueNavigate={setApprovalQueueIdx}
+                  />
                 </div>
               )}
               {!activePendingApproval && activePendingClarification && (
@@ -787,6 +949,47 @@ function App() {
           </Suspense>
         )}
       </div>
+      {latestCronToast && (
+        <div
+          className={`cron-chat-toast ${latestCronToast.status === 'failed' ? 'failed' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="cron-chat-toast-head">
+            <span className="cron-chat-toast-title">
+              <ClockIcon size={13} aria-hidden="true" style={{ color: 'var(--accent)', flexShrink: 0 }} />
+              {latestCronToast.job_name}
+            </span>
+            <span style={{ fontSize: 11, color: 'var(--text-tertiary)', fontWeight: 500 }}>
+              {latestCronToast.status}
+            </span>
+          </div>
+          {latestCronToast.preview && (
+            <div className="cron-chat-toast-preview">{latestCronToast.preview}</div>
+          )}
+          <div className="cron-chat-toast-actions">
+            <button
+              type="button"
+              className="cron-chat-toast-btn"
+              onClick={() => dispatch(dismissCronToast())}
+            >
+              Dismiss
+            </button>
+            <button
+              type="button"
+              className="cron-chat-toast-btn primary"
+              onClick={() =>
+                handleOpenScheduledSession(
+                  latestCronToast.session_id,
+                  latestCronToast.project_id,
+                )
+              }
+            >
+              Open Chat →
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

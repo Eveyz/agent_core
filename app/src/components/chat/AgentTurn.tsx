@@ -1,16 +1,17 @@
-import React, { useState, useEffect, useMemo, memo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, memo } from 'react';
 import { useSelector } from 'react-redux';
-import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
 import RefreshCwIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
 import AlertTriangleIcon from 'lucide-react/dist/esm/icons/alert-triangle.mjs';
 import BanIcon from 'lucide-react/dist/esm/icons/ban.mjs';
 import FileCheckIcon from 'lucide-react/dist/esm/icons/file-check.mjs';
+import { CollapsiblePanel, handleDisclosureKeyDown } from './CollapsiblePanel';
 import type { ChatEntry, TurnBlock } from '../../features/chat/chatSlice';
 import type { RootState } from '../../store';
 import { formatTime } from '../../utils/format';
 import { AssistantMarkdownContent } from './AssistantMarkdownContent';
+import { buildLiveStreamKey, useLiveStreamText } from '../../features/chat/liveStreamStore';
 import ProcessingTimer from './ProcessingTimer';
 import TurnIterationUI from './TurnIterationUI';
 import TurnFooter from './TurnFooter';
@@ -276,9 +277,20 @@ function FilesChangedCard({ files }: { files: FileChangeItem[] }) {
 
   return (
     <div className="files-changed-card">
-      <div className="files-changed-header" role="button" tabIndex={0} aria-expanded={expanded} onClick={() => setExpanded(!expanded)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setExpanded(!expanded); } }}>
+      <div
+        className="files-changed-header"
+        role="button"
+        tabIndex={0}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((e) => !e)}
+        onKeyDown={(e) => handleDisclosureKeyDown(e, () => setExpanded((prev) => !prev))}
+      >
         <div className="files-changed-summary">
-          {expanded ? <ChevronDownIcon size={14} className="files-changed-chevron" /> : <ChevronRightIcon size={14} className="files-changed-chevron" />}
+          <ChevronRightIcon
+            size={14}
+            aria-hidden="true"
+            className={`files-changed-chevron disclosure-chevron${expanded ? ' is-open' : ''}`}
+          />
           <span>
             {t(`chat.turn.filesChanged${suffix}`, { count: totalFiles })}
             <span className="files-changed-summary-text">
@@ -293,56 +305,95 @@ function FilesChangedCard({ files }: { files: FileChangeItem[] }) {
         </button>
       </div>
       
-      {expanded && (
-        <div className="files-changed-list">
-          {files.map(file => {
-            const dirname = getDirname(file.path);
-            const handleRowClick = () => {
-              window.dispatchEvent(new CustomEvent('open-right-sidebar', { detail: { tab: 'review', filePath: file.path } }));
-            };
-            return (
-              <div 
-                key={file.path} 
-                className="file-change-row" 
-                onClick={handleRowClick}
-                style={{ cursor: 'pointer' }}
-              >
-                <div className="file-change-left">
-                  <span className="file-icon-wrapper" style={{ marginRight: '6px', display: 'flex', alignItems: 'center' }}>
-                    {getFileIcon(file.name)}
-                  </span>
-                  <span className="file-change-name">{file.name}</span>
-                  {dirname && <span className="file-change-path" title={file.path}>{dirname}</span>}
+      <CollapsiblePanel open={expanded}>
+        {() => (
+          <div className="files-changed-list">
+            {files.map(file => {
+              const dirname = getDirname(file.path);
+              const handleRowClick = () => {
+                window.dispatchEvent(new CustomEvent('open-right-sidebar', { detail: { tab: 'review', filePath: file.path } }));
+              };
+              return (
+                <div 
+                  key={file.path} 
+                  className="file-change-row" 
+                  onClick={handleRowClick}
+                  style={{ cursor: 'pointer' }}
+                >
+                  <div className="file-change-left">
+                    <span className="file-icon-wrapper" style={{ marginRight: '6px', display: 'flex', alignItems: 'center' }}>
+                      {getFileIcon(file.name)}
+                    </span>
+                    <span className="file-change-name">{file.name}</span>
+                    {dirname && <span className="file-change-path" title={file.path}>{dirname}</span>}
+                  </div>
+                  <div className="file-change-stats">
+                    {file.additions > 0 && <span className="file-change-stat-add">+{file.additions}</span>}
+                    {file.deletions > 0 && <span className="file-change-stat-del">-{file.deletions}</span>}
+                  </div>
                 </div>
-                <div className="file-change-stats">
-                  {file.additions > 0 && <span className="file-change-stat-add">+{file.additions}</span>}
-                  {file.deletions > 0 && <span className="file-change-stat-del">-{file.deletions}</span>}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+              );
+            })}
+          </div>
+        )}
+      </CollapsiblePanel>
     </div>
   );
 }
+
+const LiveAssistantBlock = memo(function LiveAssistantBlock({
+  baseText,
+  streamKey,
+  isStreaming,
+  isFinalAssistant,
+}: {
+  baseText: string;
+  streamKey: string | null;
+  isStreaming: boolean;
+  isFinalAssistant: boolean;
+}) {
+  const liveTail = useLiveStreamText(isStreaming ? streamKey : null);
+  const fullText = liveTail ? baseText + liveTail : baseText;
+  const assistantText = useMemo(() => stripContextStatus(fullText), [fullText]);
+  if (isTrivialAssistantText(assistantText) || (!assistantText.trim() && !isStreaming)) {
+    return null;
+  }
+  return isFinalAssistant ? (
+    <AssistantMarkdownContent
+      content={assistantText}
+      className="assistant-msg"
+      isStreaming={isStreaming}
+    />
+  ) : (
+    <ProgressNarration
+      text={assistantText}
+      isStreaming={isStreaming}
+    />
+  );
+});
 
 export const AgentTurnUI = memo(function AgentTurnUI({
   entry,
   fallbackModel,
   onSend,
   variant = 'default',
+  subagentId,
 }: {
   entry: ChatEntry;
   fallbackModel?: string;
   onSend?: (msg: string | { text: string }) => void;
   variant?: 'default' | 'conversation';
+  subagentId?: string;
 }) {
   const { t } = useTranslation();
   const agentTrace = useSelector((state: RootState) => state.settings.agentTrace);
+  const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
   const showThinking = agentTrace === 'verbose';
   const isProcessing = !!(entry.startTime && !entry.endTime);
   const isDone = !!(entry.endTime);
+  const animateIn = useRef(
+    Boolean(!entry.endTime && entry.startTime && Date.now() - entry.startTime < 1500),
+  ).current;
 
   // Initialize collapsed from isDone so completed turns re-mounted during scroll
   // NEVER flash expanded (mounting all tool/thinking widgets) and then collapse on effect.
@@ -424,8 +475,137 @@ export const AgentTurnUI = memo(function AgentTurnUI({
     ? isDone && (hasIntermediateSteps || !!totalTimeText)
     : hasIntermediateSteps || isProcessing || !!totalTimeText;
 
+  const renderSegments = useMemo(() => {
+    type Item = (typeof renderItems)[number];
+    type Segment =
+      | { kind: 'visible'; idx: number; item: Item }
+      | { kind: 'collapsible'; key: string; entries: Array<{ idx: number; item: Item }> };
+    const segments: Segment[] = [];
+    for (let idx = 0; idx < renderItems.length; idx++) {
+      const item = renderItems[idx];
+      const isFinalAssistant = lastIterIdx === -1 || idx > lastIterIdx;
+      const isCollapsible =
+        item.type === 'iteration' ||
+        (item.type === 'assistant' && !isFinalAssistant) ||
+        (item.type === 'error' && idx !== renderItems.length - 1);
+      if (isCollapsible) {
+        const last = segments[segments.length - 1];
+        if (last && last.kind === 'collapsible') {
+          last.entries.push({ idx, item });
+        } else {
+          segments.push({ kind: 'collapsible', key: `steps-${idx}`, entries: [{ idx, item }] });
+        }
+      } else {
+        segments.push({ kind: 'visible', idx, item });
+      }
+    }
+    return segments;
+  }, [renderItems, lastIterIdx]);
+
+  const canToggleTurnHeader = !isProcessing && hasIntermediateSteps;
+  const toggleTurnCollapsed = () => {
+    if (canToggleTurnHeader) setCollapsed((c) => !c);
+  };
+
+  const renderTurnItem = (item: (typeof renderItems)[number], idx: number) => {
+    const isFinalAssistant = lastIterIdx === -1 || idx > lastIterIdx;
+    const key = item.type === 'iteration' ? item.data.id : `block-${idx}`;
+
+    if (item.type === 'assistant') {
+      return (
+        <LiveAssistantBlock
+          key={key}
+          baseText={item.data.text || ''}
+          streamKey={
+            item.data.isStreaming
+              ? buildLiveStreamKey(activeSessionId, subagentId, item.data.message_id, 'assistant')
+              : null
+          }
+          isStreaming={!!item.data.isStreaming}
+          isFinalAssistant={isFinalAssistant}
+        />
+      );
+    }
+
+    if (item.type === 'notice') {
+      return (
+        <RecoveryNotice
+          key={key}
+          text={item.data.text}
+          code={item.data.code}
+          tokensBefore={item.data.tokens_before}
+          tokensAfter={item.data.tokens_after}
+          strategy={item.data.strategy}
+        />
+      );
+    }
+
+    if (item.type === 'error') {
+      const text = item.data.text;
+      if (
+        text.includes("maximum number of steps") ||
+        text.includes("Reached the maximum number of steps") ||
+        text.includes("reached the maximum number of steps")
+      ) {
+        return (
+          <div key={key} className="warning-block-style">
+            <div className="warning-block-content">
+              <AlertTriangleIcon size={16} style={{ flexShrink: 0 }} />
+              <span style={{ lineHeight: '1.4' }}>{t('chat.turn.longWorkWarning')}</span>
+            </div>
+            {onSend && (
+              <button 
+                className="continue-btn" 
+                onClick={() => onSend("continue")}
+                disabled={isProcessing}
+              >
+                {t('chat.turn.continue')}
+              </button>
+            )}
+          </div>
+        );
+      }
+
+      if (text.toLowerCase().includes("interrupted")) {
+        return (
+          <div key={key} className="interrupted-block-style">
+            <div className="interrupted-content">
+              <BanIcon size={14} className="interrupted-icon" style={{ flexShrink: 0 }} />
+              <div className="interrupted-text-wrapper">
+                <span className="interrupted-title">{t('chat.turn.interruptedTitle')}</span>
+                <span className="interrupted-subtitle">{t('chat.turn.interruptedSubtitle')}</span>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div key={key} className="error-block-style">
+          <AlertTriangleIcon size={16} style={{ flexShrink: 0 }} />
+          <span style={{ lineHeight: '1.4' }}>
+            {translateErrorMessage(
+              text,
+              t as (key: string, opts?: Record<string, unknown>) => string,
+            )}
+          </span>
+        </div>
+      );
+    }
+
+    return (
+      <TurnIterationUI
+        key={key}
+        iteration={item.data}
+        showThinking={showThinking}
+        sessionId={activeSessionId}
+        subagentId={subagentId}
+      />
+    );
+  };
+
   return (
-    <div className="agent-turn">
+    <div className={`agent-turn${animateIn ? ' turn-enter' : ''}`}>
       {showTurnHeader && (
         <>
           <div
@@ -436,131 +616,49 @@ export const AgentTurnUI = memo(function AgentTurnUI({
                   ? 'step-row-pointer'
                   : 'step-row-default'
             }`}
-            onClick={() => {
-              if (!isProcessing && hasIntermediateSteps) setCollapsed(!collapsed);
-            }}
+            role={canToggleTurnHeader ? 'button' : undefined}
+            tabIndex={canToggleTurnHeader ? 0 : undefined}
+            aria-expanded={canToggleTurnHeader ? !collapsed : undefined}
+            onClick={toggleTurnCollapsed}
+            onKeyDown={
+              canToggleTurnHeader
+                ? (e) => handleDisclosureKeyDown(e, toggleTurnCollapsed)
+                : undefined
+            }
           >
             {isProcessing ? (
               <>
                 <LoaderIcon className="tool-loader-icon" size={12} />
                 <ProcessingTimer startTime={entry.startTime} endTime={entry.endTime} />
-                {hasIntermediateSteps && <ChevronDownIcon size={12} className="ml-4" />}
               </>
             ) : (
-              <>
-                <span>{t('chat.turn.worked', { summary: summaryParts.join(' · ') })}</span>
-                {hasIntermediateSteps &&
-                  (collapsed ? (
-                    <ChevronRightIcon size={12} className="ml-4" />
-                  ) : (
-                    <ChevronDownIcon size={12} className="ml-4" />
-                  ))}
-              </>
+              <span>{t('chat.turn.worked', { summary: summaryParts.join(' · ') })}</span>
+            )}
+            {hasIntermediateSteps && (
+              <ChevronRightIcon
+                size={12}
+                aria-hidden="true"
+                className={`ml-4 disclosure-chevron${isProcessing || !collapsed ? ' is-open' : ''}`}
+              />
             )}
           </div>
           <div className="turn-divider" />
         </>
       )}
 
-      {renderItems.map((item, idx) => {
-        const assistantText = item.type === 'assistant' ? stripContextStatus(item.data.text || '') : '';
-        const isFinalAssistant = lastIterIdx === -1 || idx > lastIterIdx;
-        // Expanded (or still streaming): show all assistant narrations.
-        // Collapsed when done: only the final answer.
-        const showAssistant =
-          item.type === 'assistant' &&
-          (isProcessing || !collapsed || isFinalAssistant) &&
-          !isTrivialAssistantText(assistantText) &&
-          (!!assistantText.trim() || item.data.isStreaming);
-
-        return (
-          <React.Fragment key={item.type === 'iteration' ? item.data.id : `block-${idx}`}>
-            {item.type === 'assistant' ? (
-              showAssistant && (
-                isFinalAssistant ? (
-                  <AssistantMarkdownContent
-                    content={assistantText}
-                    className="assistant-msg"
-                    isStreaming={!!item.data.isStreaming}
-                  />
-                ) : (
-                  <ProgressNarration
-                    text={assistantText}
-                    isStreaming={!!item.data.isStreaming}
-                  />
-                )
-              )
-            ) : item.type === 'notice' ? (
-              <RecoveryNotice
-                text={item.data.text}
-                code={item.data.code}
-                tokensBefore={item.data.tokens_before}
-                tokensAfter={item.data.tokens_after}
-                strategy={item.data.strategy}
-              />
-            ) : item.type === 'error' ? (
-              (() => {
-                const text = item.data.text;
-                if (!collapsed || idx === renderItems.length - 1) {
-                  if (
-                    text.includes("maximum number of steps") ||
-                    text.includes("Reached the maximum number of steps") ||
-                    text.includes("reached the maximum number of steps")
-                  ) {
-                    return (
-                      <div className="warning-block-style">
-                        <div className="warning-block-content">
-                          <AlertTriangleIcon size={16} style={{ flexShrink: 0 }} />
-                          <span style={{ lineHeight: '1.4' }}>{t('chat.turn.longWorkWarning')}</span>
-                        </div>
-                        {onSend && (
-                          <button 
-                            className="continue-btn" 
-                            onClick={() => onSend("continue")}
-                            disabled={isProcessing}
-                          >
-                            {t('chat.turn.continue')}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  }
-                  
-                  if (text.toLowerCase().includes("interrupted")) {
-                    return (
-                      <div className="interrupted-block-style">
-                        <div className="interrupted-content">
-                          <BanIcon size={14} className="interrupted-icon" style={{ flexShrink: 0 }} />
-                          <div className="interrupted-text-wrapper">
-                            <span className="interrupted-title">{t('chat.turn.interruptedTitle')}</span>
-                            <span className="interrupted-subtitle">{t('chat.turn.interruptedSubtitle')}</span>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div className="error-block-style">
-                      <AlertTriangleIcon size={16} style={{ flexShrink: 0 }} />
-                      <span style={{ lineHeight: '1.4' }}>
-                        {translateErrorMessage(
-                          text,
-                          t as (key: string, opts?: Record<string, unknown>) => string,
-                        )}
-                      </span>
-                    </div>
-                  );
-                }
-                
-                return null;
-              })()
-            ) : (
-              !collapsed && <TurnIterationUI iteration={item.data} showThinking={showThinking} />
+      {renderSegments.map((seg) =>
+        seg.kind === 'visible' ? (
+          renderTurnItem(seg.item, seg.idx)
+        ) : (
+          <CollapsiblePanel key={seg.key} open={isProcessing || !collapsed}>
+            {() => (
+              <div className="turn-steps-group">
+                {seg.entries.map(({ item, idx }) => renderTurnItem(item, idx))}
+              </div>
             )}
-          </React.Fragment>
-        );
-      })}
+          </CollapsiblePanel>
+        ),
+      )}
 
       {entry.interrupted && !hasInterruptedBlock && (
         <div className="interrupted-block-style">
@@ -584,6 +682,7 @@ export const AgentTurnUI = memo(function AgentTurnUI({
       <TurnFooter
         entry={entry}
         model={variant === 'default' ? (entry.model || fallbackModel) : undefined}
+        sessionId={activeSessionId}
         sources={webSources}
         mapFeatures={mapFeatures}
         showProcessingIndicator={!compactProcessing}

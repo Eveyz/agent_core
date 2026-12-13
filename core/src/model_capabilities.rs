@@ -42,6 +42,12 @@ pub struct ModelCapabilities {
     /// Whether the model accepts image inputs (vision / multimodal).
     #[serde(default)]
     pub supports_images: bool,
+    /// True when matched in the built-in registry or external catalog (false = unknown/custom).
+    #[serde(default)]
+    pub known: bool,
+    /// True for reasoning-only models whose thinking cannot be disabled (e.g. o1/o3/deepseek-r1).
+    #[serde(default)]
+    pub always_thinking: bool,
 }
 
 impl ModelCapabilities {
@@ -61,18 +67,27 @@ impl ModelCapabilities {
             context_presets: context_presets.to_vec(),
             supports_fast,
             supports_images: false,
+            known: true,
+            always_thinking: false,
         }
     }
 
+    fn with_always_thinking(mut self) -> Self {
+        self.always_thinking = true;
+        self
+    }
+
     fn conservative_default() -> Self {
-        Self::owned(
+        let mut caps = Self::owned(
             DEFAULT_CONTEXT_TOKENS,
             None,
             false,
             &[],
             PRESETS_128K,
             false,
-        )
+        );
+        caps.known = false;
+        caps
     }
 }
 
@@ -180,7 +195,8 @@ fn exact_match(id: &str) -> Option<ModelCapabilities> {
             EFFORT_STANDARD,
             PRESETS_64K,
             false,
-        ),
+        )
+        .with_always_thinking(),
         "deepseek-v4-flash" | "deepseek-v4" | "deepseek-v4-flash-202605" => {
             // TokenHub / NVIDIA NIM (2026): 1M context
             ModelCapabilities::owned(
@@ -202,6 +218,9 @@ fn exact_match(id: &str) -> Option<ModelCapabilities> {
         ),
 
         // ── NVIDIA Nemotron (docs.api.nvidia.com, 2026) ──────────────
+        "nemotron-3.5-lightning-30b-a3b" | "nvidia-nemotron-3.5-lightning-30b-a3b" => {
+            nemotron3_1m(true)
+        }
         "nemotron-3-nano-30b-a3b" | "nvidia-nemotron-3-nano-30b-a3b" => nemotron3_1m(true),
         "nemotron-3-super-120b-a12b" | "nvidia-nemotron-3-super-120b-a12b" => nemotron3_1m(false),
         "nemotron-3-ultra-550b-a55b" | "nvidia-nemotron-3-ultra-550b-a55b" => nemotron3_1m(false),
@@ -369,7 +388,9 @@ fn exact_match(id: &str) -> Option<ModelCapabilities> {
             claude_200k()
         }
         "claude-3-opus" | "claude-3-opus-20240229" => claude_200k(),
-        "claude-sonnet-4" | "claude-sonnet-4-20250514" | "claude-sonnet-4-5" => claude_200k(),
+        "claude-sonnet-4" | "claude-sonnet-4-20250514" | "claude-sonnet-4-5" | "claude-sonnet-4-6" => {
+            claude_200k()
+        }
         "claude-opus-4" | "claude-opus-4-20250514" | "claude-opus-4-5" | "claude-opus-4-6" => {
             claude_200k()
         }
@@ -385,12 +406,16 @@ fn exact_match(id: &str) -> Option<ModelCapabilities> {
         "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" => {
             ModelCapabilities::owned(1_000_000, Some(32_768), false, &[], PRESETS_1M, false)
         }
-        "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5.1" | "gpt-5.2" | "gpt-5.4" => {
+        "gpt-5" | "gpt-5-mini" | "gpt-5-nano" | "gpt-5.1" | "gpt-5.2" | "gpt-5.3" | "gpt-5.4" => {
             openai_reasoning(400_000, PRESETS_1M)
         }
-        "o1" | "o1-preview" | "o1-mini" | "o1-pro" => openai_reasoning(200_000, PRESETS_200K),
-        "o3" | "o3-mini" | "o3-pro" => openai_reasoning(200_000, PRESETS_200K),
-        "o4-mini" => openai_reasoning(200_000, PRESETS_200K),
+        "o1" | "o1-preview" | "o1-mini" | "o1-pro" => {
+            openai_reasoning(200_000, PRESETS_200K).with_always_thinking()
+        }
+        "o3" | "o3-mini" | "o3-pro" => {
+            openai_reasoning(200_000, PRESETS_200K).with_always_thinking()
+        }
+        "o4-mini" => openai_reasoning(200_000, PRESETS_200K).with_always_thinking(),
 
         // Gemini exact
         "gemini-1.5-flash" | "gemini-1.5-flash-latest" => {
@@ -478,8 +503,14 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
 
     // NVIDIA Nemotron family (before generic llama — ids contain both)
     if id.contains("nemotron") {
-        if id.contains("nemotron-3") || id.contains("nemotron_3") {
-            return Some(nemotron3_1m(id.contains("nano")));
+        if id.contains("nemotron-3")
+            || id.contains("nemotron_3")
+            || id.contains("nemotron-4")
+            || id.contains("nemotron_4")
+        {
+            return Some(nemotron3_1m(
+                id.contains("nano") || id.contains("lightning"),
+            ));
         }
         return Some(ModelCapabilities::owned(
             128_000,
@@ -487,7 +518,7 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
             true,
             EFFORT_STANDARD,
             PRESETS_128K,
-            id.contains("nano") || id.contains("mini"),
+            id.contains("nano") || id.contains("mini") || id.contains("lightning"),
         ));
     }
 
@@ -768,8 +799,10 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
 
     // Gemini family
     if id.contains("gemini") {
-        if id.contains("pro") && (id.contains("1.5") || id.contains("2.0") || id.contains("2.5")) {
-            let thinking = id.contains("2.5") || id.contains("2.0");
+        let thinking = id.contains("2.5") || id.contains("2.0") || id.contains("gemini-3");
+        if id.contains("pro")
+            && (id.contains("1.5") || id.contains("2.0") || id.contains("2.5") || id.contains("3"))
+        {
             return Some(ModelCapabilities::owned(
                 if id.contains("1.5-pro") {
                     2_000_000
@@ -784,10 +817,9 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
             ));
         }
         if id.contains("flash") {
-            let thinking = id.contains("2.5") || id.contains("2.0");
             return Some(ModelCapabilities::owned(
                 1_000_000,
-                Some(8_192),
+                Some(65_536),
                 thinking,
                 if thinking { EFFORT_STANDARD } else { &[] },
                 PRESETS_GEMINI,
@@ -796,9 +828,9 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
         }
         return Some(ModelCapabilities::owned(
             1_000_000,
-            Some(8_192),
-            false,
-            &[],
+            Some(65_536),
+            thinking,
+            if thinking { EFFORT_STANDARD } else { &[] },
             PRESETS_GEMINI,
             false,
         ));
@@ -843,8 +875,19 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
 
     // Qwen family
     if id.contains("qwen") {
-        if id.contains("qwen3") || id.contains("qwen2.5") {
-            let thinking = id.contains("think") || id.contains("reason");
+        if id.contains("qwen3") {
+            let thinking = !id.contains("instruct") || id.contains("think") || id.contains("reason");
+            return Some(ModelCapabilities::owned(
+                256_000,
+                Some(32_768),
+                thinking,
+                if thinking { EFFORT_STANDARD } else { &[] },
+                PRESETS_256K,
+                id.contains("flash") || id.contains("turbo"),
+            ));
+        }
+        if id.contains("qwen2.5") || id.contains("qwq") {
+            let thinking = id.contains("think") || id.contains("reason") || id.contains("qwq");
             return Some(ModelCapabilities::owned(
                 128_000,
                 Some(8_192),
@@ -861,6 +904,19 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
             &[],
             PRESETS_32K,
             false,
+        ));
+    }
+
+    // Doubao / Seed (Volcengine)
+    if id.contains("doubao") || id.contains("seed-1") || id.contains("seed-2") {
+        let thinking = id.contains("seed") || id.contains("thinking") || id.contains("pro");
+        return Some(ModelCapabilities::owned(
+            256_000,
+            Some(32_768),
+            thinking,
+            if thinking { EFFORT_STANDARD } else { &[] },
+            PRESETS_256K,
+            id.contains("lite") || id.contains("flash"),
         ));
     }
 

@@ -342,36 +342,95 @@ fn handle_modal_key(key: KeyEvent, state: &mut AppState) -> Result<()> {
         ModalState::Approval {
             selected,
             prompt_id,
+            scroll,
+            use_prefix,
+            feedback_mode,
+            feedback_input,
+            suggested_prefix_rule,
+            danger_level,
             ..
-        } => match key.code {
-            KeyCode::Esc => {
-                let id = prompt_id.clone();
-                state.pending_approval = Some((id, "deny".into()));
-                state.modal = ModalState::None;
-            }
-            KeyCode::Up => *selected = selected.saturating_sub(1),
-            KeyCode::Down => {
-                if *selected + 1 < APPROVAL_CHOICES.len() {
-                    *selected += 1;
+        } => {
+            if *feedback_mode {
+                match key.code {
+                    KeyCode::Esc => {
+                        *feedback_mode = false;
+                        feedback_input.clear();
+                    }
+                    KeyCode::Enter => {
+                        let id = prompt_id.clone();
+                        let fb = feedback_input.trim().to_string();
+                        let key_str = if fb.is_empty() {
+                            "deny".into()
+                        } else {
+                            format!("deny_feedback:{fb}")
+                        };
+                        state.pending_approval = Some((id, key_str));
+                        state.modal = ModalState::None;
+                    }
+                    KeyCode::Backspace => {
+                        feedback_input.pop();
+                    }
+                    KeyCode::Char(c) => {
+                        feedback_input.push(c);
+                    }
+                    _ => {}
+                }
+            } else {
+                let format_choice = |idx: usize, use_pref: bool| -> String {
+                    let raw = APPROVAL_CHOICES[idx].0;
+                    if use_pref && matches!(raw, "4" | "5" | "6") {
+                        format!("prefix:{raw}")
+                    } else {
+                        raw.to_string()
+                    }
+                };
+                match key.code {
+                    KeyCode::Esc => {
+                        let id = prompt_id.clone();
+                        state.pending_approval = Some((id, "deny".into()));
+                        state.modal = ModalState::None;
+                    }
+                    KeyCode::Up => *selected = selected.saturating_sub(1),
+                    KeyCode::Down => {
+                        if *selected + 1 < APPROVAL_CHOICES.len() {
+                            *selected += 1;
+                        }
+                    }
+                    KeyCode::Char('k') | KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(3);
+                    }
+                    KeyCode::Char('j') | KeyCode::PageDown => {
+                        *scroll = scroll.saturating_add(3);
+                    }
+                    KeyCode::Char('f') | KeyCode::Tab => {
+                        *feedback_mode = true;
+                    }
+                    KeyCode::Char('p') => {
+                        if suggested_prefix_rule.is_some()
+                            && !danger_level.eq_ignore_ascii_case("destructive")
+                        {
+                            *use_prefix = !*use_prefix;
+                        }
+                    }
+                    KeyCode::Char(c @ '1'..='6') => {
+                        let idx = (c as u8 - b'1') as usize;
+                        *selected = idx;
+                        let id = prompt_id.clone();
+                        let key_str = format_choice(idx, *use_prefix);
+                        state.pending_approval = Some((id, key_str));
+                        state.modal = ModalState::None;
+                    }
+                    KeyCode::Enter => {
+                        let idx = (*selected).min(APPROVAL_CHOICES.len() - 1);
+                        let id = prompt_id.clone();
+                        let key_str = format_choice(idx, *use_prefix);
+                        state.pending_approval = Some((id, key_str));
+                        state.modal = ModalState::None;
+                    }
+                    _ => {}
                 }
             }
-            KeyCode::Char(c @ '1'..='5') => {
-                let idx = (c as u8 - b'1') as usize;
-                *selected = idx;
-                let id = prompt_id.clone();
-                let key = APPROVAL_CHOICES[idx].0.to_string();
-                state.pending_approval = Some((id, key));
-                state.modal = ModalState::None;
-            }
-            KeyCode::Enter => {
-                let idx = (*selected).min(APPROVAL_CHOICES.len() - 1);
-                let id = prompt_id.clone();
-                let key = APPROVAL_CHOICES[idx].0.to_string();
-                state.pending_approval = Some((id, key));
-                state.modal = ModalState::None;
-            }
-            _ => {}
-        },
+        }
         ModalState::Answer {
             prompt_id,
             input,

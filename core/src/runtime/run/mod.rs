@@ -40,7 +40,7 @@ pub use compact::{ManualCompactOutcome, compact_context_now};
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -240,12 +240,15 @@ pub struct Run {
 
     /// Monotonic generation for background snapshot writes. A newer save
     /// bumps this so an in-flight older write can skip its disk I/O and
-    /// avoid clobbering a fresher snapshot.
+    /// avoid clobbering a fresher snapshot. Set to `u64::MAX` on terminal
+    /// persistence so no late mid-turn writer can regress a completed prompt.
     session_snapshot_gen: Arc<AtomicU64>,
-    /// Serializes snapshot-file rename with live canonical/checkpoint commits.
-    /// Generation invalidation alone cannot stop a writer that has already
-    /// passed its final check.
+    /// Serializes mid-turn snapshot commits, compaction checkpoints, and
+    /// RunManager's terminal SQLite commit.
     session_snapshot_lock: Arc<std::sync::Mutex<()>>,
+    /// Set whenever compaction modifies `context.messages` and cleared once
+    /// that compacted `session_model_windows` checkpoint is durably written.
+    model_window_dirty: Arc<AtomicBool>,
 
     /// Shared, read-only **full** transcript snapshot for persistence and
     /// side-channel `/btw` queries. Always the uncompressed conversation —
@@ -292,19 +295,26 @@ impl Run {
         event_tx: mpsc::UnboundedSender<Envelope>,
         seq: Arc<AtomicU64>,
         working_dir: Option<String>,
-        history: Vec<crate::types::Message>,
+        full_transcript: Vec<Arc<crate::types::Message>>,
+        precomputed_hasher: Option<crate::session::IncrementalTranscriptHasher>,
         model_history: Vec<crate::types::Message>,
         mode: AgentMode,
         context_snapshot: Arc<RwLock<TranscriptSnapshot>>,
         usage_snapshot: Arc<RwLock<ContextUsageSnapshot>>,
         model_window_snapshot: Arc<RwLock<Vec<Message>>>,
+        session_snapshot_gen: Arc<AtomicU64>,
+        session_snapshot_lock: Arc<std::sync::Mutex<()>>,
+        model_window_dirty: Arc<AtomicBool>,
         initial_goal: Option<String>,
         initial_goal_completed: bool,
         session_manager: Option<Arc<crate::session::SessionManager>>,
         scoped_tool_factory: Option<ScopedToolFactory>,
     ) -> anyhow::Result<Self> {
         let client = brain.build_client()?;
-        let permission_policy = brain.build_permission_policy();
+        let permission_policy = brain.build_permission_policy_for(
+            session_id.clone(),
+            working_dir.as_deref().map(std::path::PathBuf::from),
+        );
         let recovery = brain.build_recovery();
 
         let identity = brain.identity_text();
@@ -313,9 +323,11 @@ impl Run {
         let max_run_tokens = brain.config.max_run_tokens.filter(|&limit| limit > 0);
 
         // Build the supervisor BEFORE the registry so we can inject it
-        // into the ShellTool. The supervisor is owned by the Run and
-        // shared with the tool via Arc<Mutex>.
-        let supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
+        // into the ShellTool. The supervisor is owned by the Run, enforces the
+        // native OS sandbox from LivePermissionStore, and cascades to subagents.
+        let supervisor = Arc::new(Mutex::new(ProcessSupervisor::with_live_permissions(
+            brain.live_permissions(),
+        )));
         let working_dir_for_tool = working_dir.clone();
         let cancel_token = CancellationToken::new();
         let steering = SteeringController::new(cancel_token.clone());
@@ -454,9 +466,12 @@ impl Run {
         let hooks = brain.build_hooks();
 
         // Seed the canonical archive and compactable model window independently.
-        let full_transcript: Vec<Arc<Message>> = history.into_iter().map(Arc::new).collect();
-        let transcript_hasher =
-            crate::session::IncrementalTranscriptHasher::from_arc_messages(&full_transcript)?;
+        // Reuse the precomputed rolling SHA-256 hasher when available (O(1) instead
+        // of re-serializing megabytes of historical messages on every Run start).
+        let transcript_hasher = match precomputed_hasher {
+            Some(h) if h.count() == full_transcript.len() => h,
+            _ => crate::session::IncrementalTranscriptHasher::from_arc_messages(&full_transcript)?,
+        };
         let mut file_ledger = crate::runtime::FileLedger::new();
         file_ledger.seed_from_messages(&model_history);
         for msg in model_history {
@@ -495,12 +510,17 @@ impl Run {
 
         // Seed shared snapshots so Context Usage / btw work before the first turn.
         // Persistence snapshot = full transcript; usage = live model window.
+        // In production, `model_window_snapshot` stays empty until compaction
+        // marks `model_window_dirty`, avoiding an extra full copy of `context`.
         *context_snapshot.write() = TranscriptSnapshot {
             messages: full_transcript.clone(),
             prefix_sha256: transcript_hasher.finalize_hex(),
         };
         *usage_snapshot.write() = context.usage_snapshot();
-        *model_window_snapshot.write() = context.raw_messages().to_vec();
+        #[cfg(test)]
+        {
+            *model_window_snapshot.write() = context.raw_messages().to_vec();
+        }
 
         Ok(Self {
             id,
@@ -542,8 +562,9 @@ impl Run {
             last_persisted_skills,
             session_snapshot_path,
             session_manager,
-            session_snapshot_gen: Arc::new(AtomicU64::new(0)),
-            session_snapshot_lock: Arc::new(std::sync::Mutex::new(())),
+            session_snapshot_gen,
+            session_snapshot_lock,
+            model_window_dirty,
             context_snapshot,
             usage_snapshot,
             model_window_snapshot,
@@ -627,10 +648,14 @@ impl Run {
     }
 
     /// Refresh the compactable model-window views without cloning the full
-    /// canonical transcript.
+    /// canonical transcript. Skips cloning `model_window_snapshot` in production
+    /// unless compaction has marked `model_window_dirty` (saving one full copy
+    /// of the live model window on every turn/tool boundary).
     pub(crate) fn refresh_model_window_snapshot(&self) {
         *self.usage_snapshot.write() = self.context.usage_snapshot();
-        *self.model_window_snapshot.write() = self.context.raw_messages().to_vec();
+        if cfg!(test) || self.model_window_dirty.load(Ordering::Acquire) {
+            *self.model_window_snapshot.write() = self.context.raw_messages().to_vec();
+        }
     }
 
     /// Refresh only the usage breakdown after dynamic segments change.

@@ -251,6 +251,9 @@ export interface AgentConversationApprovalRequired extends AgentConversationAppr
   tool_input: unknown;
   danger_level: string;
   explanation: string;
+  suggested_prefix_rule?: string;
+  suggested_exact_rule?: string;
+  risk_flags?: string[];
 }
 
 export interface AgentConversationApprovalResolved extends AgentConversationApprovalBase {

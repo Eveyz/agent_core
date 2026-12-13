@@ -41,6 +41,9 @@ impl DiffPreferenceEngine {
                                     "Diff Observer extracted a new preference: {}",
                                     preference
                                 ),
+                                suggested_prefix_rule: None,
+                                suggested_exact_rule: None,
+                                risk_flags: Vec::new(),
                             },
                         });
                     }

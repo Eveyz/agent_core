@@ -4,8 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { RootState } from '../../store';
 import { selectActiveSessionMeta } from '../../features/project/projectSlice';
 import LayersIcon from 'lucide-react/dist/esm/icons/layers.mjs';
-import SendIcon from 'lucide-react/dist/esm/icons/send.mjs';
-import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
+import ArrowRightIcon from 'lucide-react/dist/esm/icons/arrow-right.mjs';
 import XIcon from 'lucide-react/dist/esm/icons/x.mjs';
 import TerminalSquareIcon from 'lucide-react/dist/esm/icons/terminal-square.mjs';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
@@ -47,16 +46,16 @@ import {
   SiJavascript, SiTypescript, SiReact, SiPython, SiGo, SiCss, SiHtml5, SiRust 
 } from 'react-icons/si';
 
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { AddContextMenu } from './AddContextMenu';
 import { ModelSelector } from './ModelSelector';
-import { SkillSelector } from './SkillSelector';
+import { PermissionSelector } from './PermissionSelector';
 import ModeSelector from './ModeSelector';
 import { ContextUsagePopover } from './ContextUsagePopover';
 import { useAutocomplete } from '../../hooks/useAutocomplete';
 import { useGitBranch } from '../../hooks/useGitBranch';
 import { useSessionDraft } from '../../hooks/useSessionDraft';
-import { useTurnCount, useCacheHitRate } from '../../hooks/useTokenCount';
-import type { SkillManifest } from '../../features/chat/types';
-import '../../styles/skill-selector.css';
+import { useTurnCount, useCacheHitRate, useTokenSpeed, formatTokenSpeed } from '../../hooks/useTokenCount';
 
 export const ChatInput = memo(function ChatInput({
   isProcessing,
@@ -84,7 +83,6 @@ export const ChatInput = memo(function ChatInput({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isComposingRef = useRef(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const [skillSelectorOpen, setSkillSelectorOpen] = useState(false);
   const [showSteerQueue, setShowSteerQueue] = useState(false);
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
@@ -259,6 +257,111 @@ export const ChatInput = memo(function ChatInput({
     e.target.value = '';
   }, [addImageFiles]);
 
+  const insertContextTokens = useCallback(
+    (tokens: string[]) => {
+      if (tokens.length === 0) return;
+      const el = textareaRef.current;
+      const cursor = el?.selectionStart ?? input.length;
+      const before = input.slice(0, cursor);
+      const after = input.slice(cursor);
+      const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+      const inserted = `${needsLeadingSpace ? ' ' : ''}${tokens.join(' ')} `;
+      const next = `${before}${inserted}${after}`;
+      const nextPos = before.length + inserted.length;
+      setInput(next);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(nextPos, nextPos);
+        }
+      });
+    },
+    [input, setInput],
+  );
+
+  const formatPickedContextPath = useCallback(
+    (pickedPath: string, isDir: boolean): string => {
+      const cleanPicked = pickedPath.replace(/\\/g, '/').replace(/\/+$/, '');
+      const cleanWs = effectiveWorkspacePath?.replace(/\\/g, '/').replace(/\/+$/, '');
+      let display = cleanPicked;
+      if (cleanWs && (cleanPicked === cleanWs || cleanPicked.startsWith(`${cleanWs}/`))) {
+        display = cleanPicked.slice(cleanWs.length + 1) || '.';
+      }
+      const suffix = isDir && !display.endsWith('/') ? '/' : '';
+      if (/\s/.test(display)) {
+        return `\`${display}${suffix}\``;
+      }
+      return `@${display}${suffix}`;
+    },
+    [effectiveWorkspacePath],
+  );
+
+  const handlePickContextFiles = useCallback(async () => {
+    try {
+      const selected = await openDialog({
+        multiple: true,
+        directory: false,
+        defaultPath: effectiveWorkspacePath || undefined,
+      });
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      const tokens = paths
+        .filter((p): p is string => typeof p === 'string' && p.length > 0)
+        .map((p) => formatPickedContextPath(p, false));
+      insertContextTokens(tokens);
+    } catch {
+      // Fallback to native file input if Tauri dialog isn't available (e.g. web preview)
+      fileInputRef.current?.click();
+    }
+  }, [effectiveWorkspacePath, formatPickedContextPath, insertContextTokens]);
+
+  const handlePickContextFolder = useCallback(async () => {
+    try {
+      const selected = await openDialog({
+        multiple: false,
+        directory: true,
+        defaultPath: effectiveWorkspacePath || undefined,
+      });
+      if (!selected || typeof selected !== 'string') return;
+      insertContextTokens([formatPickedContextPath(selected, true)]);
+    } catch {
+      // Ignore when dialog plugin is unavailable outside Tauri
+    }
+  }, [effectiveWorkspacePath, formatPickedContextPath, insertContextTokens]);
+
+  const triggerComposerAutocomplete = useCallback(
+    (triggerChar: '@' | '/') => {
+      const el = textareaRef.current;
+      const cursor = el?.selectionStart ?? input.length;
+      const before = input.slice(0, cursor);
+      const after = input.slice(cursor);
+
+      // Avoid duplicating if cursor is already right after this trigger
+      if (before.endsWith(triggerChar) && (before.length === 1 || /\s/.test(before[before.length - 2]))) {
+        handleChange(input, cursor);
+        requestAnimationFrame(() => {
+          textareaRef.current?.focus();
+          textareaRef.current?.setSelectionRange(cursor, cursor);
+        });
+        return;
+      }
+
+      const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+      const insert = `${needsLeadingSpace ? ' ' : ''}${triggerChar}`;
+      const next = `${before}${insert}${after}`;
+      const nextPos = before.length + insert.length;
+      setInput(next);
+      handleChange(next, nextPos);
+      requestAnimationFrame(() => {
+        if (textareaRef.current) {
+          textareaRef.current.focus();
+          textareaRef.current.setSelectionRange(nextPos, nextPos);
+        }
+      });
+    },
+    [handleChange, input, setInput],
+  );
+
   const removePendingImage = useCallback((id: string) => {
     setPendingImages((prev) => {
       const target = prev.find((img) => img.id === id);
@@ -278,38 +381,10 @@ export const ChatInput = memo(function ChatInput({
     onAbort();
   }, [onAbort]);
 
-  const handleSkillSelect = useCallback((skill: SkillManifest) => {
-    setInput((prev) => {
-      const el = textareaRef.current;
-      const cursorPos = el?.selectionStart ?? prev.length;
-      const before = prev.slice(0, cursorPos);
-      const after = prev.slice(cursorPos);
-      return `${before}@skill:${skill.name} ${after}`;
-    });
-    // Restore cursor position after state update
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        const insertLen = `@skill:${skill.name} `.length;
-        const cursorPos = el.selectionStart;
-        const newPos = cursorPos + insertLen;
-        el.setSelectionRange(newPos, newPos);
-        el.focus();
-      }
-    });
-  }, [setInput, textareaRef]);
-
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       // IME composition: Enter confirms the candidate, doesn't send
       if (e.nativeEvent.isComposing || isComposingRef.current) {
-        return;
-      }
-
-      // Cmd/Ctrl+K to open skill selector
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-        e.preventDefault();
-        setSkillSelectorOpen(true);
         return;
       }
 
@@ -523,23 +598,18 @@ export const ChatInput = memo(function ChatInput({
         {!disabled && (
           <div className="input-actions">
           <div className="input-actions-left">
-            <ModeSelector />
-            <ModelSelector currentModel={currentModel} />
-            <button
-              type="button"
-              className="icon-btn"
-              title="Attach image"
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <PlusIcon size={16} />
-            </button>
-            <SkillSelector 
-              onSelect={handleSkillSelect} 
-              externalOpen={skillSelectorOpen}
-              onExternalOpenChange={setSkillSelectorOpen}
+            <AddContextMenu
+              onPickFiles={() => void handlePickContextFiles()}
+              onPickImages={() => fileInputRef.current?.click()}
+              onPickFolder={() => void handlePickContextFolder()}
+              onInsertMention={() => triggerComposerAutocomplete('@')}
+              onInsertAction={() => triggerComposerAutocomplete('/')}
             />
+            <ModelSelector currentModel={currentModel} />
           </div>
           <div className="input-actions-right">
+            <ModeSelector />
+            <PermissionSelector />
             <ContextUsagePopover />
             {isProcessing ? (
               <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
@@ -564,24 +634,34 @@ export const ChatInput = memo(function ChatInput({
                 )}
                 {onSteer && input.trim() && (
                   <button
+                    type="button"
                     className="send-btn steer-send-btn"
                     onClick={() => { onSteer(input.trim()); clearDraft(); }}
                     title="Steer — inject this message mid-run"
+                    aria-label="Steer — inject this message mid-run"
                   >
-                    <SendIcon size={14} />
+                    <ArrowRightIcon size={15} />
                   </button>
                 )}
-                <button className="send-btn stop-btn" onClick={handleAbort} title="Stop (Esc)">
-                  <SquareIcon size={14} fill="currentColor" />
+                <button
+                  type="button"
+                  className="send-btn stop-btn"
+                  onClick={handleAbort}
+                  title="Stop (Esc)"
+                  aria-label="Stop"
+                >
+                  <SquareIcon size={11} fill="currentColor" />
                 </button>
               </div>
             ) : (
               <button
+                type="button"
                 className="send-btn"
                 onClick={handleSend}
                 disabled={!input.trim() && pendingImages.length === 0}
+                aria-label="Send message"
               >
-                <SendIcon size={14} />
+                <ArrowRightIcon size={15} />
               </button>
             )}
           </div>
@@ -669,12 +749,35 @@ export const ChatStats = memo(function ChatStats() {
   const { t } = useTranslation();
   const turnCount = useTurnCount();
   const cacheHitRate = useCacheHitRate();
+  const speed = useTokenSpeed();
+
+  const speedText =
+    speed.tokensPerSec === null ? '--' : formatTokenSpeed(speed.tokensPerSec);
+  const speedTooltip = speed.isLive
+    ? t('chat.stats.speedLiveTooltip', { defaultValue: 'Live generation speed' })
+    : speed.outputTokens && speed.generationMs
+      ? t('chat.stats.speedDetailsTooltip', {
+          tokens: speed.outputTokens,
+          secs: (speed.generationMs / 1000).toFixed(1),
+          defaultValue: `${speed.outputTokens} output tokens in ${(speed.generationMs / 1000).toFixed(1)}s`,
+        })
+      : undefined;
+
   return (
     <>
       <span>{t('chat.stats.turns', { count: turnCount })}</span>
       <span>
         {t('chat.stats.cacheHit', {
           pct: cacheHitRate === null ? '--' : `${Math.round(cacheHitRate * 100)}%`,
+        })}
+      </span>
+      <span
+        className={speed.isLive ? 'chat-stat-speed is-live' : 'chat-stat-speed'}
+        title={speedTooltip}
+      >
+        {t('chat.stats.speed', {
+          speed: speedText,
+          defaultValue: `${speedText} tok/s`,
         })}
       </span>
     </>

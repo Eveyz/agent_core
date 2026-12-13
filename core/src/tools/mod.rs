@@ -458,7 +458,9 @@ impl ToolRegistry {
     }
 
     pub fn list_names(&self) -> Vec<&str> {
-        self.tools.keys().map(|s| s.as_str()).collect()
+        let mut names: Vec<&str> = self.tools.keys().map(|s| s.as_str()).collect();
+        names.sort_unstable();
+        names
     }
 
     /// Build a registry from tool names using the factory. Unknown names are silently skipped.
@@ -473,7 +475,9 @@ impl ToolRegistry {
     }
 
     pub fn clone_names(&self) -> Vec<String> {
-        self.tools.keys().cloned().collect()
+        let mut names: Vec<String> = self.tools.keys().cloned().collect();
+        names.sort_unstable();
+        names
     }
 
     /// Remove tools by name. Unknown names are silently ignored.

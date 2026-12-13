@@ -18,6 +18,7 @@
 //! A Run owns its own `ProcessSupervisor`. When the Run is cancelled or
 //! dropped, `kill_all()` runs automatically.
 
+use crate::permission::{LivePermissionStore, OsSandboxSpec};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::io;
@@ -232,6 +233,10 @@ impl Drop for SupervisedChildGuard {
 pub struct ProcessSupervisor {
     children: HashMap<String, SupervisedChild>,
     child_supervisors: Vec<Weak<parking_lot::Mutex<ProcessSupervisor>>>,
+    /// Fixed OS sandbox specification (used when no live store is attached).
+    sandbox: Arc<OsSandboxSpec>,
+    /// Live permission store for real-time OS sandbox hot-reload.
+    live_permissions: Option<Arc<LivePermissionStore>>,
 }
 
 impl ProcessSupervisor {
@@ -239,6 +244,40 @@ impl ProcessSupervisor {
         Self {
             children: HashMap::new(),
             child_supervisors: Vec::new(),
+            sandbox: Arc::new(OsSandboxSpec::disabled()),
+            live_permissions: None,
+        }
+    }
+
+    /// Construct a supervisor that enforces an explicit OS sandbox spec on all
+    /// spawned child processes (and cascades it to child supervisors).
+    pub fn with_sandbox(sandbox: OsSandboxSpec) -> Self {
+        Self {
+            children: HashMap::new(),
+            child_supervisors: Vec::new(),
+            sandbox: Arc::new(sandbox),
+            live_permissions: None,
+        }
+    }
+
+    /// Construct a supervisor bound to a shared [`LivePermissionStore`] so
+    /// mid-run changes to `sandbox_mode` / `scrub_sensitive_env` / `sandbox_paths`
+    /// take effect immediately for subsequent child processes.
+    pub fn with_live_permissions(store: Arc<LivePermissionStore>) -> Self {
+        let sandbox = store.sandbox_spec();
+        Self {
+            children: HashMap::new(),
+            child_supervisors: Vec::new(),
+            sandbox,
+            live_permissions: Some(store),
+        }
+    }
+
+    fn effective_sandbox(&self) -> Arc<OsSandboxSpec> {
+        if let Some(ref store) = self.live_permissions {
+            store.sandbox_spec()
+        } else {
+            Arc::clone(&self.sandbox)
         }
     }
 
@@ -248,8 +287,13 @@ impl ProcessSupervisor {
     pub fn spawn_child(
         parent: &Arc<parking_lot::Mutex<ProcessSupervisor>>,
     ) -> Arc<parking_lot::Mutex<ProcessSupervisor>> {
-        let child = Arc::new(parking_lot::Mutex::new(ProcessSupervisor::new()));
         let mut guard = parent.lock();
+        let child = Arc::new(parking_lot::Mutex::new(ProcessSupervisor {
+            children: HashMap::new(),
+            child_supervisors: Vec::new(),
+            sandbox: Arc::clone(&guard.sandbox),
+            live_permissions: guard.live_permissions.clone(),
+        }));
         guard
             .child_supervisors
             .retain(|weak| weak.strong_count() > 0);
@@ -281,9 +325,9 @@ impl ProcessSupervisor {
     /// group (Unix) so that `kill` can terminate the entire process tree
     /// (including piped commands like `a | b`).
     pub fn spawn_shell(&mut self, command: &str, cwd: &str) -> Result<String> {
-        let mut cmd = crate::runtime::platform_shell::shell_command(command);
-        cmd.current_dir(cwd)
-            .stdin(std::process::Stdio::null())
+        let sandbox = self.effective_sandbox();
+        let mut cmd = crate::permission::build_sandboxed_shell_command(command, cwd, &sandbox);
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(false); // we manage lifecycle ourselves
@@ -326,20 +370,16 @@ impl ProcessSupervisor {
         cwd: Option<&str>,
         stdin_null: bool,
     ) -> Result<String> {
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            .stdin(if stdin_null {
-                std::process::Stdio::null()
-            } else {
-                std::process::Stdio::piped()
-            })
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(false);
-
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
+        let sandbox = self.effective_sandbox();
+        let mut cmd = crate::permission::build_sandboxed_command(program, args, cwd, &sandbox);
+        cmd.stdin(if stdin_null {
+            std::process::Stdio::null()
+        } else {
+            std::process::Stdio::piped()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(false);
 
         self.apply_process_group(&mut cmd);
 

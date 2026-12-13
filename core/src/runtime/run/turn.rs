@@ -14,18 +14,30 @@ use crate::runtime::guard::{EventGuard, LoopAction};
 use crate::runtime::tool_orchestrator::ToolOrchestrator;
 use crate::types::{CacheUsage, Message, MessageDelta};
 
-fn attach_cache_hit_metadata(msg: &mut Message, cache_usage: &CacheUsage) {
-    if cache_usage.total() == 0 {
-        return;
+fn attach_turn_metadata(
+    msg: &mut Message,
+    cache_usage: &CacheUsage,
+    output_tokens: u64,
+    generation_ms: u64,
+    tokens_per_sec: f64,
+) {
+    let mut map = match msg.metadata.take() {
+        Some(serde_json::Value::Object(existing)) => existing,
+        _ => serde_json::Map::new(),
+    };
+    if cache_usage.total() > 0 {
+        map.insert(
+            "cacheHitRate".to_string(),
+            serde_json::json!(cache_usage.hit_rate()),
+        );
     }
-    let rate = cache_usage.hit_rate();
-    match msg.metadata.as_mut() {
-        Some(serde_json::Value::Object(map)) => {
-            map.insert("cacheHitRate".to_string(), serde_json::json!(rate));
-        }
-        _ => {
-            msg.metadata = Some(serde_json::json!({ "cacheHitRate": rate }));
-        }
+    if output_tokens > 0 && tokens_per_sec > 0.0 {
+        map.insert("tokensPerSec".to_string(), serde_json::json!(tokens_per_sec));
+        map.insert("outputTokens".to_string(), serde_json::json!(output_tokens));
+        map.insert("generationMs".to_string(), serde_json::json!(generation_ms));
+    }
+    if !map.is_empty() {
+        msg.metadata = Some(serde_json::Value::Object(map));
     }
 }
 
@@ -99,6 +111,9 @@ impl Run {
             message_id,
             cache_usage,
             reasoning_blob,
+            output_tokens,
+            generation_ms,
+            tokens_per_sec,
         } = match self.model_turn().await {
             Ok(r) => {
                 tracing::info!(
@@ -176,6 +191,14 @@ impl Run {
             });
         }
 
+        if output_tokens > 0 && tokens_per_sec > 0.0 {
+            self.emit(RunEvent::GenerationMetrics {
+                output_tokens,
+                duration_ms: generation_ms,
+                tokens_per_sec,
+            });
+        }
+
         // Accumulate cumulative run tokens for optional hard budget enforcement.
         let turn_tokens = super::estimate_turn_tokens(
             &cache_usage,
@@ -219,7 +242,13 @@ impl Run {
             if !reasoning.is_empty() {
                 assistant_msg = assistant_msg.with_reasoning(reasoning);
             }
-            attach_cache_hit_metadata(&mut assistant_msg, &cache_usage);
+            attach_turn_metadata(
+            &mut assistant_msg,
+            &cache_usage,
+            output_tokens,
+            generation_ms,
+            tokens_per_sec,
+        );
             self.append_conversation(assistant_msg.clone());
             self.save_session_snapshot();
             self.emit(RunEvent::MessageEnd {
@@ -303,7 +332,13 @@ impl Run {
         if !reasoning.is_empty() {
             assistant_msg = assistant_msg.with_reasoning(reasoning);
         }
-        attach_cache_hit_metadata(&mut assistant_msg, &cache_usage);
+        attach_turn_metadata(
+            &mut assistant_msg,
+            &cache_usage,
+            output_tokens,
+            generation_ms,
+            tokens_per_sec,
+        );
         self.append_conversation(assistant_msg.clone());
         let after_context_ms = post_model_t0.elapsed().as_millis() as u64;
         self.save_session_snapshot();
@@ -697,6 +732,9 @@ impl Run {
                     message_id: uuid::Uuid::new_v4().to_string(),
                     cache_usage: crate::types::CacheUsage::default(),
                     reasoning_blob: crate::types::ReasoningState::default(),
+                    output_tokens: 0,
+                    generation_ms: 0,
+                    tokens_per_sec: 0.0,
                 });
             }
 
@@ -740,14 +778,18 @@ impl Run {
             let on_partial = |partial: &StreamPartial| {
                 *checkpoint.lock() = partial.clone();
             };
-            let on_retry = move |attempt: u32, delay_ms: u64, _err: &str| {
+            let on_retry = move |attempt: u32, delay_ms: u64, reason: &str| {
+                let delay_display = if delay_ms >= 1_000 {
+                    format!("{}s", (delay_ms + 500) / 1_000)
+                } else {
+                    format!("{:.1}s", (delay_ms.max(100) as f64) / 1_000.0)
+                };
                 emit_retry(RunEvent::Notice {
                     code: "model_stream_retry".to_string(),
                     severity: "warning".to_string(),
                     recoverable: true,
                     message: format!(
-                        "Failed to connect to remote model (stream failed), retrying in {}s (attempt {}/{})",
-                        delay_ms / 1000,
+                        "Failed to connect to remote model ({reason}), retrying in {delay_display} (attempt {}/{})",
                         attempt + 1,
                         LoopPolicy::interactive()
                             .max_stream_attempts()
@@ -796,7 +838,7 @@ impl Run {
                     }
                     let msg = e.to_string();
                     self.recovery_ctx.record_error(&msg);
-                    let recovery = self.try_recover(&msg).await;
+                    let recovery = self.try_recover(&e).await;
                     if self.cancel.is_cancelled() {
                         return Err(ModelTurnFailure::Cancelled);
                     }
@@ -821,15 +863,16 @@ impl Run {
         ))
     }
 
-    /// Queue a best-effort mid-turn context snapshot write on the blocking
-    /// pool. Serialization + disk I/O never stall the turn loop (e.g. before
-    /// emitting `ApprovalRequired`). A generation counter drops superseded
-    /// in-flight writes so an older snapshot cannot overwrite a newer one.
+    /// Queue a best-effort mid-turn canonical transcript snapshot write on the
+    /// blocking pool. Serialization + disk I/O never stall the turn loop (e.g.
+    /// before emitting `ApprovalRequired`). A generation counter (plus the
+    /// `u64::MAX` terminal sentinel) drops superseded or post-terminal writes
+    /// so an older snapshot can never regress a completed prompt or clobber
+    /// newer messages.
     ///
-    /// Always refreshes the shared in-memory snapshots first so live
-    /// `get_context_usage` / model-window readers stay current, and queues a
-    /// durable `session_model_windows` checkpoint alongside the crash-safe
-    /// transcript file when a session is attached.
+    /// Intentionally does NOT rewrite `session_model_windows` (which is only
+    /// persisted on compaction) — avoiding `O(N^2)` SSD write amplification
+    /// across long tool loops.
     pub(super) fn save_session_snapshot(&mut self) {
         let needs_snapshot_file = self.session_snapshot_path.is_some();
         let needs_checkpoint = self.session_manager.is_some() && self.session_id.is_some();
@@ -842,13 +885,18 @@ impl Run {
         let source_prefix_sha256 = self.transcript_hasher.finalize_hex();
         *self.context_snapshot.write() = super::TranscriptSnapshot {
             messages: transcript_arc.clone(),
-            prefix_sha256: source_prefix_sha256.clone(),
+            prefix_sha256: source_prefix_sha256,
         };
         *self.usage_snapshot.write() = self.context.usage_snapshot();
-        let model_window_clone = self.context.raw_messages().to_vec();
-        *self.model_window_snapshot.write() = model_window_clone.clone();
 
-        let generation = self.session_snapshot_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let Ok(prev_gen) = self.session_snapshot_gen.fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |g| if g == u64::MAX { None } else { Some(g + 1) },
+        ) else {
+            return;
+        };
+        let generation = prev_gen + 1;
         let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
         let snapshot_path = self.session_snapshot_path.clone();
@@ -856,19 +904,12 @@ impl Run {
             .session_manager
             .clone()
             .zip(self.session_id.clone())
-            .map(|(sm, sid)| {
-                (
-                    sm,
-                    sid,
-                    self.prompt_id.clone(),
-                    self.client.model.model_id.clone(),
-                )
-            });
+            .map(|(sm, sid)| (sm, sid, self.prompt_id.clone()));
 
         // Persist mid-turn progress in a single atomic O(delta) SQLite WAL
-        // transaction (`save_live_model_window_checkpoint_arc`) whenever a
-        // SessionManager is attached — eliminating O(N) full-file `messages.json`
-        // rewrites, SSD write amplification, and filesystem mtime races.
+        // transaction (`save_live_transcript_arc`) whenever a SessionManager is
+        // attached — eliminating both O(N) `messages.json` rewrites AND O(N^2)
+        // `session_model_windows` JSON rewrites on every half-turn.
         // Fall back to the legacy file snapshot only when no SQLite session row
         // exists yet (e.g. ephemeral tests without a SessionManager).
         self.join_set.spawn(async move {
@@ -876,42 +917,26 @@ impl Run {
                 let _guard = snapshot_lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if gen_arc.load(Ordering::Relaxed) != generation {
+                if gen_arc.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                if let Some((session_manager, session_id, prompt_id, model_id)) = checkpoint_target
-                {
-                    match session_manager.save_live_model_window_checkpoint_arc(
+                if let Some((session_manager, session_id, prompt_id)) = checkpoint_target {
+                    match session_manager.save_live_transcript_arc(
                         &session_id,
                         prompt_id.as_deref(),
-                        &model_id,
                         &transcript_arc,
-                        &model_window_clone,
-                        Some(&source_prefix_sha256),
                     ) {
                         Ok(()) => return,
                         Err(e) => {
                             tracing::debug!(
                                 error = %e,
                                 session_id = %session_id,
-                                "live SQLite checkpoint skipped; falling back to snapshot file"
+                                "live SQLite transcript snapshot skipped; falling back to snapshot file"
                             );
-                            if let Err(ce) = session_manager.save_model_window_checkpoint_with_hash(
-                                &session_id,
-                                &model_id,
-                                transcript_arc.len(),
-                                &source_prefix_sha256,
-                                &model_window_clone,
-                            ) {
-                                tracing::warn!(
-                                    error = %ce,
-                                    "failed to persist model-window checkpoint"
-                                );
-                            }
                         }
                     }
                 }
-                if gen_arc.load(Ordering::Relaxed) != generation {
+                if gen_arc.load(Ordering::SeqCst) != generation {
                     return;
                 }
                 if let Some(ref path) = snapshot_path {

@@ -10,9 +10,9 @@ import CheckCircleIcon from 'lucide-react/dist/esm/icons/check-circle.mjs';
 import CircleIcon from 'lucide-react/dist/esm/icons/circle.mjs';
 import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
 import AlertCircleIcon from 'lucide-react/dist/esm/icons/alert-circle.mjs';
-import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import { useTranslation } from 'react-i18next';
+import { CollapsiblePanel, handleDisclosureKeyDown } from './CollapsiblePanel';
 
 function statusIcon(status: string) {
   switch (status) {
@@ -109,16 +109,20 @@ function TodoPanel({
       {showActive && (
         <>
           <div
-            className="todo-header"
-            onClick={() => setCollapsed(!collapsed)}
-            style={{ cursor: 'pointer', userSelect: 'none', marginBottom: collapsed ? 0 : 8 }}
+            className="todo-header todo-header-collapsible"
+            role="button"
+            tabIndex={0}
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((c) => !c)}
+            onKeyDown={(e) => handleDisclosureKeyDown(e, () => setCollapsed((c) => !c))}
           >
             <span className="todo-title-group" style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              {collapsed ? (
-                <ChevronRightIcon size={14} style={{ color: 'var(--text-dim)' }} />
-              ) : (
-                <ChevronDownIcon size={14} style={{ color: 'var(--text-dim)' }} />
-              )}
+              <ChevronRightIcon
+                size={14}
+                aria-hidden="true"
+                className={`disclosure-chevron${!collapsed ? ' is-open' : ''}`}
+                style={{ color: 'var(--text-dim)' }}
+              />
               <span className="todo-title">
                 {activeTitle ? activeTitle : t('chat.todoPanel.plan')}
               </span>
@@ -128,21 +132,23 @@ function TodoPanel({
             </span>
           </div>
 
-          {!collapsed && (
-            <>
-              <div className="todo-progress-bar">
-                <div className="todo-progress-fill" style={{ width: `${pct}%` }} />
+          <CollapsiblePanel open={!collapsed}>
+            {() => (
+              <div className="todo-collapsible-body">
+                <div className="todo-progress-bar">
+                  <div className="todo-progress-fill" style={{ width: `${pct}%` }} />
+                </div>
+                <ul className="todo-list">
+                  {todo.map((item) => (
+                    <li key={item.id} className={`todo-item todo-item-${item.status}`}>
+                      {statusIcon(item.status)}
+                      <span className="todo-desc">{item.description}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
-              <ul className="todo-list">
-                {todo.map((item) => (
-                  <li key={item.id} className={`todo-item todo-item-${item.status}`}>
-                    {statusIcon(item.status)}
-                    <span className="todo-desc">{item.description}</span>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
+            )}
+          </CollapsiblePanel>
         </>
       )}
 

@@ -228,6 +228,8 @@ pub struct Subagent {
     /// When set, Nested emits `RunEvent::Subagent*` once to the parent Run
     /// instead of wrapping tool dialect as `AgentEvent` for later translation.
     run_event_sink: Option<Arc<dyn Fn(crate::runtime::event::RunEvent) + Send + Sync>>,
+    /// Inherited parent AgentMode (Ask/Plan/Build) enforced in ToolOrchestrator.
+    agent_mode: crate::mode::AgentMode,
 }
 
 impl Subagent {
@@ -295,7 +297,29 @@ impl Subagent {
             transcript,
             approval_resolver: None,
             run_event_sink: None,
+            agent_mode: crate::mode::AgentMode::Build,
         }
+    }
+
+    /// Enforce a parent [`AgentMode`](crate::mode::AgentMode) inside this subagent's
+    /// `ToolOrchestrator` so Ask/Plan subagents cannot bypass hard mode guards.
+    pub fn with_agent_mode(mut self, mode: crate::mode::AgentMode) -> Self {
+        self.agent_mode = mode;
+        self
+    }
+
+    /// Attach a shared [`LivePermissionStore`](crate::permission::LivePermissionStore)
+    /// so session approvals and mid-run permission changes propagate to subagents.
+    pub fn with_live_permissions(
+        mut self,
+        store: Arc<crate::permission::LivePermissionStore>,
+    ) -> Self {
+        self.permission_policy = crate::permission::PermissionPolicy::from_live_store(
+            store,
+            self.session_id.clone(),
+            self.config.working_dir.clone(),
+        );
+        self
     }
 
     /// Builder: link this subagent to a parent `ProcessSupervisor`.
@@ -844,7 +868,8 @@ impl Subagent {
                     self.prompt_id.clone(),
                     self.parent_run_id.clone().or_else(|| Some(self.id.clone())),
                     working_dir_str.clone(),
-                );
+                )
+                .with_agent_mode(self.agent_mode);
 
                 let sender_clone = event_sender.clone();
                 let sink_clone = self.run_event_sink.clone();
@@ -880,6 +905,9 @@ impl Subagent {
                                 tool_input,
                                 danger_level,
                                 explanation,
+                                suggested_prefix_rule,
+                                suggested_exact_rule,
+                                risk_flags,
                             } => AgentEvent::SubagentApprovalRequired {
                                 subagent_id: subagent_id.clone(),
                                 prompt_id,
@@ -887,6 +915,9 @@ impl Subagent {
                                 tool_input,
                                 danger_level,
                                 explanation,
+                                suggested_prefix_rule,
+                                suggested_exact_rule,
+                                risk_flags,
                             },
                             other => other,
                         };

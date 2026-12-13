@@ -1,8 +1,12 @@
-import { useState, useMemo, useEffect, memo } from 'react';
-import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
+import { useState, useMemo, useEffect, useCallback, memo } from 'react';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import { getToolIcon } from './toolIcons';
 import { basename, parseEditSummary, parseUnifiedDiff } from './turnHelpers';
+import {
+  CollapsibleRegion,
+  handleDisclosureKeyDown,
+  useCollapsiblePresence,
+} from './CollapsiblePanel';
 
 const EditFileWidget = memo(function EditFileWidget({
   args,
@@ -26,13 +30,19 @@ const EditFileWidget = memo(function EditFileWidget({
 
   const summary = useMemo(() => (result ? parseEditSummary(result) : null), [result]);
   const hasDiff = Boolean(result && result.includes('--- '));
+  const canExpand = !active && !is_error && hasDiff;
+  const bodyPresence = useCollapsiblePresence(!collapsed && hasDiff);
   const diffRows = useMemo(() => {
-    if (collapsed || !result) return [];
+    if (!bodyPresence.mounted || !result) return [];
     // The diff starts after the summary line.
     const diffStart = result.indexOf('--- ');
     if (diffStart === -1) return [];
     return parseUnifiedDiff(result.slice(diffStart));
-  }, [collapsed, result]);
+  }, [bodyPresence.mounted, result]);
+
+  const toggleCollapsed = useCallback(() => {
+    if (!active) setCollapsed((c) => !c);
+  }, [active]);
 
   const range = useMemo(() => {
     if (!summary) return null;
@@ -46,7 +56,11 @@ const EditFileWidget = memo(function EditFileWidget({
     <div className="step-block edit-file-block">
       <div
         className={`step-row ${active ? 'step-row-active' : ''} ${is_error ? 'step-row-error' : ''} ${active ? 'step-row-default' : 'step-row-pointer'}`}
-        onClick={() => !active && setCollapsed(!collapsed)}
+        role={canExpand ? 'button' : undefined}
+        tabIndex={canExpand ? 0 : undefined}
+        aria-expanded={canExpand ? !collapsed : undefined}
+        onClick={toggleCollapsed}
+        onKeyDown={canExpand ? (e) => handleDisclosureKeyDown(e, toggleCollapsed) : undefined}
       >
         <ToolIcon size={13} className="step-icon tool-icon-margin" color={is_error ? 'var(--danger)' : 'var(--text-muted)'} />
         <span className="step-label edit-file-label">
@@ -58,31 +72,37 @@ const EditFileWidget = memo(function EditFileWidget({
             </span>
           )}
         </span>
-        {!active && !is_error && hasDiff && (
-          collapsed
-            ? <ChevronRightIcon size={12} className="step-chevron" />
-            : <ChevronDownIcon size={12} className="step-chevron" />
+        {canExpand && (
+          <ChevronRightIcon
+            size={12}
+            aria-hidden="true"
+            className={`step-chevron${!collapsed ? ' is-open' : ''}`}
+          />
         )}
       </div>
-      {!collapsed && diffRows.length > 0 && (
-        <div className="edit-diff-body">
-          <div className="edit-diff-path">{filePath}</div>
-          <div className="edit-diff-table">
-            {diffRows.map((row, idx) => (
-              <div key={idx} className={`diff-row diff-${row.type}`}>
-                <span className="diff-lineno diff-old">{row.oldLineNo ?? ''}</span>
-                <span className="diff-linecontent diff-old-content">
-                  {row.type === 'add' ? '' : row.oldText}
-                </span>
-                <span className="diff-lineno diff-new">{row.newLineNo ?? ''}</span>
-                <span className="diff-linecontent diff-new-content">
-                  {row.type === 'del' ? '' : row.newText}
-                </span>
+      <CollapsibleRegion presence={bodyPresence}>
+        {() =>
+          diffRows.length > 0 ? (
+            <div className="edit-diff-body">
+              <div className="edit-diff-path">{filePath}</div>
+              <div className="edit-diff-table">
+                {diffRows.map((row, idx) => (
+                  <div key={idx} className={`diff-row diff-${row.type}`}>
+                    <span className="diff-lineno diff-old">{row.oldLineNo ?? ''}</span>
+                    <span className="diff-linecontent diff-old-content">
+                      {row.type === 'add' ? '' : row.oldText}
+                    </span>
+                    <span className="diff-lineno diff-new">{row.newLineNo ?? ''}</span>
+                    <span className="diff-linecontent diff-new-content">
+                      {row.type === 'del' ? '' : row.newText}
+                    </span>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
-      )}
+            </div>
+          ) : null
+        }
+      </CollapsibleRegion>
     </div>
   );
 });

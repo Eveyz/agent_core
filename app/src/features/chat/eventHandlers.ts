@@ -22,6 +22,16 @@ import {
 } from './utils';
 import type { AnyBlock } from './utils';
 import { compactMapToolResult, isMapToolName } from '../../components/chat/mapSources';
+import {
+  hasAppliedEventId,
+  markAppliedEventId,
+  bufferPendingRunEvent,
+  takePendingRunEvent,
+  getThinkBuffersForSession,
+  clearSessionThinkBuffers,
+  clearRunBookkeeping,
+} from './streamBookkeeping';
+import { liveStreamStore } from './liveStreamStore';
 
 // ── Block-level helpers (shared between main agent + subagent) ───────
 
@@ -84,6 +94,19 @@ function pushMessageStart(blocks: AnyBlock[], messageId: string | undefined): vo
 
 function pruneSupersededRetryPartials(blocks: AnyBlock[], messageId?: string): void {
   if (!messageId || blocks.length < 2) return;
+  // Fast O(k) guard: 99.9% of turns have zero `_retryPartial` blocks.
+  // Checking first avoids O(N²) full-text regex normalization on every streaming delta.
+  let hasAnyRetryPartial = false;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const b = blocks[i];
+    if (b.type === 'tool') break;
+    if ((b.type === 'thinking' || b.type === 'assistant') && b._retryPartial && b.message_id !== messageId) {
+      hasAnyRetryPartial = true;
+      break;
+    }
+  }
+  if (!hasAnyRetryPartial) return;
+
   for (const kind of ['thinking', 'assistant'] as const) {
     let currentIdx = -1;
     for (let i = blocks.length - 1; i >= 0; i--) {
@@ -96,14 +119,15 @@ function pruneSupersededRetryPartials(blocks: AnyBlock[], messageId?: string): v
     if (currentIdx <= 0) continue;
     const current = blocks[currentIdx];
     if (current.type !== kind) continue;
-    const currNorm = current.text.trim().replace(/\s+/g, ' ');
+    // Only the first 32 normalized chars are compared; cap prefix scan to 128 chars (O(1)).
+    const currNorm = current.text.slice(0, 128).trim().replace(/\s+/g, ' ');
     if (currNorm.length < 16) continue;
 
     for (let i = currentIdx - 1; i >= 0; i--) {
       const prev = blocks[i];
       if (prev.type === 'tool') break;
       if (prev.type !== kind || !prev._retryPartial || prev.message_id === messageId) continue;
-      const prevNorm = prev.text.trim().replace(/\s+/g, ' ');
+      const prevNorm = prev.text.slice(0, 128).trim().replace(/\s+/g, ' ');
       const prefixLen = Math.min(32, prevNorm.length, currNorm.length);
       if (prefixLen >= 16 && currNorm.slice(0, prefixLen) === prevNorm.slice(0, prefixLen)) {
         blocks.splice(i, 1);
@@ -254,13 +278,22 @@ function applyToolEnd(blocks: AnyBlock[], callId: string, result: unknown, isErr
   }
 }
 
+interface ApprovalExtraMeta {
+  suggestedPrefixRule?: string;
+  suggestedExactRule?: string;
+  riskFlags?: string[];
+  subagentId?: string;
+  subagentName?: string;
+}
+
 function pushApproval(
   blocks: AnyBlock[],
   promptId: string,
   toolName: string,
   toolInput: unknown,
   dangerLevel: string,
-  explanation: string
+  explanation: string,
+  extra?: ApprovalExtraMeta
 ): void {
   closeStreamingBlock(blocks);
   blocks.push({
@@ -271,6 +304,11 @@ function pushApproval(
     danger_level: dangerLevel,
     explanation,
     status: 'pending',
+    ...(extra?.suggestedPrefixRule ? { suggested_prefix_rule: extra.suggestedPrefixRule } : {}),
+    ...(extra?.suggestedExactRule ? { suggested_exact_rule: extra.suggestedExactRule } : {}),
+    ...(extra?.riskFlags && extra.riskFlags.length > 0 ? { risk_flags: extra.riskFlags } : {}),
+    ...(extra?.subagentId ? { subagent_id: extra.subagentId } : {}),
+    ...(extra?.subagentName ? { subagent_name: extra.subagentName } : {}),
   });
 }
 
@@ -443,9 +481,39 @@ export function handleCacheSummary(
   };
 }
 
+export function handleGenerationMetrics(
+  state: ChatState,
+  sessionId: string,
+  outputTokens: number,
+  durationMs: number,
+  tokensPerSec: number,
+): void {
+  let turn = getActiveTurn(state, sessionId);
+  if (!turn) {
+    const entries = state.entries[sessionId] ?? [];
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].type === 'turn') {
+        turn = entries[i];
+        break;
+      }
+    }
+  }
+  if (turn && turn.type === 'turn') {
+    if (outputTokens > 0 && tokensPerSec > 0) {
+      turn.tokensPerSec = tokensPerSec;
+      turn.outputTokens = outputTokens;
+      turn.generationMs = durationMs;
+    }
+    turn.streamStartedAt = undefined;
+    turn.streamMessageId = undefined;
+  }
+}
+
 export function handleMessageStart(state: ChatState, sessionId: string, messageId: string | undefined): void {
   const turn = getActiveTurn(state, sessionId);
   if (turn && turn.type === 'turn' && turn.blocks) {
+    turn.streamStartedAt = undefined;
+    turn.streamMessageId = messageId;
     pushMessageStart(turn.blocks, messageId);
   }
 }
@@ -454,6 +522,8 @@ export function handleMessageStart(state: ChatState, sessionId: string, messageI
 export function handleModelCallStarted(state: ChatState, sessionId: string): void {
   const turn = getActiveTurn(state, sessionId);
   if (turn && turn.type === 'turn' && turn.blocks) {
+    turn.streamStartedAt = undefined;
+    turn.streamMessageId = undefined;
     clearRecoverableNotices(turn.blocks);
   }
 }
@@ -461,14 +531,23 @@ export function handleModelCallStarted(state: ChatState, sessionId: string): voi
 export function handleMessageUpdate(state: ChatState, sessionId: string, messageId: string | undefined, delta: DeltaPayload): void {
   const turn = getActiveTurn(state, sessionId);
   if (turn && turn.type === 'turn' && turn.blocks) {
-    applyMessageUpdate(state._thinkBuffers[sessionId], turn.blocks, messageId ?? '_nomsg', messageId, delta);
+    const hasOutput =
+      (typeof delta.Text === 'string' && delta.Text.length > 0) ||
+      (typeof delta.Thinking === 'string' && delta.Thinking.length > 0);
+    if (hasOutput && !turn.streamStartedAt) {
+      turn.streamStartedAt = Date.now();
+      turn.streamMessageId = messageId;
+    }
+    applyMessageUpdate(getThinkBuffersForSession(sessionId), turn.blocks, messageId ?? '_nomsg', messageId, delta);
   }
 }
 
 export function handleMessageEnd(state: ChatState, sessionId: string, messageId?: string): void {
   const turn = getActiveTurn(state, sessionId);
   if (turn && turn.type === 'turn' && turn.blocks) {
-    applyMessageEnd(state._thinkBuffers[sessionId], turn.blocks, messageId);
+    turn.streamStartedAt = undefined;
+    turn.streamMessageId = undefined;
+    applyMessageEnd(getThinkBuffersForSession(sessionId), turn.blocks, messageId);
   }
 }
 
@@ -526,11 +605,12 @@ export function handleApprovalRequired(
   toolName: string,
   toolInput: unknown,
   dangerLevel: string,
-  explanation: string
+  explanation: string,
+  extra?: ApprovalExtraMeta
 ): void {
   const turn = getActiveTurn(state, sessionId);
   if (turn && turn.type === 'turn' && turn.blocks) {
-    pushApproval(turn.blocks, promptId, toolName, toolInput, dangerLevel, explanation);
+    pushApproval(turn.blocks, promptId, toolName, toolInput, dangerLevel, explanation, extra);
   }
 }
 
@@ -573,9 +653,7 @@ export function handleAgentEnd(state: ChatState, sessionId: string): void {
     (e) => !(e.type === 'user' && e.isSteer && e.steerStatus === 'pending')
   );
   // Release per-message think buffers (including fallback `_nomsg` and `_sa_*` keys).
-  if (state._thinkBuffers[sessionId]) {
-    state._thinkBuffers[sessionId] = {};
-  }
+  clearSessionThinkBuffers(sessionId);
   for (const entry of state.entries[sessionId]) {
     if (entry.type !== 'turn') continue;
     if (!entry.endTime) {
@@ -690,6 +768,8 @@ export function handleNotice(
 export function handleTurnEnded(state: ChatState, sessionId: string): void {
   const turn = getActiveTurn(state, sessionId);
   if (turn && turn.type === 'turn' && turn.blocks) {
+    turn.streamStartedAt = undefined;
+    turn.streamMessageId = undefined;
     closeStreamingBlock(turn.blocks);
     clearRecoverableNotices(turn.blocks);
     for (const b of turn.blocks) {
@@ -747,14 +827,14 @@ export function handleSubagentMessageUpdate(
 ): void {
   const sa = state.subagents[sessionId][subagentId];
   if (sa) {
-    applyMessageUpdate(state._thinkBuffers[sessionId], sa.blocks, messageId ?? `_sa_${subagentId}`, messageId, delta);
+    applyMessageUpdate(getThinkBuffersForSession(sessionId), sa.blocks, messageId ?? `_sa_${subagentId}`, messageId, delta);
   }
 }
 
 export function handleSubagentMessageEnd(state: ChatState, sessionId: string, subagentId: string, messageId?: string): void {
   const sa = state.subagents[sessionId][subagentId];
   if (sa) {
-    applyMessageEnd(state._thinkBuffers[sessionId], sa.blocks, messageId);
+    applyMessageEnd(getThinkBuffersForSession(sessionId), sa.blocks, messageId);
   }
 }
 
@@ -801,11 +881,16 @@ export function handleSubagentApprovalRequired(
   toolName: string,
   toolInput: unknown,
   dangerLevel: string,
-  explanation: string
+  explanation: string,
+  extra?: ApprovalExtraMeta
 ): void {
   const sa = state.subagents[sessionId][subagentId];
   if (sa) {
-    pushApproval(sa.blocks, promptId, toolName, toolInput, dangerLevel, explanation);
+    pushApproval(sa.blocks, promptId, toolName, toolInput, dangerLevel, explanation, {
+      ...extra,
+      subagentId,
+      subagentName: sa.role_name || subagentId.slice(0, 8),
+    });
   }
 }
 
@@ -865,6 +950,28 @@ export function resolveApprovalBlock(state: ChatState, sessionId: string, prompt
 
 // ── Core event processing ────────────────────────────────────────────
 
+/** Reclaim per-run tracking keys for finished runs in this session. */
+function cleanupCompletedRunKeys(state: ChatState, sessionId: string, finishedRunId: string): void {
+  // Immediately release heavy per-run dedup/reorder maps on terminal completion.
+  // Keep `lastSeqByRun[keepRunId]` (1 integer) for the latest run so late duplicate
+  // events still drop cleanly, and reclaim `lastSeqByRun` for all superseded runs.
+  delete state.resyncingByRun[finishedRunId];
+  delete state.pendingGapByRun[finishedRunId];
+  delete state.appliedEventIdsByRun[finishedRunId];
+  if (state._appliedEventCountByRun) delete state._appliedEventCountByRun[finishedRunId];
+  delete state.pendingEventsByRun[finishedRunId];
+
+  // Keep only the latest runId mapped for this session (`lastRunId[sessionId]`)
+  // and reclaim older runIds so long active sessions stay O(1) in Redux.
+  const keepRunId = state.lastRunId?.[sessionId];
+  for (const [rid, mappedSid] of Object.entries(state.runIdToSessionId ?? {})) {
+    if (mappedSid !== sessionId || rid === keepRunId || rid === state.runId?.[sessionId]) continue;
+    delete state.runIdToSessionId[rid];
+    delete state.cacheMetricsByRun[rid];
+    delete state.lastSeqByRun[rid];
+  }
+}
+
 export function processSingleEvent(state: ChatState, payload: string | Record<string, unknown>): string | null {
   let current: string | Record<string, unknown> | undefined = payload;
   let lastSessionId: string | null = null;
@@ -917,7 +1024,6 @@ function processOneEvent(
   // Ensure per-session maps have defaults for this sessionId
   (state.entries ??= {})[sessionId] ??= [];
   (state.subagents ??= {})[sessionId] ??= {};
-  (state._thinkBuffers ??= {})[sessionId] ??= {};
   (state.todo ??= {})[sessionId] ??= [];
   (state.parkedPlans ??= {})[sessionId] ??= [];
   (state.plans ??= {})[sessionId] ??= [];
@@ -929,6 +1035,7 @@ function processOneEvent(
   (state.lastRunId ??= {})[sessionId] ??= ev.run_id;
   (state.runState ??= {})[sessionId] ??= null;
   (state.contextUsageRevision ??= {})[sessionId] ??= 0;
+  (state.structureRevision ??= {})[sessionId] ??= 0;
   (state.goal ??= {})[sessionId] ??= null;
   (state.goalCompleted ??= {})[sessionId] ??= false;
   (state.viewingSubagentPath ??= {})[sessionId] ??= [];
@@ -936,66 +1043,34 @@ function processOneEvent(
   (state.isResuming ??= {})[sessionId] ??= false;
   (state._pendingTurnId ??= {})[sessionId] ??= undefined;
 
-  state.appliedEventIdsByRun ??= {};
-  state._appliedEventCountByRun ??= {};
-  state.pendingEventsByRun ??= {};
-  const isNewRun = !state.appliedEventIdsByRun[ev.run_id];
-  if (isNewRun) {
-    state.appliedEventIdsByRun[ev.run_id] = {};
-    state._appliedEventCountByRun[ev.run_id] = 0;
-    const trackedRuns = Object.keys(state.appliedEventIdsByRun);
-    if (trackedRuns.length > 128) {
-      for (const oldRunId of trackedRuns.slice(0, trackedRuns.length - 128)) {
-        delete state.appliedEventIdsByRun[oldRunId];
-        delete state._appliedEventCountByRun[oldRunId];
-        delete state.pendingEventsByRun[oldRunId];
-        delete state.pendingGapByRun[oldRunId];
-        delete state.resyncingByRun[oldRunId];
-        delete state.cacheMetricsByRun[oldRunId];
-        delete state.lastSeqByRun[oldRunId];
-        delete state.runIdToSessionId[oldRunId];
-      }
-    }
-  }
-  state.pendingEventsByRun[ev.run_id] ??= {};
-
   // Events are folded exactly once and only in contiguous sequence order.
-  // Live events beyond a gap wait in the per-run reorder buffer until replay
-  // supplies the missing sequence.
-  if (ev.event_id && state.appliedEventIdsByRun[ev.run_id][ev.event_id]) {
-    return null;
-  }
-  if (typeof ev.seq === 'number') {
-    const prev = state.lastSeqByRun[ev.run_id];
-    if (prev !== undefined && ev.seq <= prev) {
+  // Dedup rings and reorder buffers live in non-Redux `streamBookkeeping` so
+  // Immer never shallow-clones 4,096-key objects at 60fps.
+  if (ev._isCoalescedFlush) {
+    if (typeof ev.seq === 'number') {
+      const prev = state.lastSeqByRun[ev.run_id];
+      if (prev === undefined || ev.seq > prev) {
+        state.lastSeqByRun[ev.run_id] = ev.seq;
+      }
+    }
+  } else {
+    if (ev.event_id && hasAppliedEventId(ev.run_id, ev.event_id)) {
       return null;
     }
-    if (prev !== undefined && ev.seq > prev + 1) {
-      state.pendingEventsByRun[ev.run_id][ev.seq] = ev;
-      const pendingSeqs = Object.keys(state.pendingEventsByRun[ev.run_id])
-        .map(Number)
-        .sort((a, b) => a - b);
-      while (pendingSeqs.length > 512) {
-        const seq = pendingSeqs.pop();
-        if (seq !== undefined) delete state.pendingEventsByRun[ev.run_id][seq];
+    if (typeof ev.seq === 'number') {
+      const prev = state.lastSeqByRun[ev.run_id];
+      if (prev !== undefined && ev.seq <= prev) {
+        return null;
       }
-      state.pendingGapByRun[ev.run_id] = { fromSeq: prev, toSeq: ev.seq };
-      return null;
+      if (prev !== undefined && ev.seq > prev + 1) {
+        bufferPendingRunEvent(ev.run_id, ev.seq, ev);
+        state.pendingGapByRun[ev.run_id] = { fromSeq: prev, toSeq: ev.seq };
+        return null;
+      }
+      state.lastSeqByRun[ev.run_id] = ev.seq;
     }
-    state.lastSeqByRun[ev.run_id] = ev.seq;
-  }
-  if (ev.event_id) {
-    state.appliedEventIdsByRun[ev.run_id][ev.event_id] = true;
-    const nextCount = (state._appliedEventCountByRun[ev.run_id] ?? 0) + 1;
-    state._appliedEventCountByRun[ev.run_id] = nextCount;
-    // Prune in batches of 512 so steady-state token events do O(1) work with zero allocations.
-    if (nextCount > 4608) {
-      const appliedIds = Object.keys(state.appliedEventIdsByRun[ev.run_id]);
-      const dropCount = Math.max(0, appliedIds.length - 4096);
-      for (let i = 0; i < dropCount; i++) {
-        delete state.appliedEventIdsByRun[ev.run_id][appliedIds[i]];
-      }
-      state._appliedEventCountByRun[ev.run_id] = appliedIds.length - dropCount;
+    if (ev.event_id) {
+      markAppliedEventId(ev.run_id, ev.event_id);
     }
   }
 
@@ -1019,13 +1094,17 @@ function processOneEvent(
     state.processing[sessionId] = false;
     state.runId[sessionId] = null;
     handleAgentEnd(state, sessionId);
+    clearRunBookkeeping(ev.run_id);
+    liveStreamStore.clearRunTracking(ev.run_id);
+    cleanupCompletedRunKeys(state, sessionId, ev.run_id);
   } else if (ev.event === 'run_failed') {
     state.processing[sessionId] = false;
     state.runId[sessionId] = null;
     handleError(state, sessionId, ev.error ?? 'run failed');
-    if (state._thinkBuffers[sessionId]) {
-      state._thinkBuffers[sessionId] = {};
-    }
+    clearSessionThinkBuffers(sessionId);
+    clearRunBookkeeping(ev.run_id);
+    liveStreamStore.clearRunTracking(ev.run_id);
+    cleanupCompletedRunKeys(state, sessionId, ev.run_id);
     for (const entry of state.entries[sessionId]) {
       if (entry.type === 'turn' && !entry.endTime) {
         entry.endTime = Date.now();
@@ -1050,6 +1129,15 @@ function processOneEvent(
         turns_with_hits: ev.turns_with_hits ?? 0,
         cumulative_hit_rate: ev.cumulative_hit_rate ?? 0,
       });
+      break;
+    case 'generation_metrics':
+      handleGenerationMetrics(
+        state,
+        sessionId,
+        ev.output_tokens ?? 0,
+        ev.duration_ms ?? 0,
+        ev.tokens_per_sec ?? 0,
+      );
       break;
     case 'turn_ended':
       handleTurnEnded(state, sessionId);
@@ -1142,10 +1230,38 @@ function processOneEvent(
         state.skillsCache = null;
       }
       break;
-    case 'approval_required':
-      if (ev.subagent_id) handleSubagentApprovalRequired(state, sessionId, ev.subagent_id, ev.prompt_id ?? '', ev.tool_name ?? '', ev.tool_input, ev.danger_level ?? '', ev.explanation ?? '');
-      else handleApprovalRequired(state, sessionId, ev.prompt_id ?? '', ev.tool_name ?? '', ev.tool_input, ev.danger_level ?? '', ev.explanation ?? '');
+    case 'approval_required': {
+      const extra: ApprovalExtraMeta = {
+        suggestedPrefixRule: ev.suggested_prefix_rule,
+        suggestedExactRule: ev.suggested_exact_rule,
+        riskFlags: ev.risk_flags,
+      };
+      if (ev.subagent_id) {
+        handleSubagentApprovalRequired(
+          state,
+          sessionId,
+          ev.subagent_id,
+          ev.prompt_id ?? '',
+          ev.tool_name ?? '',
+          ev.tool_input,
+          ev.danger_level ?? '',
+          ev.explanation ?? '',
+          extra,
+        );
+      } else {
+        handleApprovalRequired(
+          state,
+          sessionId,
+          ev.prompt_id ?? '',
+          ev.tool_name ?? '',
+          ev.tool_input,
+          ev.danger_level ?? '',
+          ev.explanation ?? '',
+          extra,
+        );
+      }
       break;
+    }
     case 'approval_resolved':
       resolveApprovalBlock(state, sessionId, ev.prompt_id ?? '', ev.choice);
       break;
@@ -1270,12 +1386,15 @@ function processOneEvent(
       break;
   }
 
+  if (ev.event !== 'model_streaming' && ev.event !== 'message_update') {
+    state.structureRevision![sessionId] = (state.structureRevision![sessionId] ?? 0) + 1;
+  }
+
   let nextPending: Record<string, unknown> | undefined;
   const lastApplied = state.lastSeqByRun[ev.run_id];
   if (lastApplied !== undefined) {
-    const next = state.pendingEventsByRun[ev.run_id]?.[lastApplied + 1];
+    const next = takePendingRunEvent(ev.run_id, lastApplied + 1);
     if (next) {
-      delete state.pendingEventsByRun[ev.run_id][lastApplied + 1];
       nextPending = next as unknown as Record<string, unknown>;
     }
     const gap = state.pendingGapByRun[ev.run_id];

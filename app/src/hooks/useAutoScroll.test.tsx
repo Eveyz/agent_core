@@ -72,19 +72,32 @@ describe('useAutoScroll resize-driven pinning', () => {
     expect(ResizeObserverStub.instances).toHaveLength(1);
   });
 
-  it('coalesces repeated content resizes into one pin frame', () => {
+  it('coalesces repeated content resizes into one same-frame pre-paint pin', async () => {
     act(() => root.render(<Harness />));
+    const scroll = container.querySelector('[data-testid="scroll"]') as HTMLDivElement;
+    Object.defineProperties(scroll, {
+      clientHeight: { configurable: true, value: 200 },
+      scrollHeight: { configurable: true, value: 1_000 },
+    });
+    scroll.scrollTop = 0;
+
     const observer = ResizeObserverStub.instances[0];
-
     observer.emit();
     observer.emit();
     observer.emit();
 
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Pinned synchronously before paint (same frame, 0-frame lag) and only 1 rAF
+    // scheduled to clear the programmatic-scroll guard.
+    expect(scroll.scrollTop).toBe(800);
     expect(requestAnimationFrame).toHaveBeenCalledTimes(1);
     expect(frames).toHaveLength(1);
   });
 
-  it('does not re-stick after the user scrolls away', () => {
+  it('does not re-stick after the user scrolls away', async () => {
     act(() => root.render(<Harness />));
     const scroll = container.querySelector('[data-testid="scroll"]') as HTMLDivElement;
     Object.defineProperties(scroll, {
@@ -92,17 +105,16 @@ describe('useAutoScroll resize-driven pinning', () => {
       scrollHeight: { configurable: true, value: 1_000 },
     });
     scroll.scrollTop = 400;
-    act(() => {
+    await act(async () => {
       scroll.dispatchEvent(new WheelEvent('wheel', { deltaY: -1 }));
       ResizeObserverStub.instances[0].emit();
+      await Promise.resolve();
     });
-    const [frame] = frames.values();
-    act(() => frame(0));
 
     expect(scroll.scrollTop).toBe(400);
   });
 
-  it('corrects an overscrolled viewport when content shrinks', () => {
+  it('corrects an overscrolled viewport when content shrinks', async () => {
     act(() => root.render(<Harness />));
     const scroll = container.querySelector('[data-testid="scroll"]') as HTMLDivElement;
     Object.defineProperties(scroll, {
@@ -111,9 +123,10 @@ describe('useAutoScroll resize-driven pinning', () => {
     });
     scroll.scrollTop = 800;
 
-    act(() => ResizeObserverStub.instances[0].emit());
-    const [frame] = frames.values();
-    act(() => frame(0));
+    await act(async () => {
+      ResizeObserverStub.instances[0].emit();
+      await Promise.resolve();
+    });
 
     expect(scroll.scrollTop).toBe(300);
   });

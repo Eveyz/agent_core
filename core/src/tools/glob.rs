@@ -57,7 +57,7 @@ impl Tool for GlobTool {
             .get("_working_dir")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let max_results = args["max_results"].as_u64().unwrap_or(100) as usize;
+        let max_results = (args["max_results"].as_u64().unwrap_or(100) as usize).clamp(1, 1000);
 
         // Directory walk + stat is blocking — run on a blocking thread.
         let lines = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {

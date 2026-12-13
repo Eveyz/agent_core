@@ -1,11 +1,11 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use rand::Rng;
-use reqwest::cookie::Jar;
 use serde_json::{Value, json};
 
 use super::Tool;
@@ -218,8 +218,118 @@ impl DomainRateLimiter {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// WebFetchTool — persistent HTTP/2 client + cookie jar + robots.txt TTL
-// cache + rate limiter + off-thread HTML/Markdown extraction.
+// SSRF protection — block loopback, private RFC1918, link-local/IMDS,
+// CGNAT, ULA IPv6, and non-HTTP(S) schemes on both initial URLs and
+// every redirect hop.
+// ─────────────────────────────────────────────────────────────────────
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || is_cgnat
+                || is_benchmark
+                || octets[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+        }
+    }
+}
+
+fn validate_url_host_static(parsed: &url::Url) -> Result<(String, u16)> {
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => anyhow::bail!("Blocked URL scheme '{other}': only http:// and https:// are allowed"),
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
+    let host_lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower == "metadata.google.internal"
+        || host_lower == "metadata"
+    {
+        anyhow::bail!("SSRF blocked: access to local/internal host '{host}' is not allowed");
+    }
+    let unbracketed = host_lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host_lower);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>()
+        && is_disallowed_ip(ip)
+    {
+        anyhow::bail!("SSRF blocked: access to private/loopback/link-local IP '{ip}' is not allowed");
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    Ok((unbracketed.to_string(), port))
+}
+
+async fn validate_url_ssrf(url_str: &str) -> Result<()> {
+    let parsed = url::Url::parse(url_str).with_context(|| format!("invalid URL: {url_str}"))?;
+    let (host, port) = validate_url_host_static(&parsed)?;
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    // Resolve DNS and block if ANY returned address is private/loopback/link-local.
+    if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), port)).await {
+        for addr in addrs {
+            if is_disallowed_ip(addr.ip()) {
+                anyhow::bail!(
+                    "SSRF blocked: host '{host}' resolved to private/internal address {}",
+                    addr.ip()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_redirect_target(url: &reqwest::Url) -> Result<()> {
+    let (host, port) = validate_url_host_static(url)?;
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    use std::net::ToSocketAddrs;
+    if let Ok(addrs) = (host.as_str(), port).to_socket_addrs() {
+        for addr in addrs {
+            if is_disallowed_ip(addr.ip()) {
+                anyhow::bail!(
+                    "SSRF blocked: redirect host '{host}' resolved to private/internal address {}",
+                    addr.ip()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// WebFetchTool — persistent HTTP/2 client (stateless: no cross-session
+// cookie jar) + SSRF redirect validation + robots.txt TTL cache + rate
+// limiter + off-thread HTML/Markdown extraction.
 // ─────────────────────────────────────────────────────────────────────
 
 static SHARED_WEBFETCH_STATE: OnceLock<(reqwest::Client, RobotsCache, DomainRateLimiter)> =
@@ -227,14 +337,21 @@ static SHARED_WEBFETCH_STATE: OnceLock<(reqwest::Client, RobotsCache, DomainRate
 
 fn shared_webfetch_state() -> &'static (reqwest::Client, RobotsCache, DomainRateLimiter) {
     SHARED_WEBFETCH_STATE.get_or_init(|| {
-        let cookie_store = Arc::new(Jar::default());
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 8 {
+                return attempt.error("too many redirects");
+            }
+            if let Err(err) = validate_redirect_target(attempt.url()) {
+                return attempt.error(err);
+            }
+            attempt.follow()
+        });
         let client = reqwest::Client::builder()
-            .cookie_provider(cookie_store)
             .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(90))
             .gzip(true)
             .brotli(true)
-            .redirect(reqwest::redirect::Policy::limited(8))
+            .redirect(redirect_policy)
             .build()
             .expect("failed to build shared webfetch HTTP client");
         (
@@ -309,6 +426,9 @@ Use when you need to retrieve and analyze web content."
 
         let timeout_secs = args["timeout"].as_f64().unwrap_or(30.0).clamp(1.0, 120.0);
         let url_to_fetch = upgrade_to_https(url);
+
+        // ── SSRF boundary guard (initial URL + DNS check) ───────────
+        validate_url_ssrf(&url_to_fetch).await?;
 
         // ── Rate limiting ───────────────────────────────────────────
         let rate_delay = self.rate_limiter.wait(url).await;

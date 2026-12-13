@@ -1,8 +1,8 @@
 import { useState, useEffect, useMemo, memo } from 'react';
-import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import BrainIcon from 'lucide-react/dist/esm/icons/brain.mjs';
 import WrenchIcon from 'lucide-react/dist/esm/icons/wrench.mjs';
+import { CollapsiblePanel, handleDisclosureKeyDown } from './CollapsiblePanel';
 import type { TurnBlock } from '../../features/chat/chatSlice';
 import { formatTime } from '../../utils/format';
 import type { TurnIteration, ApprovalBlock, SubagentRefBlock } from './turnHelpers';
@@ -13,15 +13,21 @@ import ReadFileWidget from './ReadFileWidget';
 import BashWidget from './BashWidget';
 import SubagentSpawnWidget, { SubagentCard } from './SubagentWidgets';
 import ClarificationOverlay from './ClarificationOverlay';
+import { ThinkingBlock } from './ThinkingBlock';
+import { buildLiveStreamKey } from '../../features/chat/liveStreamStore';
 import { useTranslation } from 'react-i18next';
 
 const TurnIterationUI = memo(function TurnIterationUI({
   iteration,
   showThinking = true,
+  sessionId,
+  subagentId,
 }: {
   iteration: TurnIteration;
   /** When false (concise mode), thinking is still stored but not rendered. */
   showThinking?: boolean;
+  sessionId?: string | null;
+  subagentId?: string;
 }) {
   const { t } = useTranslation();
   const thinkingBlock = iteration.thinkingBlock;
@@ -199,20 +205,35 @@ const TurnIterationUI = memo(function TurnIterationUI({
         <div className="step-block">
           <div
             className={`step-row ${isStreaming ? 'step-row-active' : ''}`}
-            onClick={() => setThoughtCollapsed(!thoughtCollapsed)}
+            role="button"
+            tabIndex={0}
+            aria-expanded={!thoughtCollapsed}
+            onClick={() => setThoughtCollapsed((c) => !c)}
+            onKeyDown={(e) => handleDisclosureKeyDown(e, () => setThoughtCollapsed((c) => !c))}
           >
             <BrainIcon size={13} className={`step-icon ${isStreaming ? 'step-icon-thinking' : ''}`} color={isStreaming ? undefined : "var(--text-tertiary)"} />
             <span className="step-label step-label-bold">{thoughtLabel}</span>
-            {thoughtCollapsed ? <ChevronRightIcon size={12} className="step-chevron" /> : <ChevronDownIcon size={12} className="step-chevron" />}
+            <ChevronRightIcon
+              size={12}
+              aria-hidden="true"
+              className={`step-chevron${!thoughtCollapsed ? ' is-open' : ''}`}
+            />
           </div>
-          {!thoughtCollapsed && (
-            <div className="iteration-body">
-              <div className="thinking-block">
-                {thinkingBlock.text}
-                {isStreaming ? <span className="typing-dot typing-dot-style">...</span> : null}
+          <CollapsiblePanel open={!thoughtCollapsed}>
+            {() => (
+              <div className="iteration-body">
+                <ThinkingBlock
+                  baseText={thinkingBlock.text}
+                  streamKey={
+                    isStreaming
+                      ? buildLiveStreamKey(sessionId, subagentId, thinkingBlock.message_id, 'thinking')
+                      : null
+                  }
+                  isStreaming={isStreaming}
+                />
               </div>
-            </div>
-          )}
+            )}
+          </CollapsiblePanel>
         </div>
       )}
 
@@ -225,17 +246,27 @@ const TurnIterationUI = memo(function TurnIterationUI({
           <div className={`step-block ${hasThinkingContent ? 'mt-4' : 'mt-0'}`}>
             <div
               className={`step-row ${isStreaming ? 'step-row-active' : ''}`}
-              onClick={() => setToolsCollapsed(!toolsCollapsed)}
+              role="button"
+              tabIndex={0}
+              aria-expanded={!toolsCollapsed}
+              onClick={() => setToolsCollapsed((c) => !c)}
+              onKeyDown={(e) => handleDisclosureKeyDown(e, () => setToolsCollapsed((c) => !c))}
             >
               <WrenchIcon size={13} className="step-icon" color="var(--text-tertiary)" />
               <span className="step-label step-label-bold">{toolsLabel}</span>
-              {toolsCollapsed ? <ChevronRightIcon size={12} className="step-chevron" /> : <ChevronDownIcon size={12} className="step-chevron" />}
+              <ChevronRightIcon
+                size={12}
+                aria-hidden="true"
+                className={`step-chevron${!toolsCollapsed ? ' is-open' : ''}`}
+              />
             </div>
-            {!toolsCollapsed && (
-              <div className="iteration-body">
-                {renderRegularTools()}
-              </div>
-            )}
+            <CollapsiblePanel open={!toolsCollapsed}>
+              {() => (
+                <div className="iteration-body">
+                  {renderRegularTools()}
+                </div>
+              )}
+            </CollapsiblePanel>
           </div>
         )
       )}
@@ -253,7 +284,9 @@ const TurnIterationUI = memo(function TurnIterationUI({
          prev.iteration.thinkingBlock === next.iteration.thinkingBlock &&
          prev.iteration.toolBlocks.length === next.iteration.toolBlocks.length &&
          prev.iteration.toolBlocks.every((b, i) => b === next.iteration.toolBlocks[i]) &&
-         prev.showThinking === next.showThinking;
+         prev.showThinking === next.showThinking &&
+         prev.sessionId === next.sessionId &&
+         prev.subagentId === next.subagentId;
 });
 
 export default TurnIterationUI;

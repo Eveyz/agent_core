@@ -5,9 +5,11 @@ import type { RootState } from '../store';
 import { useAppSelector } from './useAppDispatch';
 import { roughTokenCount } from '../utils/tokens';
 import { selectActiveSessionEntries } from '../features/chat/selectors';
+import { liveStreamStore } from '../features/chat/liveStreamStore';
 
 function computeTokenCount(state: RootState): number {
   const entries = selectActiveSessionEntries(state);
+  const sid = state.project.activeSessionId;
   let sum = 0;
   for (const e of entries) {
     if (e.type === 'user' && e.text) {
@@ -21,6 +23,10 @@ function computeTokenCount(state: RootState): number {
         }
       }
     }
+  }
+  const pendingChars = liveStreamStore.getPendingCharsForSession(sid);
+  if (pendingChars > 0) {
+    sum += Math.ceil(pendingChars / 4);
   }
   return sum;
 }
@@ -106,4 +112,130 @@ const selectLatestCacheHitRate = createSelector(
 
 export function useCacheHitRate(): number | null {
   return useAppSelector(selectLatestCacheHitRate);
+}
+
+export interface TokenSpeedSnapshot {
+  tokensPerSec: number | null;
+  isLive: boolean;
+  outputTokens?: number;
+  generationMs?: number;
+}
+
+export function formatTokenSpeed(tokensPerSec: number): string {
+  if (!Number.isFinite(tokensPerSec) || tokensPerSec <= 0) return '--';
+  return tokensPerSec >= 100 ? String(Math.round(tokensPerSec)) : tokensPerSec.toFixed(1);
+}
+
+const selectLatestPersistedSpeed = createSelector(
+  [selectActiveSessionEntries],
+  (entries): string => {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i];
+      if (entry.type === 'turn') {
+        return `${entry.id}:${entry.tokensPerSec ?? ''}:${entry.outputTokens ?? ''}:${entry.generationMs ?? ''}`;
+      }
+    }
+    return '';
+  }
+);
+
+function computeTokenSpeedSnapshot(state: RootState, isProcessing: boolean): TokenSpeedSnapshot {
+  const entries = selectActiveSessionEntries(state);
+  let latestTurn = null;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].type === 'turn') {
+      latestTurn = entries[i];
+      break;
+    }
+  }
+  if (!latestTurn) {
+    return { tokensPerSec: null, isLive: false };
+  }
+
+  if (isProcessing && latestTurn.streamStartedAt && latestTurn.blocks) {
+    // Count tokens emitted in the current model call (all text/thinking blocks
+    // after the last tool block, or matching streamMessageId), plus any
+    // un-flushed tail buffered in `liveStreamStore`.
+    let activeTokens = 0;
+    let hasStreamingBlock = false;
+    for (let i = latestTurn.blocks.length - 1; i >= 0; i--) {
+      const b = latestTurn.blocks[i];
+      if (b.type === 'tool') break;
+      if (b.type === 'assistant' || b.type === 'thinking') {
+        if (b.isStreaming) hasStreamingBlock = true;
+        if (
+          !latestTurn.streamMessageId ||
+          !b.message_id ||
+          b.message_id === latestTurn.streamMessageId
+        ) {
+          activeTokens += roughTokenCount(b.text || '');
+        }
+      }
+    }
+    const pendingTexts = liveStreamStore.getPendingTextsForMessage(
+      state.project.activeSessionId,
+      latestTurn.streamMessageId,
+    );
+    for (let i = 0; i < pendingTexts.length; i++) {
+      activeTokens += roughTokenCount(pendingTexts[i]);
+      hasStreamingBlock = true;
+    }
+
+    const elapsedMs = Date.now() - latestTurn.streamStartedAt;
+    if (hasStreamingBlock && elapsedMs >= 250 && activeTokens >= 2) {
+      const liveSpeed = Math.round((activeTokens / (elapsedMs / 1000)) * 10) / 10;
+      if (liveSpeed > 0) {
+        return { tokensPerSec: liveSpeed, isLive: true };
+      }
+    }
+  }
+
+  if (typeof latestTurn.tokensPerSec === 'number' && latestTurn.tokensPerSec > 0) {
+    return {
+      tokensPerSec: latestTurn.tokensPerSec,
+      isLive: false,
+      outputTokens: latestTurn.outputTokens,
+      generationMs: latestTurn.generationMs,
+    };
+  }
+
+  return { tokensPerSec: null, isLive: false };
+}
+
+/**
+ * Throttled token speed hook (live tok/s while streaming, exact backend tok/s once finished).
+ * Polls store at 350ms only during active streaming — zero 60fps Redux churn.
+ */
+export function useTokenSpeed(): TokenSpeedSnapshot {
+  const store = useStore<RootState>();
+  const activeSessionId = useAppSelector((state) => state.project.activeSessionId);
+  const isProcessing = useAppSelector((state) => {
+    const sid = state.project.activeSessionId;
+    return sid ? !!state.chat.processing[sid] : false;
+  });
+  const persistedKey = useAppSelector(selectLatestPersistedSpeed);
+
+  const [snapshot, setSnapshot] = useState<TokenSpeedSnapshot>(() =>
+    computeTokenSpeedSnapshot(store.getState(), isProcessing),
+  );
+
+  useEffect(() => {
+    const update = () => {
+      const next = computeTokenSpeedSnapshot(store.getState(), isProcessing);
+      setSnapshot((prev) =>
+        prev.tokensPerSec === next.tokensPerSec &&
+        prev.isLive === next.isLive &&
+        prev.outputTokens === next.outputTokens &&
+        prev.generationMs === next.generationMs
+          ? prev
+          : next,
+      );
+    };
+    update();
+    if (!isProcessing) return;
+    const id = window.setInterval(update, 350);
+    return () => window.clearInterval(id);
+  }, [store, activeSessionId, isProcessing, persistedKey]);
+
+  return snapshot;
 }

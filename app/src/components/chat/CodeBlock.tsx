@@ -1,7 +1,7 @@
 import React, { memo, useState, useEffect, useCallback, useMemo } from 'react';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
-import { getCachedHighlightedCode, highlightCode, normalizeHighlightSource } from './codeHighlighting';
+import { getCachedHighlightedCode, highlightCodeCancellable, normalizeHighlightSource } from './codeHighlighting';
 
 // Language display name mapping
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -83,7 +83,8 @@ export const CodeBlock: React.FC<CodeBlockProps> = memo(function CodeBlock({ cod
     let mounted = true;
     setLoading(true);
 
-    highlightCode(displayCode, lang).then((html) => {
+    const job = highlightCodeCancellable(displayCode, lang);
+    job.promise.then((html) => {
       if (mounted) {
         setHighlightedCode(html);
         setLoading(false);
@@ -92,6 +93,7 @@ export const CodeBlock: React.FC<CodeBlockProps> = memo(function CodeBlock({ cod
 
     return () => {
       mounted = false;
+      job.cancel();
     };
   }, [cachedHtml, displayCode, lang]);
 

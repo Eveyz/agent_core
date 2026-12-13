@@ -99,7 +99,25 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
 
 const PROJECT_SELECT: &str = "SELECT id, name, path, COALESCE(pinned, 0), COALESCE(pinned_at, ''), created_at, updated_at FROM projects";
 
-// ── Project Manager ──────────────────────────────────────────────────
+/// Lightweight sidebar session projection (12 narrow columns, zero JSON
+/// parsing of `tags`/`active_skills`, omits `summary`/`usage_snapshot_json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SidebarSessionMeta {
+    pub id: String,
+    pub title: String,
+    pub message_count: u32,
+    pub cwd: String,
+    pub model_used: String,
+    pub session_type: String,
+    pub pinned: bool,
+    pub pinned_at: String,
+    pub workspace_mode: String,
+    pub isolation_kind: String,
+    pub worktree_branch: String,
+    pub updated_at: String,
+}
+
+/// Project Manager — organize sessions under local directories.
 
 pub struct ProjectManager {
     storage: super::memory::storage::Storage,
@@ -237,6 +255,17 @@ impl ProjectManager {
     /// child sessions, `recall_memory`, `session_model_windows`, and on-disk
     /// `~/.agverse/sessions/<id>/` directories).
     pub fn delete(&self, project_id: &str) -> Result<bool> {
+        let sm = crate::session::SessionManager::new(self.storage.clone());
+        self.delete_with_session_manager(project_id, &sm)
+    }
+
+    /// Like [`Self::delete`], reusing the live [`SessionManager`] so its
+    /// in-memory prefix and hot-session caches are invalidated immediately.
+    pub fn delete_with_session_manager(
+        &self,
+        project_id: &str,
+        sm: &crate::session::SessionManager,
+    ) -> Result<bool> {
         if project_id == "__adhoc_chat__" {
             return Ok(false);
         }
@@ -246,11 +275,8 @@ impl ProjectManager {
             let rows = stmt.query_map(rusqlite::params![project_id], |row| row.get(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        if !session_ids.is_empty() {
-            let sm = crate::session::SessionManager::new(self.storage.clone());
-            for sid in session_ids {
-                let _ = sm.delete(&sid)?;
-            }
+        for sid in session_ids {
+            let _ = sm.delete(&sid)?;
         }
         let db = self.storage.conn();
         let changed = db.execute(
@@ -263,19 +289,60 @@ impl ProjectManager {
     // ── Sessions under project ──────────────────────────────────────
 
     /// List sessions belonging to a project.
-    /// Only lists ordinary main chats. Child subagent transcripts and durable
-    /// agent-contact conversations have dedicated navigation surfaces.
+    /// Lists ordinary main chats and dedicated scheduled-task chats (`cron`).
+    /// Child subagent transcripts and durable agent-contact conversations have
+    /// dedicated navigation surfaces.
     pub fn list_sessions(&self, project_id: &str) -> Result<Vec<crate::session::SessionMeta>> {
         let db = self.storage.read_conn();
+        // Schema v6 normalizes NULL/empty session_type -> 'main' so this uses
+        // `idx_sessions_project_list(project_id, archived, session_type, updated_at DESC)`.
         let sql = format!(
             "{} WHERE project_id = ?1 AND archived = 0 \
-             AND COALESCE(session_type, 'main') = 'main' \
-             ORDER BY updated_at DESC LIMIT 100",
+             AND session_type IN ('main', 'cron') \
+             ORDER BY updated_at DESC LIMIT 200",
             crate::session::META_SELECT
         );
         let mut stmt = db.prepare_cached(&sql)?;
         let rows = stmt.query_map(rusqlite::params![project_id], |row| {
             crate::session::row_to_meta(row)
+        })?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
+    /// Lightweight sidebar projection for a project's sessions: reads only the
+    /// 12 columns rendered/used by the sidebar & workspace picker with zero
+    /// per-row JSON deserialization (`tags`, `active_skills`, `summary` skipped).
+    pub fn list_sessions_sidebar(&self, project_id: &str) -> Result<Vec<SidebarSessionMeta>> {
+        let db = self.storage.read_conn();
+        let mut stmt = db.prepare_cached(
+            "SELECT id, title, message_count, cwd, model_used, \
+                    session_type, COALESCE(pinned, 0), COALESCE(pinned_at, ''), \
+                    COALESCE(workspace_mode, 'direct'), COALESCE(isolation_kind, 'none'), \
+                    COALESCE(worktree_branch, ''), updated_at \
+             FROM sessions \
+             WHERE project_id = ?1 AND archived = 0 \
+               AND session_type IN ('main', 'cron') \
+             ORDER BY updated_at DESC LIMIT 200",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![project_id], |row| {
+            Ok(SidebarSessionMeta {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                message_count: row.get(2)?,
+                cwd: row.get(3)?,
+                model_used: row.get(4)?,
+                session_type: row.get(5)?,
+                pinned: row.get::<_, i32>(6)? != 0,
+                pinned_at: row.get(7)?,
+                workspace_mode: row.get(8)?,
+                isolation_kind: row.get(9)?,
+                worktree_branch: row.get(10)?,
+                updated_at: row.get(11)?,
+            })
         })?;
         let mut sessions = Vec::new();
         for row in rows {
@@ -425,5 +492,59 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, main_id);
         assert!(!sessions.iter().any(|s| s.session_type == "subagent"));
+    }
+
+    #[test]
+    fn test_list_sessions_sidebar_includes_main_and_cron_excludes_subagent_and_agent() {
+        let (proj_mgr, _dir) = make_manager();
+        let p = proj_mgr.create("/tmp/proj-sidebar").unwrap();
+        let sm = crate::session::SessionManager::new(proj_mgr.storage.clone());
+
+        let main_id = sm
+            .save(None, &[crate::types::Message::user("main chat")], "/tmp/proj-sidebar", "gpt")
+            .unwrap();
+        {
+            let db = proj_mgr.storage.conn();
+            db.execute(
+                "UPDATE sessions SET project_id = ?1 WHERE id = ?2",
+                rusqlite::params![&p.id, &main_id],
+            )
+            .unwrap();
+        }
+
+        // Scheduled task chat (`session_type = 'cron'`) belongs in project sidebar
+        let cron_id = crate::cron::cron_session_id("job-sidebar-1");
+        sm.append_cron_turn(
+            &cron_id,
+            &p.id,
+            "/tmp/proj-sidebar",
+            "gpt",
+            "[Scheduled] Nightly",
+            &[
+                crate::types::Message::user("run nightly"),
+                crate::types::Message::assistant("ok"),
+            ],
+        )
+        .unwrap();
+
+        // Subagent child & agent conversation must be excluded
+        let _ = sm
+            .pre_allocate_subagent_session("worker", Some(&main_id), None, None)
+            .unwrap();
+        {
+            let db = proj_mgr.storage.conn();
+            let now = Utc::now().to_rfc3339();
+            db.execute(
+                "INSERT INTO sessions (id, title, start_time, cwd, model_used, project_id, session_type, created_at, updated_at) \
+                 VALUES ('agent-sess-1', 'Agent DM', ?1, '/tmp', 'gpt', ?2, 'agent', ?1, ?1)",
+                rusqlite::params![now, &p.id],
+            )
+            .unwrap();
+        }
+
+        let sidebar = proj_mgr.list_sessions_sidebar(&p.id).unwrap();
+        assert_eq!(sidebar.len(), 2, "sidebar must list main + cron sessions only");
+        assert!(sidebar.iter().any(|s| s.id == main_id && s.session_type == "main"));
+        assert!(sidebar.iter().any(|s| s.id == cron_id && s.session_type == "cron"));
     }
 }

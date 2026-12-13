@@ -59,20 +59,38 @@ export function useAutoScroll<
   /** Suppress scroll-listener side effects while we pin programmatically. */
   const programmaticScroll = useRef(false);
   const clearProgrammaticRaf = useRef<number | null>(null);
-  /** Coalesce ResizeObserver bursts into one pin before the next paint. */
-  const resizePinRaf = useRef<number | null>(null);
+  const clearSmoothTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Coalesce synchronous ResizeObserver bursts into one pre-paint microtask pin (0-frame lag). */
+  const resizePinQueued = useRef(false);
 
-  const markProgrammatic = useCallback(() => {
+  const markProgrammatic = useCallback((smooth = false) => {
     programmaticScroll.current = true;
     if (clearProgrammaticRaf.current != null) {
       cancelAnimationFrame(clearProgrammaticRaf.current);
+      clearProgrammaticRaf.current = null;
     }
-    // Clear after the scroll event from this write has had a chance to fire.
-    clearProgrammaticRaf.current = requestAnimationFrame(() => {
-      clearProgrammaticRaf.current = requestAnimationFrame(() => {
+    if (clearSmoothTimer.current != null) {
+      clearTimeout(clearSmoothTimer.current);
+      clearSmoothTimer.current = null;
+    }
+    if (smooth) {
+      const el = scrollRef.current;
+      const done = () => {
         programmaticScroll.current = false;
-        clearProgrammaticRaf.current = null;
-      });
+        if (clearSmoothTimer.current != null) {
+          clearTimeout(clearSmoothTimer.current);
+          clearSmoothTimer.current = null;
+        }
+        el?.removeEventListener('scrollend', done);
+      };
+      el?.addEventListener('scrollend', done, { once: true });
+      clearSmoothTimer.current = setTimeout(done, 360);
+      return;
+    }
+    // Single rAF clear: programmatic scroll events fire before the next frame's paint.
+    clearProgrammaticRaf.current = requestAnimationFrame(() => {
+      programmaticScroll.current = false;
+      clearProgrammaticRaf.current = null;
     });
   }, []);
 
@@ -101,10 +119,11 @@ export function useAutoScroll<
     if (!el || el.clientHeight === 0) return;
 
     const top = maxScrollTop(el);
-    markProgrammatic();
     if (behavior === 'auto' || behavior === 'instant') {
+      markProgrammatic(false);
       el.scrollTop = top;
     } else {
+      markProgrammatic(true);
       el.scrollTo({ top, behavior: 'smooth' });
     }
   }, [markProgrammatic, setIsAtBottomIfChanged]);
@@ -142,28 +161,28 @@ export function useAutoScroll<
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, isProcessing]);
 
-  // Content height can shrink after markdown/code remounts (often right as
-  // streaming ends) without a scroll event. ResizeObserver catches real layout
-  // changes and coalesces them into one pre-paint pin instead of polling every
-  // animation frame for the full duration of a run.
+  // Content height changes during streaming or markdown/code settlement fire
+  // ResizeObserver *after* layout and *before* paint. Coalescing via microtask
+  // pins scrollTop in the SAME frame (0-frame lag) instead of deferring to rAF #2.
   useEffect(() => {
     const content = contentRef.current;
     if (!content || typeof ResizeObserver === 'undefined') return;
+    let disposed = false;
     const schedulePin = () => {
-      if (resizePinRaf.current != null) return;
-      resizePinRaf.current = requestAnimationFrame(() => {
-        resizePinRaf.current = null;
+      if (resizePinQueued.current) return;
+      resizePinQueued.current = true;
+      queueMicrotask(() => {
+        resizePinQueued.current = false;
+        if (disposed) return;
         applyPin();
       });
     };
     const ro = new ResizeObserver(schedulePin);
     ro.observe(content);
     return () => {
+      disposed = true;
       ro.disconnect();
-      if (resizePinRaf.current != null) {
-        cancelAnimationFrame(resizePinRaf.current);
-        resizePinRaf.current = null;
-      }
+      resizePinQueued.current = false;
     };
     // Re-attach when the chat pane remounts (EmptyState → ChatArea / session switch).
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -173,6 +192,10 @@ export function useAutoScroll<
     if (clearProgrammaticRaf.current != null) {
       cancelAnimationFrame(clearProgrammaticRaf.current);
       clearProgrammaticRaf.current = null;
+    }
+    if (clearSmoothTimer.current != null) {
+      clearTimeout(clearSmoothTimer.current);
+      clearSmoothTimer.current = null;
     }
   }, []);
 

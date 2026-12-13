@@ -97,10 +97,31 @@ export interface FrontendPrompt {
   messages: FrontendMessage[];
 }
 
+export interface PromptHeader {
+  id: string;
+  session_id: string;
+  turn_index: number;
+  model: string;
+  status: string;
+  started_at: string | null;
+  ended_at: string | null;
+  created_at: string;
+  user_preview: string;
+}
+
 export interface ResumeSessionResult {
   meta: SessionMeta;
-  messages: FrontendMessage[];
+  /** Optional/omitted in paginated responses (kept optional for backward compatibility with tests). */
+  messages?: FrontendMessage[];
   prompts: FrontendPrompt[];
+  /** Total persisted prompts in this session. */
+  total_prompts?: number;
+  /** True when older prompts exist in SQLite before `oldest_turn_index`. */
+  has_more?: boolean;
+  /** Lowest `turn_index` in `prompts` (keyset cursor for loading older pages). */
+  oldest_turn_index?: number | null;
+  /** Lightweight headers for all prompts (sent on initial tail load). */
+  prompt_headers?: PromptHeader[];
 }
 
 interface ProjectState {
@@ -120,11 +141,32 @@ const savedActiveSessionId = localStorage.getItem(SESSION_KEY);
 
 /** Sort sessions by last activity (newest first), stable tie-breaker on id. */
 export function sortSessionsByActivity(sessions: SessionMeta[]): SessionMeta[] {
-  return [...sessions].sort((a, b) => {
-    const diff = new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime();
+  const len = sessions.length;
+  if (len <= 1) return sessions.slice();
+
+  // Fast O(N) check: SQLite already returns `ORDER BY updated_at DESC`, so avoid
+  // O(N log N) sorting and temporary `Date` allocations when already ordered.
+  const timestamps = new Array<number>(len);
+  let alreadySorted = true;
+  for (let i = 0; i < len; i++) {
+    const ts = Date.parse(sessions[i].updated_at);
+    timestamps[i] = Number.isFinite(ts) ? ts : 0;
+    if (i > 0) {
+      const prev = timestamps[i - 1];
+      if (prev < timestamps[i] || (prev === timestamps[i] && sessions[i - 1].id.localeCompare(sessions[i].id) < 0)) {
+        alreadySorted = false;
+      }
+    }
+  }
+  if (alreadySorted) return sessions.slice();
+
+  const indexed = sessions.map((session, i) => ({ session, ts: timestamps[i] }));
+  indexed.sort((a, b) => {
+    const diff = b.ts - a.ts;
     if (diff !== 0) return diff;
-    return b.id.localeCompare(a.id);
+    return b.session.id.localeCompare(a.session.id);
   });
+  return indexed.map((item) => item.session);
 }
 
 /** Find which project owns a session in the loaded sidebar cache. */
@@ -147,9 +189,9 @@ function patchSessionActivity(
   for (const [projectId, list] of Object.entries(state.sessions)) {
     const session = list.find((s) => s.id === sessionId);
     if (!session) continue;
-    const incoming = new Date(updatedAt).getTime();
-    const current = new Date(session.updated_at).getTime();
-    if (incoming >= current) {
+    const incoming = Date.parse(updatedAt);
+    const current = Date.parse(session.updated_at);
+    if (!Number.isFinite(current) || incoming >= current) {
       session.updated_at = updatedAt;
     }
     if (messageCount !== undefined) {
@@ -249,14 +291,45 @@ export const renameProject = createAsyncThunk(
   }
 );
 
-export const fetchProjectSessions = createAsyncThunk('project/fetchProjectSessions', async (projectId: string, { rejectWithValue }) => {
-  try {
-    const raw = await invoke<Record<string, unknown>[]>('get_project_sessions', { projectId });
-    return { projectId, sessions: raw.map(normalizeSession) };
-  } catch (e) {
-    return rejectWithValue(String(e));
-  }
-});
+export type FetchProjectSessionsArg =
+  | string
+  | { projectId: string; force?: boolean };
+
+const PROJECT_SESSIONS_TTL_MS = 15_000;
+const projectSessionsFetchedAt = new Map<string, number>();
+const projectSessionsInFlight = new Set<string>();
+
+export const fetchProjectSessions = createAsyncThunk(
+  'project/fetchProjectSessions',
+  async (arg: FetchProjectSessionsArg, { rejectWithValue }) => {
+    const projectId = typeof arg === 'string' ? arg : arg.projectId;
+    projectSessionsInFlight.add(projectId);
+    try {
+      const raw = await invoke<Record<string, unknown>[]>('get_project_sessions', { projectId });
+      projectSessionsFetchedAt.set(projectId, Date.now());
+      return { projectId, sessions: raw.map(normalizeSession) };
+    } catch (e) {
+      return rejectWithValue(String(e));
+    } finally {
+      projectSessionsInFlight.delete(projectId);
+    }
+  },
+  {
+    condition: (arg, { getState }) => {
+      const projectId = typeof arg === 'string' ? arg : arg.projectId;
+      const force = typeof arg === 'object' && arg !== null && arg.force === true;
+      if (force) return true;
+      if (projectSessionsInFlight.has(projectId)) return false;
+      const lastFetched = projectSessionsFetchedAt.get(projectId);
+      const state = getState() as { project?: ProjectState } | undefined;
+      const hasCached = state?.project?.sessions?.[projectId] !== undefined;
+      if (hasCached && lastFetched !== undefined && Date.now() - lastFetched < PROJECT_SESSIONS_TTL_MS) {
+        return false;
+      }
+      return true;
+    },
+  },
+);
 
 // ── Session thunks ───────────────────────────────────────────────────
 
@@ -306,11 +379,46 @@ export const renameSession = createAsyncThunk(
   }
 );
 
+export type ResumeSessionArg =
+  | string
+  | { sessionId: string; force?: boolean; limit?: number };
+
+export const INITIAL_RESUME_PROMPT_LIMIT = 4;
+export const OLDER_PROMPTS_PAGE_LIMIT = 4;
+
 export const resumeSession = createAsyncThunk(
   'project/resumeSession',
-  async (sessionId: string, { rejectWithValue }) => {
+  async (arg: ResumeSessionArg, { rejectWithValue }) => {
+    const sessionId = typeof arg === 'string' ? arg : arg.sessionId;
+    const limit = typeof arg === 'string' ? INITIAL_RESUME_PROMPT_LIMIT : (arg.limit ?? INITIAL_RESUME_PROMPT_LIMIT);
     try {
-      const result = await invoke<ResumeSessionResult>('resume_session', { sessionId });
+      const result = await invoke<ResumeSessionResult>('resume_session', {
+        sessionId,
+        limit,
+      });
+      return result;
+    } catch (e) {
+      return rejectWithValue(String(e));
+    }
+  }
+);
+
+export const fetchOlderPrompts = createAsyncThunk(
+  'project/fetchOlderPrompts',
+  async (
+    { sessionId, beforeTurnIndex, limit = OLDER_PROMPTS_PAGE_LIMIT }: {
+      sessionId: string;
+      beforeTurnIndex: number;
+      limit?: number;
+    },
+    { rejectWithValue }
+  ) => {
+    try {
+      const result = await invoke<ResumeSessionResult>('resume_session', {
+        sessionId,
+        limit,
+        beforeTurnIndex,
+      });
       return result;
     } catch (e) {
       return rejectWithValue(String(e));

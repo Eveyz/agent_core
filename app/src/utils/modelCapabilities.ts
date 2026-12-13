@@ -18,9 +18,12 @@ export interface ModelCapabilities {
   context_presets: number[];
   supports_fast: boolean;
   supports_images: boolean;
+  known?: boolean;
+  always_thinking?: boolean;
 }
 
 export const DEFAULT_CONTEXT_TOKENS = 128_000;
+export const FALLBACK_EFFORT_LEVELS = ['low', 'medium', 'high', 'max'];
 
 const EFFORT_STANDARD = ['low', 'medium', 'high'];
 const EFFORT_EXTENDED = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -34,7 +37,8 @@ function caps(
   supports_thinking: boolean,
   effort_levels: string[],
   context_presets: number[],
-  supports_fast = false
+  supports_fast = false,
+  options?: { known?: boolean; always_thinking?: boolean }
 ): ModelCapabilities {
   return {
     context_tokens,
@@ -44,6 +48,8 @@ function caps(
     context_presets,
     supports_fast,
     supports_images: false,
+    known: options?.known ?? true,
+    always_thinking: options?.always_thinking ?? false,
   };
 }
 
@@ -73,7 +79,7 @@ function openaiReasoning(context: number, presets: number[]): ModelCapabilities 
 }
 
 function conservativeDefault(): ModelCapabilities {
-  return caps(DEFAULT_CONTEXT_TOKENS, null, false, [], PRESETS_128K);
+  return caps(DEFAULT_CONTEXT_TOKENS, null, false, [], PRESETS_128K, false, { known: false });
 }
 
 function normalizeModelId(modelId: string): string {
@@ -87,13 +93,14 @@ function exactMatch(id: string): ModelCapabilities | null {
     // DeepSeek
     'deepseek-chat': caps(64_000, 8_192, false, [], PRESETS_64K),
     'deepseek-v3': caps(64_000, 8_192, false, [], PRESETS_64K),
-    'deepseek-reasoner': caps(64_000, 8_192, true, EFFORT_STANDARD, PRESETS_64K),
-    'deepseek-r1': caps(64_000, 8_192, true, EFFORT_STANDARD, PRESETS_64K),
+    'deepseek-reasoner': caps(64_000, 8_192, true, EFFORT_STANDARD, PRESETS_64K, false, { always_thinking: true }),
+    'deepseek-r1': caps(64_000, 8_192, true, EFFORT_STANDARD, PRESETS_64K, false, { always_thinking: true }),
     'deepseek-v4-flash': caps(1_000_000, 384_000, true, EFFORT_STANDARD, PRESETS_1M, true),
     'deepseek-v4': caps(1_000_000, 384_000, true, EFFORT_STANDARD, PRESETS_1M, true),
     'deepseek-v4-pro': caps(1_000_000, 384_000, true, EFFORT_STANDARD, PRESETS_1M),
 
     // NVIDIA Nemotron
+    'nemotron-3.5-lightning-30b-a3b': nemotron3(true),
     'nemotron-3-nano-30b-a3b': nemotron3(true),
     'nemotron-3-super-120b-a12b': nemotron3(),
     'nemotron-3-ultra-550b-a55b': nemotron3(),
@@ -147,6 +154,7 @@ function exactMatch(id: string): ModelCapabilities | null {
     'claude-3-5-haiku': claude200k(),
     'claude-sonnet-4': claude200k(),
     'claude-sonnet-4-5': claude200k(),
+    'claude-sonnet-4-6': claude200k(),
     'claude-opus-4': claude200k(),
     'claude-opus-4-5': claude200k(),
     'claude-opus-4-6': claude200k(),
@@ -157,11 +165,11 @@ function exactMatch(id: string): ModelCapabilities | null {
     'gpt-4.1-mini': caps(1_000_000, 32_768, false, [], PRESETS_1M),
     'gpt-5': openaiReasoning(400_000, PRESETS_1M),
     'gpt-5-mini': openaiReasoning(400_000, PRESETS_1M),
-    o1: openaiReasoning(200_000, PRESETS_200K),
-    'o1-mini': openaiReasoning(200_000, PRESETS_200K),
-    o3: openaiReasoning(200_000, PRESETS_200K),
-    'o3-mini': openaiReasoning(200_000, PRESETS_200K),
-    'o4-mini': openaiReasoning(200_000, PRESETS_200K),
+    o1: { ...openaiReasoning(200_000, PRESETS_200K), always_thinking: true },
+    'o1-mini': { ...openaiReasoning(200_000, PRESETS_200K), always_thinking: true },
+    o3: { ...openaiReasoning(200_000, PRESETS_200K), always_thinking: true },
+    'o3-mini': { ...openaiReasoning(200_000, PRESETS_200K), always_thinking: true },
+    'o4-mini': { ...openaiReasoning(200_000, PRESETS_200K), always_thinking: true },
     'gemini-1.5-flash': caps(1_000_000, 8_192, false, [], PRESETS_GEMINI, true),
     'gemini-1.5-pro': caps(2_000_000, 8_192, false, [], PRESETS_GEMINI),
     'gemini-2.0-flash': caps(1_000_000, 65_536, true, EFFORT_STANDARD, PRESETS_GEMINI, true),
@@ -188,8 +196,13 @@ function familyMatch(id: string): ModelCapabilities | null {
   }
 
   if (id.includes('nemotron')) {
-    if (id.includes('nemotron-3') || id.includes('nemotron_3')) {
-      return nemotron3(id.includes('nano'));
+    if (
+      id.includes('nemotron-3') ||
+      id.includes('nemotron_3') ||
+      id.includes('nemotron-4') ||
+      id.includes('nemotron_4')
+    ) {
+      return nemotron3(id.includes('nano') || id.includes('lightning'));
     }
     return caps(
       128_000,
@@ -197,7 +210,7 @@ function familyMatch(id: string): ModelCapabilities | null {
       true,
       EFFORT_STANDARD,
       PRESETS_128K,
-      id.includes('nano') || id.includes('mini')
+      id.includes('nano') || id.includes('mini') || id.includes('lightning')
     );
   }
 
@@ -341,8 +354,19 @@ function familyMatch(id: string): ModelCapabilities | null {
     return caps(4_096, 2_048, false, [], PRESETS_4K);
   }
   if (id.includes('qwen')) {
-    if (id.includes('qwen3') || id.includes('qwen2.5')) {
-      const thinking = id.includes('think') || id.includes('reason');
+    if (id.includes('qwen3')) {
+      const thinking = !id.includes('instruct') || id.includes('think') || id.includes('reason');
+      return caps(
+        256_000,
+        32_768,
+        thinking,
+        thinking ? EFFORT_STANDARD : [],
+        PRESETS_256K,
+        id.includes('flash') || id.includes('turbo')
+      );
+    }
+    if (id.includes('qwen2.5') || id.includes('qwq')) {
+      const thinking = id.includes('think') || id.includes('reason') || id.includes('qwq');
       return caps(
         128_000,
         8_192,
@@ -353,6 +377,10 @@ function familyMatch(id: string): ModelCapabilities | null {
       );
     }
     return caps(32_768, 8_192, false, [], PRESETS_32K);
+  }
+  if (id.includes('doubao') || id.includes('seed-1') || id.includes('seed-2')) {
+    const thinking = id.includes('seed') || id.includes('thinking') || id.includes('pro');
+    return caps(256_000, 32_768, thinking, thinking ? EFFORT_STANDARD : [], PRESETS_256K, id.includes('lite') || id.includes('flash'));
   }
   if (id.includes('grok')) {
     return caps(256_000, 16_384, true, EFFORT_EXTENDED, [128_000, 256_000], id.includes('fast'));
@@ -457,4 +485,45 @@ export function effectiveContextTokens(
 ): number {
   const raw = configured ?? providerDefault;
   return resolveContextTokens(modelId, raw);
+}
+
+/** Merge backend-resolved capabilities, model entry overrides, and local fallback registry. */
+export function resolveEffectiveCapabilities(
+  modelId: string,
+  entry?: {
+    supports_thinking?: boolean;
+    effort_levels?: string[];
+    thinking_enabled?: boolean;
+    reasoning_effort?: string;
+    supports_images?: boolean;
+    max_context_tokens?: number;
+    max_tokens?: number;
+  } | null,
+  backendCaps?: ModelCapabilities | null
+): ModelCapabilities {
+  const base = backendCaps ?? lookupCapabilities(modelId);
+  const supportsThinking =
+    entry?.supports_thinking !== undefined
+      ? entry.supports_thinking
+      : entry?.thinking_enabled || Boolean(entry?.reasoning_effort)
+        ? true
+        : base.supports_thinking;
+  const effortLevels =
+    entry?.effort_levels && entry.effort_levels.length > 0
+      ? entry.effort_levels
+      : base.effort_levels;
+  const known =
+    Boolean(base.known) ||
+    entry?.supports_thinking !== undefined ||
+    Boolean(entry?.effort_levels && entry.effort_levels.length > 0);
+  return {
+    ...base,
+    context_tokens: entry?.max_context_tokens || base.context_tokens,
+    max_output_tokens: entry?.max_tokens ?? base.max_output_tokens,
+    supports_thinking: supportsThinking,
+    effort_levels: effortLevels,
+    supports_images: resolveSupportsImages(modelId, entry?.supports_images ?? base.supports_images),
+    known,
+    always_thinking: Boolean(base.always_thinking),
+  };
 }

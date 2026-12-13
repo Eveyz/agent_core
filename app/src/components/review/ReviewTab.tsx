@@ -1,5 +1,5 @@
 import { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
-import { useSelector } from 'react-redux';
+import { useSelector, useStore } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import MoreVerticalIcon from 'lucide-react/dist/esm/icons/more-vertical.mjs';
 import FileSearchIcon from 'lucide-react/dist/esm/icons/file-search.mjs';
@@ -13,7 +13,10 @@ import LayersIcon from 'lucide-react/dist/esm/icons/layers.mjs';
 import RefreshCwIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
 import { invoke } from '@tauri-apps/api/core';
 import { RootState } from '../../store';
-import { selectActiveSessionEntries } from '../../features/chat/selectors';
+import { selectStructureRevision } from '../../features/chat/selectors';
+import type { ChatEntry } from '../../features/chat/types';
+
+const EMPTY_ENTRIES: ChatEntry[] = [];
 import {
   selectActiveSessionMeta,
   type ApplyBackReport,
@@ -288,12 +291,18 @@ export function ReviewTab() {
   const fileContentsRef = useRef(fileContents);
   fileContentsRef.current = fileContents;
 
+  const store = useStore<RootState>();
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
   const activeSession = useSelector(selectActiveSessionMeta);
   const projects = useSelector((state: RootState) => state.project.projects);
   const activeProject = projects.find((p) => p.id === activeProjectId);
-  const entries = useSelector(selectActiveSessionEntries);
+  const structureRevision = useSelector(selectStructureRevision);
+  const entries = useMemo(
+    () => (activeSessionId ? store.getState().chat.entries[activeSessionId] ?? EMPTY_ENTRIES : EMPTY_ENTRIES),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [store, activeSessionId, structureRevision],
+  );
   const isIsolatedSession = activeSession?.workspace_mode === 'isolated';
 
   const [isolatedChanges, setIsolatedChanges] = useState<WorkspaceDiffEntry[]>([]);

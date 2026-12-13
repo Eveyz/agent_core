@@ -48,6 +48,8 @@ import {
   type ConversationComposerHandle,
 } from "./chat/ConversationComposer";
 import "./AgentConversationChat.css";
+import { ByteLruCache, utf16Bytes } from "../../utils/byteLruCache";
+import { registerMemoryTrimmer } from "../../utils/memoryPressure";
 
 export interface AgentConversationChatProps {
   agent: AgentDef;
@@ -76,21 +78,42 @@ function isMessageSentEvent(event: AgentMessageEvent): event is AgentMessageSent
 const EMPTY_QUEUED_RUNS: QueuedRunView[] = [];
 const EMPTY_REPLY_RECEIPTS: AgentMessageSentEvent[] = [];
 
-// Bounded in-memory LRU cache so switching between recently visited channels/agents
-// renders immediately at the bottom while silently refreshing from SQLite in the background.
-const MAX_CACHED_VIEWS = 20;
-const conversationViewCache = new Map<
-  string,
-  { view: AgentConversationView; roomBoard: RoomBoard | null }
->();
+// Byte-budgeted in-memory LRU cache (8 MB / 8 views max) so switching between
+// recently visited channels/agents renders immediately without unbounded RAM growth.
+interface CachedConversationEntry {
+  view: AgentConversationView;
+  roomBoard: RoomBoard | null;
+}
+
+function estimateConversationBytes(entry: CachedConversationEntry): number {
+  let bytes = 4096;
+  const msgs = entry.view.session?.messages;
+  if (msgs) {
+    for (let i = 0; i < msgs.length; i++) {
+      bytes += 256 + utf16Bytes(msgs[i].content ?? "");
+    }
+  }
+  const entries = entry.view.entries;
+  if (entries) {
+    for (let i = 0; i < entries.length; i++) {
+      const text = entries[i]?.payload?.text;
+      bytes += 256 + (typeof text === "string" ? utf16Bytes(text) : 0);
+    }
+  }
+  return bytes;
+}
+
+const conversationViewCache = new ByteLruCache<CachedConversationEntry>({
+  maxBytes: 8 * 1024 * 1024,
+  maxEntries: 8,
+  sizeOf: estimateConversationBytes,
+});
+
+registerMemoryTrimmer((ratio) => conversationViewCache.trimToRatio(ratio));
 
 function getCachedConversation(cacheKey: string) {
   if (import.meta.env.VITEST) return undefined;
-  const hit = conversationViewCache.get(cacheKey);
-  if (!hit) return undefined;
-  conversationViewCache.delete(cacheKey);
-  conversationViewCache.set(cacheKey, hit);
-  return hit;
+  return conversationViewCache.get(cacheKey);
 }
 
 function setCachedConversation(
@@ -99,13 +122,7 @@ function setCachedConversation(
   roomBoard: RoomBoard | null,
 ) {
   if (import.meta.env.VITEST) return;
-  conversationViewCache.delete(cacheKey);
   conversationViewCache.set(cacheKey, { view, roomBoard });
-  while (conversationViewCache.size > MAX_CACHED_VIEWS) {
-    const oldest = conversationViewCache.keys().next().value;
-    if (oldest === undefined) break;
-    conversationViewCache.delete(oldest);
-  }
 }
 
 function approvalsSignature(approvals: AgentConversationApprovalRequired[]): string {
@@ -736,15 +753,22 @@ export function AgentConversationChat({
   );
 
   const respondToApproval = useCallback(
-    async (approval: AgentConversationApprovalRequired, choice: string) => {
+    async (
+      approval: AgentConversationApprovalRequired,
+      choice: string,
+      options?: { feedback?: string; usePrefix?: boolean },
+    ) => {
       const approvalKey = `${approval.turn_id}:${approval.prompt_id}`;
       setResolvingApprovals((current) => ({ ...current, [approvalKey]: choice }));
       try {
-        await invoke("approve_agent_conversation_tool", {
+        const payload: Record<string, unknown> = {
           turnId: approval.turn_id,
           promptId: approval.prompt_id,
           choice,
-        });
+        };
+        if (options?.feedback !== undefined) payload.feedback = options.feedback;
+        if (options?.usePrefix !== undefined) payload.usePrefix = options.usePrefix;
+        await invoke("approve_agent_conversation_tool", payload);
         setPendingApprovals((current) =>
           current.filter((candidate) => candidate.prompt_id !== approval.prompt_id),
         );

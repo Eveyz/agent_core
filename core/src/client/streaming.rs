@@ -199,7 +199,12 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
                 }
             }
             "response.completed" | "response.done" => {
-                return Ok(vec![cache_usage_event(&v).unwrap_or(StreamEvent::Done)]);
+                let mut out = Vec::new();
+                if let Some(output_tokens) = output_usage_tokens(&v) {
+                    out.push(StreamEvent::OutputTokens(output_tokens));
+                }
+                out.push(cache_usage_event(&v).unwrap_or(StreamEvent::Done));
+                return Ok(out);
             }
             _ => {}
         }
@@ -261,10 +266,15 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
         ]);
     }
     if v["type"].as_str() == Some("message_delta") {
-        if let Some(usage_event) = cache_usage_snapshot_event(&v) {
-            return Ok(vec![usage_event, StreamEvent::FinishReason]);
+        let mut out = Vec::new();
+        if let Some(output_tokens) = output_usage_tokens(&v) {
+            out.push(StreamEvent::OutputTokens(output_tokens));
         }
-        return Ok(vec![StreamEvent::FinishReason]);
+        if let Some(usage_event) = cache_usage_snapshot_event(&v) {
+            out.push(usage_event);
+        }
+        out.push(StreamEvent::FinishReason);
+        return Ok(out);
     }
     if v["type"].as_str() == Some("message_stop") {
         return Ok(vec![StreamEvent::Done]);
@@ -284,9 +294,16 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
         // with `choices: []` right after `finish_reason` and before `[DONE]`.
         // Gateways like Azure also emit leading prompt-filter chunks with
         // `choices: []` and no `usage` — those must be ignored, not treated as Done.
-        return Ok(vec![
-            cache_usage_event(&v).unwrap_or_else(|| StreamEvent::TextDelta(String::new())),
-        ]);
+        let mut out = Vec::new();
+        if let Some(output_tokens) = output_usage_tokens(&v) {
+            out.push(StreamEvent::OutputTokens(output_tokens));
+        }
+        if let Some(usage_ev) = cache_usage_event(&v) {
+            out.push(usage_ev);
+        } else if out.is_empty() {
+            out.push(StreamEvent::TextDelta(String::new()));
+        }
+        return Ok(out);
     }
 
     let choice = &choices[0];
@@ -323,6 +340,9 @@ fn parse_sse_data(data: &str) -> Result<Vec<StreamEvent>> {
     if let Some(finish_reason) = choice["finish_reason"].as_str()
         && (finish_reason == "stop" || finish_reason == "tool_calls")
     {
+        if let Some(output_tokens) = output_usage_tokens(&v) {
+            events.push(StreamEvent::OutputTokens(output_tokens));
+        }
         // If usage is bundled in the same chunk (e.g. DeepSeek), complete immediately.
         // Otherwise emit `FinishReason` so the loop drains the trailing usage chunk
         // (`choices: []`, `usage: {...}`) sent before `[DONE]` by OpenAI/OpenRouter/vLLM.
@@ -377,6 +397,26 @@ fn cache_usage_tokens(v: &Value) -> Option<(u64, u64)> {
     }
 
     None
+}
+
+fn output_usage_tokens(v: &Value) -> Option<u64> {
+    let usage = v
+        .get("usage")
+        .filter(|u| u.is_object())
+        .or_else(|| {
+            v.get("response")
+                .and_then(|response| response.get("usage"))
+                .filter(|u| u.is_object())
+        })
+        .or_else(|| {
+            v.get("message")
+                .and_then(|message| message.get("usage"))
+                .filter(|u| u.is_object())
+        })?;
+    usage["completion_tokens"]
+        .as_u64()
+        .or_else(|| usage["output_tokens"].as_u64())
+        .filter(|&n| n > 0)
 }
 
 fn cache_usage_event(v: &Value) -> Option<StreamEvent> {
@@ -619,8 +659,9 @@ pub fn extract_path_hint(partial_args: &str) -> Option<String> {
 /// Default flush cadence ≈ one display frame (60fps). Keeps UI updates smooth
 /// while still coalescing per-token IPC fan-out.
 const DEFAULT_MAX_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
-/// Cap burst size so a fast model cannot dump a whole paragraph in one frame.
-const DEFAULT_MAX_CHARS: usize = 64;
+/// Cap burst size so a fast model emits at most ~1 frame-sized chunk per 16ms
+/// without flooding JSONL / IPC with 4-5 tiny envelopes inside a single frame.
+const DEFAULT_MAX_CHARS: usize = 192;
 
 /// Time-and-size based accumulator that batches streaming text/thinking
 /// deltas before emitting them, cutting IPC fan-out vs per-token emits.
@@ -880,6 +921,24 @@ mod parse_sse_tests {
             }
         });
         assert_eq!(cache_usage_tokens(&responses), Some((150, 50)));
+    }
+
+    #[test]
+    fn output_tokens_are_parsed_across_openai_chat_responses_and_anthropic() {
+        let chat_usage_only = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":42,"prompt_tokens_details":{"cached_tokens":75}}}"#;
+        let chat_events = parse_sse_data(chat_usage_only).unwrap();
+        assert!(chat_events.iter().any(|ev| matches!(ev, StreamEvent::OutputTokens(42))));
+        assert!(chat_events.iter().any(|ev| matches!(ev, StreamEvent::CompleteWithUsage { .. })));
+
+        let responses_completed = r#"{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":88,"input_tokens_details":{"cached_tokens":60}}}}"#;
+        let resp_events = parse_sse_data(responses_completed).unwrap();
+        assert!(resp_events.iter().any(|ev| matches!(ev, StreamEvent::OutputTokens(88))));
+        assert!(resp_events.iter().any(|ev| matches!(ev, StreamEvent::CompleteWithUsage { .. })));
+
+        let anthropic_delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":137}}"#;
+        let anth_events = parse_sse_data(anthropic_delta).unwrap();
+        assert!(anth_events.iter().any(|ev| matches!(ev, StreamEvent::OutputTokens(137))));
+        assert!(anth_events.iter().any(|ev| matches!(ev, StreamEvent::FinishReason)));
     }
 
     #[tokio::test]

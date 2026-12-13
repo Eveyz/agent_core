@@ -102,7 +102,20 @@ export type TurnBlock =
       _retryPartial?: boolean;
     }
   | { type: 'tool'; call_id: string; name: string; args?: unknown; result: string; active: boolean; is_error: boolean; startTime?: number; endTime?: number; phase?: 'preparing' | 'running'; stream_index?: number; hint_path?: string }
-  | { type: 'approval'; prompt_id: string; tool_name: string; tool_input: unknown; danger_level: string; explanation: string; status: 'pending' | 'approved' | 'denied' }
+  | {
+      type: 'approval';
+      prompt_id: string;
+      tool_name: string;
+      tool_input: unknown;
+      danger_level: string;
+      explanation: string;
+      status: 'pending' | 'approved' | 'denied';
+      suggested_prefix_rule?: string;
+      suggested_exact_rule?: string;
+      risk_flags?: string[];
+      subagent_id?: string;
+      subagent_name?: string;
+    }
   | {
       type: 'clarification';
       prompt_id: string;
@@ -129,7 +142,20 @@ export type SubagentBlock =
       _retryPartial?: boolean;
     }
   | { type: 'tool'; call_id: string; name: string; args?: unknown; result: string; active: boolean; is_error: boolean; startTime?: number; endTime?: number; phase?: 'preparing' | 'running'; stream_index?: number; hint_path?: string }
-  | { type: 'approval'; prompt_id: string; tool_name: string; tool_input: unknown; danger_level: string; explanation: string; status: 'pending' | 'approved' | 'denied' }
+  | {
+      type: 'approval';
+      prompt_id: string;
+      tool_name: string;
+      tool_input: unknown;
+      danger_level: string;
+      explanation: string;
+      status: 'pending' | 'approved' | 'denied';
+      suggested_prefix_rule?: string;
+      suggested_exact_rule?: string;
+      risk_flags?: string[];
+      subagent_id?: string;
+      subagent_name?: string;
+    }
   | {
       type: 'clarification';
       prompt_id: string;
@@ -176,8 +202,17 @@ export interface ChatEntry {
   blocks?: TurnBlock[];
   startTime?: number;
   endTime?: number;
+  /** Client timestamp stamped when a live user/steer message is sent (scopes entry animation). */
+  createdAt?: number;
   subagentIds?: string[];
   cacheHitRate?: number;
+  tokensPerSec?: number;
+  outputTokens?: number;
+  generationMs?: number;
+  /** Client epoch ms when the active streaming model call received its first output delta. */
+  streamStartedAt?: number;
+  /** Message ID of the active streaming model call (scopes live speed estimation). */
+  streamMessageId?: string;
   /** True when this user entry is a steering message (mid-run injection). */
   isSteer?: boolean;
   /** Steer message id (matches backend steer_id). */
@@ -208,6 +243,18 @@ export interface BtwEntry {
 
 
 
+export interface PromptHeader {
+  id: string;
+  session_id: string;
+  turn_index: number;
+  model: string;
+  status: string;
+  started_at: string | null;
+  ended_at: string | null;
+  created_at: string;
+  user_preview: string;
+}
+
 export interface ChatState {
   // ── Per-session state (maps keyed by sessionId) ──
   entries: Record<string, ChatEntry[]>;
@@ -227,9 +274,19 @@ export interface ChatState {
   activePlanTitle: Record<string, string | null>;
   steerQueue: Record<string, SteerMessage[]>;
   allPrompts: Record<string, FrontendPrompt[]>;
+  /** Lightweight headers for ALL persisted prompts (used by Overview without loading old messages). */
+  promptHeaders?: Record<string, PromptHeader[]>;
+  /** True when SQLite still has older prompts before `oldestTurnIndex[sid]`. */
+  hasMorePrompts?: Record<string, boolean>;
+  /** Keyset pagination cursor: lowest persisted `turn_index` loaded in `allPrompts[sid]`. */
+  oldestTurnIndex?: Record<string, number | null>;
+  /** True while an older page is being fetched from SQLite. */
+  loadingOlderPrompts?: Record<string, boolean>;
   visiblePromptsCount: Record<string, number>;
   isDirty: Record<string, boolean>;
   contentRevision: Record<string, number>;
+  /** Incremented ONLY on structural changes (turns/tools/approvals/subagents/lifecycle), never on text streaming deltas. */
+  structureRevision?: Record<string, number>;
   persistedRevision: Record<string, number>;
   _resumedFromBackend: Record<string, boolean>;
   _thinkBuffers: Record<string, Record<string, string>>;
@@ -287,6 +344,7 @@ export type RunEventType =
   | 'process_spawned' | 'process_killed'
   | 'todo_updated'
   | 'cache_info' | 'cache_summary'
+  | 'generation_metrics'
   | 'steer_queued'
   | 'steer_injected'
   | 'steer_cancelled'
@@ -327,6 +385,9 @@ export interface RunEventPayload {
   tool_input?: unknown;
   danger_level?: string;
   explanation?: string;
+  suggested_prefix_rule?: string;
+  suggested_exact_rule?: string;
+  risk_flags?: string[];
   title?: string;
   questions?: ClarificationQuestion[];
   answers?: ClarificationAnswers;
@@ -366,6 +427,12 @@ export interface RunEventPayload {
   total_miss_tokens?: number;
   turns_with_hits?: number;
   cumulative_hit_rate?: number;
+  // GenerationMetrics fields
+  output_tokens?: number;
+  duration_ms?: number;
+  tokens_per_sec?: number;
+  /** Internal marker for synthetic delta flushes coalesced from liveStreamStore. */
+  _isCoalescedFlush?: boolean;
 }
 
 export type RunState = 'created' | 'running' | 'awaiting_approval' | 'awaiting_input' | 'paused' | 'completed' | 'cancelled' | 'failed';

@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useSelector, useDispatch } from 'react-redux';
 import type { RootState } from '../../store';
@@ -14,6 +14,9 @@ export const SteerRow = memo(function SteerRow({ entry }: {
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
   const runId = useSelector((state: RootState) => state.chat.runId[activeSessionId ?? '']);
   const isPending = entry.steerStatus === 'pending';
+  const animateIn = useRef(
+    Boolean(entry.createdAt && Date.now() - entry.createdAt < 1500),
+  ).current;
 
   const handleCancel = async () => {
     if (!entry.steerId) return;
@@ -29,7 +32,7 @@ export const SteerRow = memo(function SteerRow({ entry }: {
   };
 
   return (
-    <div className="steer-row">
+    <div className={`steer-row${animateIn ? ' message-enter' : ''}`}>
       <div className="steer-row-content">
         <div className="steer-msg">{entry.text}</div>
         <div className="steer-meta">

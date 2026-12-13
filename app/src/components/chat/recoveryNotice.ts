@@ -1,5 +1,5 @@
 const REMOTE_RETRY_RE =
-  /Failed to connect to remote model \(([^)]+)\), retrying in (\d+)s \(attempt (\d+)\/(\d+)\)/i;
+  /Failed to connect to remote model \(([^)]+)\), retrying in (\d+(?:\.\d+)?)s \(attempt (\d+)\/(\d+)\)/i;
 
 /** Codes that all mean "can't reach the model right now — retrying". */
 export const CONNECTION_RETRY_CODES = new Set([
@@ -67,15 +67,39 @@ export function translateRecoveryMessage(
     return t(keys.generic);
   }
 
-  // Connection retries: calm line, with attempt/delay when the backend includes them.
+  // Connection / transient retries: show the specific real reason, attempt, and delay.
   if (isRemoteConnectionRetry(text, code)) {
     const detail = text.match(REMOTE_RETRY_RE);
     if (detail) {
-      return t('chat.recovery.unreachableRetry', {
+      const reasonRaw = detail[1].trim().toLowerCase();
+      const params = {
         seconds: detail[2],
         attempt: detail[3],
         total: detail[4],
-      });
+      };
+      if (reasonRaw.includes('rate limit') || reasonRaw.includes('429')) {
+        return t('chat.recovery.rateLimitRetry', params);
+      }
+      const serverStatusMatch = reasonRaw.match(/server error\s*(\d{3})/);
+      if (serverStatusMatch) {
+        return t('chat.recovery.serverErrorStatusRetry', {
+          ...params,
+          status: serverStatusMatch[1],
+        });
+      }
+      if (reasonRaw.includes('server error')) {
+        return t('chat.recovery.serverErrorRetry', params);
+      }
+      if (reasonRaw.includes('timeout')) {
+        return t('chat.recovery.timeoutRetry', params);
+      }
+      if (reasonRaw.includes('stream interrupted')) {
+        return t('chat.recovery.streamInterruptedRetry', params);
+      }
+      if (reasonRaw.includes('empty response')) {
+        return t('chat.recovery.emptyResponseRetry', params);
+      }
+      return t('chat.recovery.unreachableRetry', params);
     }
     return t('chat.recovery.unreachable');
   }
