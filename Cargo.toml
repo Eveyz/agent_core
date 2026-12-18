@@ -7,6 +7,9 @@ members = [
 ]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.0"
+
 [profile.dev]
 # Keep file:line backtraces while cutting debug info size and link times ~50%.
 debug = "line-tables-only"

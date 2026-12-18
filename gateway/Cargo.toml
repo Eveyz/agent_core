@@ -1,6 +1,6 @@
 [package]
 name = "agverse-gateway"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "HTTP gateway for hosting Agverse agents remotely (Cursor Cloud Agents API–inspired)"
 
