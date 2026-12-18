@@ -83,6 +83,13 @@ jobs:
           done
           exit $fail
 
+  docs-index:
+    name: Docs index up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/docs_index.py --check
+
   frontend:
     name: Frontend (tsc + vitest)
     runs-on: ubuntu-latest
