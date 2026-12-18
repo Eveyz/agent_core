@@ -247,10 +247,9 @@ pub fn handle_key(key: KeyEvent, state: &mut AppState) -> Result<()> {
             }
         }
         KeyCode::End => {
-            if key.modifiers.contains(KeyModifiers::ALT) {
-                state.scroll = 0;
-                state.paused = false;
-            } else if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.modifiers.contains(KeyModifiers::ALT)
+                || key.modifiers.contains(KeyModifiers::CONTROL)
+            {
                 state.scroll = 0;
                 state.paused = false;
             } else {

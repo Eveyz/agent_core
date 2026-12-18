@@ -30,7 +30,7 @@ jobs:
     name: Clippy (per-crate ratchet)
     # Ratchet state: agverse-gateway is at zero warnings and locked via
     # [lints.rust] warnings = "deny" in its Cargo.toml (package-scoped, so
-    # path dependencies are unaffected). agent_core (57) and agent-cli (7)
+    # path dependencies are unaffected). agent_core (41) and agent-cli (5)
     # carry design-level backlog (complex types, too-many-arguments,
     # from_str naming) and stay advisory until each reaches zero, then it
     # gets the same [lints] table. NOTE: a blanket `-D warnings` flag does

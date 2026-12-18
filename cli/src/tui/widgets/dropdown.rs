@@ -52,9 +52,7 @@ impl<'a> Widget for Dropdown<'a> {
         let max_h = inner.height as usize;
         let max_w = inner.width as usize;
         let total = options.len();
-        let scroll_offset = if total <= max_h {
-            0
-        } else if sel < max_h / 2 {
+        let scroll_offset = if total <= max_h || sel < max_h / 2 {
             0
         } else if sel + max_h / 2 >= total {
             total.saturating_sub(max_h)
