@@ -462,9 +462,7 @@ pub fn classify_artifact_kind(path: &std::path::Path) -> &'static str {
         .as_str()
     {
         "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => "media",
-        "md" | "markdown" | "txt" | "html" | "pdf" | "docx" | "pptx" | "csv" | "json" => {
-            "document"
-        }
+        "md" | "markdown" | "txt" | "html" | "pdf" | "docx" | "pptx" | "csv" | "json" => "document",
         _ => "file",
     }
 }
@@ -506,9 +504,10 @@ pub fn is_trackable_session_artifact(
     if resolved.starts_with(&session_root) {
         return true;
     }
-    if let (Ok(canon_res), Ok(canon_root)) =
-        (std::fs::canonicalize(resolved), std::fs::canonicalize(&session_root))
-        && canon_res.starts_with(&canon_root)
+    if let (Ok(canon_res), Ok(canon_root)) = (
+        std::fs::canonicalize(resolved),
+        std::fs::canonicalize(&session_root),
+    ) && canon_res.starts_with(&canon_root)
     {
         return true;
     }
@@ -544,13 +543,7 @@ impl SessionMeta {
         let short_id: String = self.id.chars().take(8).collect();
         format!(
             "{}{}{} | {} msgs | {} | {} | {}",
-            archived,
-            sub,
-            short_id,
-            self.message_count,
-            time,
-            self.title,
-            self.cwd
+            archived, sub, short_id, self.message_count, time, self.title, self.cwd
         )
     }
 }
@@ -641,8 +634,7 @@ pub fn row_to_meta(row: &rusqlite::Row) -> rusqlite::Result<SessionMeta> {
     let stype: String = row.get(12)?;
     let pinned_goal: String = row.get(16)?;
     let active_skills_str: String = row.get(20)?;
-    let active_skills: Vec<String> =
-        serde_json::from_str(&active_skills_str).unwrap_or_default();
+    let active_skills: Vec<String> = serde_json::from_str(&active_skills_str).unwrap_or_default();
     Ok(SessionMeta {
         id: row.get(0)?,
         title: row.get(1)?,
@@ -712,15 +704,15 @@ impl HotSessionCache {
     }
 
     fn put(&mut self, session_id: String, mut entry: HotSessionEntry) {
-        if self.entries.len() >= MAX_HOT_SESSIONS && !self.entries.contains_key(&session_id) {
-            if let Some(oldest) = self
+        if self.entries.len() >= MAX_HOT_SESSIONS
+            && !self.entries.contains_key(&session_id)
+            && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        {
+            self.entries.remove(&oldest);
         }
         self.tick = self.tick.wrapping_add(1);
         entry.last_used = self.tick;
@@ -774,16 +766,15 @@ impl SessionPrefixCache {
     }
 
     fn put(&mut self, session_id: String, mut entry: CachedSessionPrefix) {
-        if self.entries.len() >= MAX_CACHED_SESSION_PREFIXES && !self.entries.contains_key(&session_id)
-        {
-            if let Some(oldest) = self
+        if self.entries.len() >= MAX_CACHED_SESSION_PREFIXES
+            && !self.entries.contains_key(&session_id)
+            && let Some(oldest) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.last_used)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
+        {
+            self.entries.remove(&oldest);
         }
         self.tick = self.tick.wrapping_add(1);
         entry.last_used = self.tick;
@@ -1571,9 +1562,7 @@ impl SessionManager {
     ) -> Result<Option<crate::context::ContextUsageSnapshot>> {
         let db = self.storage.read_conn();
         let raw: Option<String> = db
-            .prepare_cached(
-                "SELECT COALESCE(usage_snapshot_json, '') FROM sessions WHERE id = ?1",
-            )?
+            .prepare_cached("SELECT COALESCE(usage_snapshot_json, '') FROM sessions WHERE id = ?1")?
             .query_row(rusqlite::params![session_id], |row| row.get(0))
             .optional()?;
         let Some(json) = raw.filter(|s| !s.trim().is_empty()) else {
@@ -1840,12 +1829,7 @@ impl SessionManager {
                 let child_run_id = uuid::Uuid::new_v4().to_string();
                 let title = format!("Subagent: {subagent_id}");
                 ins_session.execute(rusqlite::params![
-                    session_id,
-                    title,
-                    now,
-                    cwd,
-                    parent,
-                    project_id
+                    session_id, title, now, cwd, parent, project_id
                 ])?;
                 ins_prompt.execute(rusqlite::params![prompt_id, session_id, now])?;
                 ins_lineage.execute(rusqlite::params![
@@ -2125,13 +2109,13 @@ impl SessionManager {
             let prompt_id = if prompt_idx == last_prompt_idx {
                 if let Some(bound) = binding_prompt_id {
                     // Canonical lifecycle id wins over turn_index guessing.
-                    if let Some((existing, _)) = existing_prompt {
-                        if existing != bound {
-                            tx.execute(
-                                "DELETE FROM prompts WHERE id = ?1",
-                                rusqlite::params![existing],
-                            )?;
-                        }
+                    if let Some((existing, _)) = existing_prompt
+                        && existing != bound
+                    {
+                        tx.execute(
+                            "DELETE FROM prompts WHERE id = ?1",
+                            rusqlite::params![existing],
+                        )?;
                     }
                     let bound_exists: bool = tx
                         .prepare_cached("SELECT 1 FROM prompts WHERE id = ?1")?
@@ -2207,24 +2191,24 @@ impl SessionManager {
         let data_version: i64 = tx
             .query_row("PRAGMA data_version", [], |row| row.get(0))
             .unwrap_or(0);
-        let (db_count, db_max_idx, db_max_row_id, db_min_row_id): (usize, i64, i64, i64) =
-            if exists {
-                tx.prepare_cached(
-                    "SELECT COUNT(*), COALESCE(MAX(msg_index), -1), \
+        let (db_count, db_max_idx, db_max_row_id, db_min_row_id): (usize, i64, i64, i64) = if exists
+        {
+            tx.prepare_cached(
+                "SELECT COUNT(*), COALESCE(MAX(msg_index), -1), \
                             COALESCE(MAX(id), 0), COALESCE(MIN(id), 0) \
                      FROM session_messages WHERE session_id = ?1",
-                )?
-                .query_row(rusqlite::params![id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)? as usize,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                    ))
-                })?
-            } else {
-                (0, -1, 0, 0)
-            };
+            )?
+            .query_row(rusqlite::params![id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as usize,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            })?
+        } else {
+            (0, -1, 0, 0)
+        };
 
         let mut cached_prefix_rows: Vec<CachedSessionRow> = Vec::new();
         let mut cached_hasher: Option<IncrementalTranscriptHasher> = None;
@@ -2248,7 +2232,8 @@ impl SessionManager {
                     }
                     let item = &messages[diff];
                     if cached_row.same_live_arc(item.arc_ptr())
-                        || cached_row.digest == compute_row_digest_from_msg(prompt_id, item.as_message())
+                        || cached_row.digest
+                            == compute_row_digest_from_msg(prompt_id, item.as_message())
                     {
                         diff += 1;
                     } else {
@@ -2610,7 +2595,7 @@ impl SessionManager {
         };
 
         let mut stmt = db.prepare_cached(&sql)?;
-        let rows = stmt.query_map([], |row| row_to_meta(row))?;
+        let rows = stmt.query_map([], row_to_meta)?;
 
         let mut sessions = Vec::new();
         for row in rows {
@@ -2648,7 +2633,7 @@ impl SessionManager {
         let sql = format!("{META_SELECT} WHERE id = ?1");
         let mut stmt = db.prepare_cached(&sql)?;
 
-        let mut rows = stmt.query_map(rusqlite::params![session_id], |row| row_to_meta(row))?;
+        let mut rows = stmt.query_map(rusqlite::params![session_id], row_to_meta)?;
 
         match rows.next() {
             Some(Ok(meta)) => Ok(Some(meta)),
@@ -3040,10 +3025,7 @@ impl SessionManager {
     /// - Automatically falls back to prompt-aware [`resume`] when any prompt
     ///   has `status != 'completed'` so interrupted-tail sanitization matches
     ///   [`resume`] 100%.
-    pub fn resume_messages_arc(
-        &self,
-        session_id: &str,
-    ) -> Result<Option<LoadedSessionTranscript>> {
+    pub fn resume_messages_arc(&self, session_id: &str) -> Result<Option<LoadedSessionTranscript>> {
         self.commit_snapshot(session_id)?;
         let meta = match self.get_meta(session_id)? {
             Some(m) => m,
@@ -3923,7 +3905,8 @@ impl SessionManager {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             {
                 let mut stmt = tx.prepare("SELECT id FROM recall_memory WHERE session_id = ?1")?;
-                let rows = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))?;
+                let rows =
+                    stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))?;
                 for id in rows.flatten() {
                     evicted_recall_ids.push(id);
                 }
@@ -4054,10 +4037,10 @@ impl SessionManager {
             }
         }
         let session_dir = crate::paths::session_dir(session_id);
-        if session_dir.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&session_dir) {
-                tracing::warn!(path = %session_dir.display(), error = %e, "Failed to delete session directory");
-            }
+        if session_dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&session_dir)
+        {
+            tracing::warn!(path = %session_dir.display(), error = %e, "Failed to delete session directory");
         }
 
         Ok((changed > 0, evicted_recall_ids))
@@ -4114,7 +4097,12 @@ impl SessionManager {
         let workspace = std::path::PathBuf::from(&meta.cwd);
         let meta_dir = crate::paths::session_worktree_meta_dir(session_id);
         let base_override = (!meta.base_commit.is_empty()).then_some(meta.base_commit.as_str());
-        crate::workspace_isolation::list_workspace_changes(kind, &workspace, &meta_dir, base_override)
+        crate::workspace_isolation::list_workspace_changes(
+            kind,
+            &workspace,
+            &meta_dir,
+            base_override,
+        )
     }
 
     /// Apply changes from an isolated session workspace back onto its source
@@ -4129,7 +4117,9 @@ impl SessionManager {
         if crate::workspace_isolation::SessionWorkspaceMode::parse(&meta.workspace_mode)
             != crate::workspace_isolation::SessionWorkspaceMode::Isolated
         {
-            anyhow::bail!("session is running directly in the project directory; nothing to apply back");
+            anyhow::bail!(
+                "session is running directly in the project directory; nothing to apply back"
+            );
         }
         let source_root = if !meta.source_project_path.is_empty() {
             meta.source_project_path.clone()
@@ -4270,7 +4260,13 @@ impl SessionManager {
         // Discover files under `~/.agverse/sessions/<sid>/artifacts/` (handles shell/python outputs).
         let artifacts_dir = crate::paths::session_artifacts_dir(session_id);
         if artifacts_dir.is_dir() {
-            scan_session_artifacts_dir(session_id, &artifacts_dir, &artifacts_dir, &mut by_path, 200);
+            scan_session_artifacts_dir(
+                session_id,
+                &artifacts_dir,
+                &artifacts_dir,
+                &mut by_path,
+                200,
+            );
         }
 
         // Backward compatibility: discover legacy planning artifacts in `sessions/<sid>/<pid>/`.
@@ -5892,10 +5888,14 @@ mod tests {
             url: None,
         }]);
 
-        let msgs = vec![
+        let msgs = [
             user,
             asst,
-            Message::tool("call_1".into(), "fn main() {}".into(), Some("read_file".into())),
+            Message::tool(
+                "call_1".into(),
+                "fn main() {}".into(),
+                Some("read_file".into()),
+            ),
             Message::assistant("all good"),
         ];
 
@@ -6036,8 +6036,16 @@ mod tests {
 
         let artifacts = mgr.list_artifacts(&sid).unwrap();
         assert_eq!(artifacts.len(), 2);
-        assert!(artifacts.iter().any(|a| a.name == "plan.md" && a.kind == "plan"));
-        assert!(artifacts.iter().any(|a| a.name == "summary.csv" && a.kind == "document"));
+        assert!(
+            artifacts
+                .iter()
+                .any(|a| a.name == "plan.md" && a.kind == "plan")
+        );
+        assert!(
+            artifacts
+                .iter()
+                .any(|a| a.name == "summary.csv" && a.kind == "document")
+        );
 
         // 3. Path resolution resolves both bare planning artifacts and session-relative files.
         assert_eq!(
@@ -6283,10 +6291,17 @@ mod tests {
             .unwrap();
 
         let rescued = mgr.resume(&sid).unwrap().unwrap();
-        assert_eq!(rescued.messages.len(), 4, "orphan messages must not be dropped");
+        assert_eq!(
+            rescued.messages.len(),
+            4,
+            "orphan messages must not be dropped"
+        );
         assert_eq!(rescued.prompts.len(), 2);
         assert_eq!(rescued.prompts[1].id, orphan_pid);
-        assert_eq!(rescued.prompts[1].messages[0].content.as_deref(), Some("p1"));
+        assert_eq!(
+            rescued.prompts[1].messages[0].content.as_deref(),
+            Some("p1")
+        );
     }
 
     #[test]
@@ -6354,7 +6369,11 @@ mod tests {
             .unwrap();
         assert!(page2.has_more);
         assert_eq!(
-            page2.prompts.iter().map(|p| p.turn_index).collect::<Vec<_>>(),
+            page2
+                .prompts
+                .iter()
+                .map(|p| p.turn_index)
+                .collect::<Vec<_>>(),
             vec![2, 3, 4]
         );
         assert!(page2.prompt_headers.is_empty());
@@ -6366,7 +6385,11 @@ mod tests {
             .unwrap();
         assert!(!page3.has_more);
         assert_eq!(
-            page3.prompts.iter().map(|p| p.turn_index).collect::<Vec<_>>(),
+            page3
+                .prompts
+                .iter()
+                .map(|p| p.turn_index)
+                .collect::<Vec<_>>(),
             vec![0, 1]
         );
     }
@@ -6394,7 +6417,10 @@ mod tests {
         snap.conversation_tokens = 2_100;
         mgr.save_usage_snapshot(&sid, &snap).unwrap();
 
-        let loaded = mgr.load_usage_snapshot(&sid).unwrap().expect("cached usage");
+        let loaded = mgr
+            .load_usage_snapshot(&sid)
+            .unwrap()
+            .expect("cached usage");
         assert_eq!(loaded.used_tokens, 4_321);
         assert_eq!(loaded.conversation_tokens, 2_100);
 
@@ -6506,7 +6532,12 @@ mod tests {
     fn delete_session_with_agverse_owned_reflection_fact_does_not_deadlock() {
         let (mgr, dir) = make_manager();
         let sid = mgr
-            .save(None, &[Message::user("remember my rust preference")], "/tmp", "mock")
+            .save(
+                None,
+                &[Message::user("remember my rust preference")],
+                "/tmp",
+                "mock",
+            )
             .unwrap();
         let agverse_md = dir.path().join("agverse.md");
         std::fs::write(
@@ -6555,6 +6586,9 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(pending_ops, 0, "journal row must be cleaned up by agverse_edit.finish()");
+        assert_eq!(
+            pending_ops, 0,
+            "journal row must be cleaned up by agverse_edit.finish()"
+        );
     }
 }

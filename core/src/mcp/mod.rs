@@ -54,19 +54,11 @@ pub enum McpTransport {
 
 // ── Config ───────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct McpConfig {
     /// List of MCP servers to connect to.
     #[serde(default)]
     pub servers: Vec<McpServerConfig>,
-}
-
-impl Default for McpConfig {
-    fn default() -> Self {
-        Self {
-            servers: Vec::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,13 +314,9 @@ impl McpClientManager {
                 conn = fresh;
             } else {
                 // Reconnect outside the global lock so healthy servers stay responsive.
-                let fresh = Arc::new(
-                    Self::connect_with_backoff(&conn.config)
-                        .await
-                        .map_err(|e| {
-                            anyhow::anyhow!("MCP server '{}' reconnect failed: {}", server, e)
-                        })?,
-                );
+                let fresh = Arc::new(Self::connect_with_backoff(&conn.config).await.map_err(
+                    |e| anyhow::anyhow!("MCP server '{}' reconnect failed: {}", server, e),
+                )?);
                 let mut mgr = manager.lock().await;
                 if let Some(existing) = mgr.connections.get(server)
                     && !Arc::ptr_eq(existing, &conn)
@@ -551,22 +539,19 @@ pub(crate) fn strip_internal_tool_args(args: Value) -> Value {
 /// model often gets wrong (e.g. `resolve_names` queries as bare strings).
 pub(crate) fn normalize_mcp_tool_args(tool_name: &str, args: Value) -> Value {
     let mut args = strip_internal_tool_args(args);
-    if tool_name == "resolve_names" || tool_name.ends_with("__resolve_names") {
-        if let Some(obj) = args.as_object_mut() {
-            if let Some(queries) = obj.get_mut("queries") {
-                *queries = normalize_resolve_names_queries(queries.take());
-            }
-        }
+    if (tool_name == "resolve_names" || tool_name.ends_with("__resolve_names"))
+        && let Some(obj) = args.as_object_mut()
+        && let Some(queries) = obj.get_mut("queries")
+    {
+        *queries = normalize_resolve_names_queries(queries.take());
     }
     // Grounding Lite SearchTextRequest uses camelCase `textQuery`.
-    if tool_name == "search_places" || tool_name.ends_with("__search_places") {
-        if let Some(obj) = args.as_object_mut() {
-            if !obj.contains_key("textQuery") {
-                if let Some(Value::String(q)) = obj.remove("text_query") {
-                    obj.insert("textQuery".to_string(), Value::String(q));
-                }
-            }
-        }
+    if (tool_name == "search_places" || tool_name.ends_with("__search_places"))
+        && let Some(obj) = args.as_object_mut()
+        && !obj.contains_key("textQuery")
+        && let Some(Value::String(q)) = obj.remove("text_query")
+    {
+        obj.insert("textQuery".to_string(), Value::String(q));
     }
     args
 }
@@ -820,10 +805,30 @@ mod tests {
         let shared = Arc::new(tokio::sync::Mutex::new(mgr));
         let t0 = std::time::Instant::now();
         let (r1, r2, r3, r4) = tokio::join!(
-            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
-            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
-            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
-            McpClientManager::call_tool_concurrent(&shared, "mock-http", "slow_echo", serde_json::json!({})),
+            McpClientManager::call_tool_concurrent(
+                &shared,
+                "mock-http",
+                "slow_echo",
+                serde_json::json!({})
+            ),
+            McpClientManager::call_tool_concurrent(
+                &shared,
+                "mock-http",
+                "slow_echo",
+                serde_json::json!({})
+            ),
+            McpClientManager::call_tool_concurrent(
+                &shared,
+                "mock-http",
+                "slow_echo",
+                serde_json::json!({})
+            ),
+            McpClientManager::call_tool_concurrent(
+                &shared,
+                "mock-http",
+                "slow_echo",
+                serde_json::json!({})
+            ),
         );
         let elapsed = t0.elapsed();
         assert_eq!(r1.unwrap(), "ok");

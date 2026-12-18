@@ -185,7 +185,7 @@ impl SupervisedChild {
             }
             res
         } else {
-            Err(io::Error::new(io::ErrorKind::Other, "child already taken"))
+            Err(io::Error::other("child already taken"))
         }
     }
 }
@@ -398,8 +398,10 @@ impl ProcessSupervisor {
 
         tracing::debug!(child_id = %child_id, pid = ?pid, pgid = ?pgid, label = %label, "spawned supervised process");
 
-        self.children
-            .insert(child_id.clone(), SupervisedChild::from_child(child, pgid, label));
+        self.children.insert(
+            child_id.clone(),
+            SupervisedChild::from_child(child, pgid, label),
+        );
         child_id
     }
 
@@ -427,10 +429,10 @@ impl ProcessSupervisor {
 
             let ids: Vec<String> = self.children.keys().cloned().collect();
             for id in ids {
-                if let Some(mut sc) = self.children.remove(&id) {
-                    if let Err(e) = self.kill_child(&mut sc, "kill_all") {
-                        tracing::warn!(child_id = %id, error = %e, "failed to kill child");
-                    }
+                if let Some(mut sc) = self.children.remove(&id)
+                    && let Err(e) = self.kill_child(&mut sc, "kill_all")
+                {
+                    tracing::warn!(child_id = %id, error = %e, "failed to kill child");
                 }
             }
         }
@@ -584,24 +586,20 @@ impl ProcessSupervisor {
             }
         }
 
-        if needs_async_reap
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
+        if needs_async_reap && let Ok(handle) = tokio::runtime::Handle::try_current() {
             let child_arc = sc.child.clone();
             let exit_tx = sc.exit_tx.clone();
             handle.spawn(async move {
                 let mut guard = child_arc.lock().await;
                 if let Some(ref mut child) = *guard {
                     let _ = child.start_kill();
-                    let code = match tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        child.wait(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(status)) => status.code().unwrap_or(-1),
-                        _ => -1,
-                    };
+                    let code =
+                        match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+                            .await
+                        {
+                            Ok(Ok(status)) => status.code().unwrap_or(-1),
+                            _ => -1,
+                        };
                     *guard = None;
                     let _ = exit_tx.send(Some(code));
                 }
@@ -798,6 +796,9 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(b_dead, "child_b grandchild {pid_b} should be killed by parent cascade");
+        assert!(
+            b_dead,
+            "child_b grandchild {pid_b} should be killed by parent cascade"
+        );
     }
 }

@@ -89,10 +89,10 @@ impl Drop for WorkspaceLease {
         // only active waiters + the map entry itself.
         self.guard.take();
         let mut locks = self.locks.lock();
-        if let Some(entry) = locks.get(&self.cwd) {
-            if Arc::strong_count(entry) == 1 {
-                locks.remove(&self.cwd);
-            }
+        if let Some(entry) = locks.get(&self.cwd)
+            && Arc::strong_count(entry) == 1
+        {
+            locks.remove(&self.cwd);
         }
     }
 }

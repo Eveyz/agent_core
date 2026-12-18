@@ -226,20 +226,19 @@ impl AgentMemoryStore {
 
         let mut candidates: Vec<i64> = Vec::new();
 
-        if let Some(ref fts) = fts_query {
-            if let Ok(mut stmt) = db.prepare_cached(
+        if let Some(ref fts) = fts_query
+            && let Ok(mut stmt) = db.prepare_cached(
                 "SELECT am.rowid FROM agent_memory_fts fts \
                  JOIN agent_memory am ON am.rowid = fts.rowid \
                  WHERE fts.agent_memory_fts MATCH ?1 AND am.memory_key = ?2 \
                  LIMIT 50",
-            ) {
-                if let Ok(rows) = stmt.query_map(rusqlite::params![fts, memory_key], |row| {
-                    row.get::<_, i64>(0)
-                }) {
-                    for row in rows.flatten() {
-                        candidates.push(row);
-                    }
-                }
+            )
+            && let Ok(rows) = stmt.query_map(rusqlite::params![fts, memory_key], |row| {
+                row.get::<_, i64>(0)
+            })
+        {
+            for row in rows.flatten() {
+                candidates.push(row);
             }
         }
 
@@ -247,14 +246,12 @@ impl AgentMemoryStore {
         if let Ok(mut stmt) = db.prepare_cached(
             "SELECT rowid FROM agent_memory WHERE memory_key = ?1 \
              ORDER BY created_at DESC LIMIT 100",
-        ) {
-            if let Ok(rows) =
-                stmt.query_map(rusqlite::params![memory_key], |row| row.get::<_, i64>(0))
-            {
-                for row in rows.flatten() {
-                    if !candidates.contains(&row) {
-                        candidates.push(row);
-                    }
+        ) && let Ok(rows) =
+            stmt.query_map(rusqlite::params![memory_key], |row| row.get::<_, i64>(0))
+        {
+            for row in rows.flatten() {
+                if !candidates.contains(&row) {
+                    candidates.push(row);
                 }
             }
         }
@@ -394,7 +391,10 @@ impl AgentMemoryStore {
     pub fn delete(&self, id: &str) -> Result<bool> {
         let db = self.storage.conn();
         let deleted = db
-            .execute("DELETE FROM agent_memory WHERE id = ?1", rusqlite::params![id])
+            .execute(
+                "DELETE FROM agent_memory WHERE id = ?1",
+                rusqlite::params![id],
+            )
             .context("failed to delete agent memory record")?;
         Ok(deleted > 0)
     }
@@ -466,32 +466,29 @@ fn build_fts_query(text: &str) -> Option<String> {
 fn collect_candidates(db: &rusqlite::Connection, memory_key: &str, query_text: &str) -> Vec<i64> {
     let mut candidates: Vec<i64> = Vec::new();
 
-    if let Some(fts_query) = build_fts_query(query_text) {
-        if let Ok(mut stmt) = db.prepare(
+    if let Some(fts_query) = build_fts_query(query_text)
+        && let Ok(mut stmt) = db.prepare(
             "SELECT am.rowid FROM agent_memory_fts fts \
              JOIN agent_memory am ON am.rowid = fts.rowid \
              WHERE fts.agent_memory_fts MATCH ?1 AND am.memory_key = ?2 LIMIT 50",
-        ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![fts_query, memory_key], |row| {
-                row.get::<_, i64>(0)
-            }) {
-                for row in rows.flatten() {
-                    candidates.push(row);
-                }
-            }
+        )
+        && let Ok(rows) = stmt.query_map(rusqlite::params![fts_query, memory_key], |row| {
+            row.get::<_, i64>(0)
+        })
+    {
+        for row in rows.flatten() {
+            candidates.push(row);
         }
     }
 
     if let Ok(mut stmt) = db.prepare(
         "SELECT rowid FROM agent_memory WHERE memory_key = ?1 \
          ORDER BY created_at DESC LIMIT 100",
-    ) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params![memory_key], |row| row.get::<_, i64>(0))
-        {
-            for row in rows.flatten() {
-                if !candidates.contains(&row) {
-                    candidates.push(row);
-                }
+    ) && let Ok(rows) = stmt.query_map(rusqlite::params![memory_key], |row| row.get::<_, i64>(0))
+    {
+        for row in rows.flatten() {
+            if !candidates.contains(&row) {
+                candidates.push(row);
             }
         }
     }

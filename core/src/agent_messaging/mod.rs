@@ -885,7 +885,7 @@ impl AgentMessaging {
                 params![reason, now, task.id],
             )?;
             append_task_event(
-                &tx,
+                tx,
                 task,
                 "task_cancelled",
                 &serde_json::json!({ "error": reason, "swarm_cancelled": true }),

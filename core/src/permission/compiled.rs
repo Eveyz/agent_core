@@ -107,7 +107,9 @@ impl CompiledPattern {
             let mut deduped: Vec<Box<str>> = Vec::with_capacity(cmds.len());
             for raw in cmds {
                 let trimmed = raw.trim();
-                if !trimmed.is_empty() && !deduped.iter().any(|existing| existing.as_ref() == trimmed) {
+                if !trimmed.is_empty()
+                    && !deduped.iter().any(|existing| existing.as_ref() == trimmed)
+                {
                     deduped.push(trimmed.into());
                 }
             }
@@ -162,19 +164,18 @@ impl CompiledPattern {
         if self.commands.is_some() && !command.is_some_and(|v| self.matches_command(v)) {
             return false;
         }
-        if let Some(ref allowed_paths) = self.paths {
-            if paths.is_empty()
+        if let Some(ref allowed_paths) = self.paths
+            && (paths.is_empty()
                 || !paths
                     .iter()
-                    .all(|p| allowed_paths.iter().any(|fp| fp.matches(p)))
-            {
-                return false;
-            }
+                    .all(|p| allowed_paths.iter().any(|fp| fp.matches(p))))
+        {
+            return false;
         }
-        if let Some(ref allowed_hosts) = self.hosts {
-            if !host.is_some_and(|h| allowed_hosts.iter().any(|fp| fp.matches(h))) {
-                return false;
-            }
+        if let Some(ref allowed_hosts) = self.hosts
+            && !host.is_some_and(|h| allowed_hosts.iter().any(|fp| fp.matches(h)))
+        {
+            return false;
         }
         if self.max_danger.is_some_and(|max| danger > max) {
             return false;

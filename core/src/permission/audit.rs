@@ -390,9 +390,33 @@ mod tests {
         let log_path = dir.path().join("audit.jsonl");
         let log = AuditLog::new(log_path.to_str().unwrap(), 100).unwrap();
 
-        log.record("read_file", "{}", &ApprovalLevel::Allow, &RuleSource::Builtin, "", DangerLevel::ReadOnly, None);
-        log.record("shell", "{}", &ApprovalLevel::Deny, &RuleSource::Builtin, "", DangerLevel::System, None);
-        log.record("write_file", "{}", &ApprovalLevel::Ask, &RuleSource::Builtin, "", DangerLevel::ReadWrite, None);
+        log.record(
+            "read_file",
+            "{}",
+            &ApprovalLevel::Allow,
+            &RuleSource::Builtin,
+            "",
+            DangerLevel::ReadOnly,
+            None,
+        );
+        log.record(
+            "shell",
+            "{}",
+            &ApprovalLevel::Deny,
+            &RuleSource::Builtin,
+            "",
+            DangerLevel::System,
+            None,
+        );
+        log.record(
+            "write_file",
+            "{}",
+            &ApprovalLevel::Ask,
+            &RuleSource::Builtin,
+            "",
+            DangerLevel::ReadWrite,
+            None,
+        );
 
         let stats = log.stats().unwrap();
         assert_eq!(stats.total, 3);
@@ -422,8 +446,17 @@ mod tests {
         log.flush();
 
         assert!(backup_path.exists());
-        assert_eq!(std::fs::read_to_string(&backup_path).unwrap().lines().count(), 5);
-        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&backup_path)
+                .unwrap()
+                .lines()
+                .count(),
+            5
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap().lines().count(),
+            2
+        );
 
         let entries = log.read_all().unwrap();
         assert_eq!(entries.len(), 5);
@@ -478,7 +511,10 @@ mod tests {
             );
         }
         reopened.flush();
-        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 5);
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap().lines().count(),
+            5
+        );
         reopened.record(
             "shell",
             r#"{"i":15}"#,
@@ -489,7 +525,10 @@ mod tests {
             None,
         );
         reopened.flush();
-        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap().lines().count(),
+            1
+        );
         let entries = reopened.read_all().unwrap();
         let inputs: Vec<&str> = entries.iter().map(|e| e.tool_input.as_str()).collect();
         assert_eq!(

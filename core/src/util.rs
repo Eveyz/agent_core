@@ -23,14 +23,14 @@ pub fn utf8_prefix(s: &str, max_bytes: usize) -> &str {
 /// directory. Falls back to the original path if HOME/USERPROFILE is
 /// unavailable.
 pub fn expand_tilde(path: &str) -> String {
-    if path.starts_with('~') {
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            if path == "~" {
-                return home;
-            }
-            if path.starts_with("~/") {
-                return format!("{}/{}", home, &path[2..]);
-            }
+    if path.starts_with('~')
+        && let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+    {
+        if path == "~" {
+            return home;
+        }
+        if path.starts_with("~/") {
+            return format!("{}/{}", home, &path[2..]);
         }
     }
     path.to_string()

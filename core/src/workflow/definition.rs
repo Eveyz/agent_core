@@ -104,19 +104,15 @@ fn default_data_mapping() -> serde_json::Value {
 /// The trust posture of a workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum TrustMode {
     /// Inherit the global / per-agent permission config.
+    #[default]
     Inherit,
     /// Trust mode: all tools auto-allowed (workflow-level Yolo).
     Trusted,
     /// Read-only mode: only ReadOnly-level tools allowed.
     Readonly,
-}
-
-impl Default for TrustMode {
-    fn default() -> Self {
-        Self::Inherit
-    }
 }
 
 impl TrustMode {
@@ -140,19 +136,15 @@ impl TrustMode {
 /// What to do when a node fails.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum OnNodeFailure {
     /// Abort the entire workflow (default).
+    #[default]
     Abort,
     /// Continue with downstream nodes (failed node output = null).
     Continue,
     /// Skip the failed node's downstream branch only.
     Skip,
-}
-
-impl Default for OnNodeFailure {
-    fn default() -> Self {
-        Self::Abort
-    }
 }
 
 impl OnNodeFailure {

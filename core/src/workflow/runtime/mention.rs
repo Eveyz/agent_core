@@ -100,13 +100,14 @@ impl MentionWorkflowCompiler {
             used_agents.insert(task.agent_id.clone());
             let agent = agent_registry::get(&self.storage, &task.agent_id)
                 .with_context(|| format!("resolve mentioned agent '{}'", task.agent_id))?;
-            if let Some(mention) = mention_by_agent.get(task.agent_id.as_str()) {
-                if !mention.revision_id.is_empty() && mention.revision_id != agent.updated_at {
-                    bail!(
-                        "mentioned agent '{}' changed after it was selected; select it again",
-                        task.agent_id
-                    );
-                }
+            if let Some(mention) = mention_by_agent.get(task.agent_id.as_str())
+                && !mention.revision_id.is_empty()
+                && mention.revision_id != agent.updated_at
+            {
+                bail!(
+                    "mentioned agent '{}' changed after it was selected; select it again",
+                    task.agent_id
+                );
             }
             let agent_permission =
                 agent_registry::build_permission_config(&agent, caller_permission);

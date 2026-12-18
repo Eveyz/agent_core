@@ -36,21 +36,12 @@ use super::workspace_lease::{WorkspaceAccess, WorkspaceLeaseManager, access_for_
 
 /// Handle returned by [`ChannelEventSink::begin_turn`] that stays alive for the
 /// duration of one speaker turn (forwarding stream events and routing approvals).
+#[derive(Default)]
 pub struct TurnEventRegistration {
     pub event_tx: Option<EventSender>,
     pub approval_resolver: Option<ApprovalResolver>,
     /// RAII cleanup token dropped when the speaker turn finishes.
     pub _guard: Option<Box<dyn std::any::Any + Send>>,
-}
-
-impl Default for TurnEventRegistration {
-    fn default() -> Self {
-        Self {
-            event_tx: None,
-            approval_resolver: None,
-            _guard: None,
-        }
-    }
 }
 
 /// Surface-agnostic hook for streaming events, approvals, and run lifecycle
@@ -308,11 +299,9 @@ impl ChannelDriver {
         // Event-driven workspace lease acquisition (zero polling!).
         let was_contended = self.workspace_leases.is_contended(&workspace_dir, access);
         if was_contended {
-            let _ = room.store().set_run_status(
-                run_id,
-                super::ChannelRunStatus::WaitingWorkspace,
-                "",
-            );
+            let _ =
+                room.store()
+                    .set_run_status(run_id, super::ChannelRunStatus::WaitingWorkspace, "");
             self.sink.on_run_updated(channel_id, run_id);
         }
         let lease = match self
@@ -322,9 +311,9 @@ impl ChannelDriver {
         {
             Ok(lease) => {
                 if was_contended {
-                    let _ = room
-                        .store()
-                        .set_run_status(run_id, super::ChannelRunStatus::Running, "");
+                    let _ =
+                        room.store()
+                            .set_run_status(run_id, super::ChannelRunStatus::Running, "");
                     self.sink.on_run_updated(channel_id, run_id);
                 }
                 lease
@@ -381,10 +370,7 @@ impl ChannelDriver {
         // Dynamic per-turn state (round progress + room board + rolling summary +
         // recalled memory + artifacts + user interjections) goes in trailing user input.
         let round_brief = dynamic_round_brief(prior);
-        let trailing_context = match (
-            projected.trailing_turn_context.trim(),
-            round_brief.trim(),
-        ) {
+        let trailing_context = match (projected.trailing_turn_context.trim(), round_brief.trim()) {
             ("", "") => None,
             (a, "") => Some(a.to_string()),
             ("", b) => Some(b.to_string()),

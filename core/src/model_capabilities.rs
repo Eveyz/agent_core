@@ -388,9 +388,10 @@ fn exact_match(id: &str) -> Option<ModelCapabilities> {
             claude_200k()
         }
         "claude-3-opus" | "claude-3-opus-20240229" => claude_200k(),
-        "claude-sonnet-4" | "claude-sonnet-4-20250514" | "claude-sonnet-4-5" | "claude-sonnet-4-6" => {
-            claude_200k()
-        }
+        "claude-sonnet-4"
+        | "claude-sonnet-4-20250514"
+        | "claude-sonnet-4-5"
+        | "claude-sonnet-4-6" => claude_200k(),
         "claude-opus-4" | "claude-opus-4-20250514" | "claude-opus-4-5" | "claude-opus-4-6" => {
             claude_200k()
         }
@@ -876,7 +877,8 @@ fn family_match(id: &str) -> Option<ModelCapabilities> {
     // Qwen family
     if id.contains("qwen") {
         if id.contains("qwen3") {
-            let thinking = !id.contains("instruct") || id.contains("think") || id.contains("reason");
+            let thinking =
+                !id.contains("instruct") || id.contains("think") || id.contains("reason");
             return Some(ModelCapabilities::owned(
                 256_000,
                 Some(32_768),
@@ -964,7 +966,7 @@ fn openai_reasoning(context: usize, presets: &[usize]) -> ModelCapabilities {
 
 /// Format a token count for UI badges (`128K`, `1M`, `200K`).
 pub fn format_context_label(tokens: usize) -> String {
-    if tokens >= 1_000_000 && tokens % 1_000_000 == 0 {
+    if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
         format!("{}M", tokens / 1_000_000)
     } else if tokens >= 1_000 {
         let k = tokens as f64 / 1_000.0;

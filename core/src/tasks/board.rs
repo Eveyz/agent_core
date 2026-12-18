@@ -147,14 +147,14 @@ impl TaskBoard {
         let tasks = if path.exists() {
             std::fs::read_to_string(&path)
                 .ok()
-                .and_then(|content| {
+                .map(|content| {
                     let mut map = HashMap::new();
                     for line in content.lines() {
                         if let Ok(task) = serde_json::from_str::<TaskRecord>(line) {
                             map.insert(task.id.clone(), task);
                         }
                     }
-                    Some(map)
+                    map
                 })
                 .unwrap_or_default()
         } else {

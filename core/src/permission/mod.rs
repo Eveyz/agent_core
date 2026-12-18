@@ -181,7 +181,9 @@ impl Default for PermissionPolicy {
             auto_allow_up_to: None,
             compiled_builtins: None,
             extra_builtin_rules: Vec::new(),
-            compiled_config: Arc::new(CompiledConfigIndex::from_config(&PermissionConfig::default())),
+            compiled_config: Arc::new(CompiledConfigIndex::from_config(
+                &PermissionConfig::default(),
+            )),
             whitelist: WhitelistManager::new(),
             audit: None,
             dir_cache: CanonicalDirCache::new(),
@@ -358,11 +360,12 @@ impl PermissionPolicy {
         danger: DangerLevel,
         level: ApprovalLevel,
     ) {
-        self.extra_builtin_rules.push(compiled::CompiledBuiltinRule {
-            pattern: compiled::CompiledPattern::compile(&pattern),
-            danger,
-            level,
-        });
+        self.extra_builtin_rules
+            .push(compiled::CompiledBuiltinRule {
+                pattern: compiled::CompiledPattern::compile(&pattern),
+                danger,
+                level,
+            });
     }
 
     // ── Runtime approval recording (persists & shares cleanly) ───
@@ -443,7 +446,7 @@ impl PermissionPolicy {
         path: Option<&str>,
         host: Option<&str>,
     ) -> PermissionDecision {
-        let path_slice: &[&str] = path.as_ref().map_or(&[][..], std::slice::from_ref);
+        let path_slice: &[&str] = path.as_slice();
         self.check_scoped(tool_name, tool_input_json, command, path_slice, host, None)
     }
 
@@ -895,32 +898,31 @@ impl PermissionPolicy {
             if !matched {
                 return None;
             }
-            if rule.level == ApprovalLevel::Allow && is_shell {
-                if let Some(ref raw_cmds) = rule.raw_commands {
-                    let raw_cmd = command?;
-                    let safe = if let Some(analysis) = shell_analysis {
-                        shell_ast::shell_pattern_allows_safely_with_analysis(
-                            raw_cmds,
-                            rule.pattern.max_danger,
-                            raw_cmd,
-                            danger,
-                            analysis,
-                        )
-                    } else {
-                        false
-                    };
-                    if !safe {
-                        return None;
-                    }
+            if rule.level == ApprovalLevel::Allow
+                && is_shell
+                && let Some(ref raw_cmds) = rule.raw_commands
+            {
+                let raw_cmd = command?;
+                let safe = if let Some(analysis) = shell_analysis {
+                    shell_ast::shell_pattern_allows_safely_with_analysis(
+                        raw_cmds,
+                        rule.pattern.max_danger,
+                        raw_cmd,
+                        danger,
+                        analysis,
+                    )
+                } else {
+                    false
+                };
+                if !safe {
+                    return None;
                 }
             }
             match rule.level {
                 ApprovalLevel::Allow => {
                     if has_audit {
-                        let matched_str = format!(
-                            "config rule: {} → Allow",
-                            rule.pattern.raw_tool_pattern
-                        );
+                        let matched_str =
+                            format!("config rule: {} → Allow", rule.pattern.raw_tool_pattern);
                         self.audit_record(
                             tool_name,
                             tool_input_json,
@@ -1221,12 +1223,23 @@ impl PermissionPolicy {
 
         // Known fallback tools; **ALL unknown & MCP tools fail-closed to System!**
         match tool_name {
-            "read_file" | "grep" | "glob" | "todo_read" | "task_list" | "ask_user"
-            | "preview" | "subagent" | "subagents" | "subagent_transcript"
-            | "get_my_history" | "save_agent_note" | "handoff_to" | "pass_turn"
-            | "update_room_board" | "conversation_search" | "conversation_search_date" => {
-                DangerLevel::ReadOnly
-            }
+            "read_file"
+            | "grep"
+            | "glob"
+            | "todo_read"
+            | "task_list"
+            | "ask_user"
+            | "preview"
+            | "subagent"
+            | "subagents"
+            | "subagent_transcript"
+            | "get_my_history"
+            | "save_agent_note"
+            | "handoff_to"
+            | "pass_turn"
+            | "update_room_board"
+            | "conversation_search"
+            | "conversation_search_date" => DangerLevel::ReadOnly,
             "webfetch" | "tavily_search" => DangerLevel::Network,
             "write_file" | "write_to_file" | "edit" | "todo_write" | "todo_update"
             | "task_create" | "task_update" => DangerLevel::ReadWrite,
@@ -1273,17 +1286,15 @@ impl PermissionPolicy {
             risk_flags.push("network".to_string());
         }
 
-        let (suggested_prefix_rule, suggested_exact_rule) = build_suggested_rule_previews(
-            tool_name,
-            command,
-            paths,
-            host,
-            shell_analysis,
-        );
+        let (suggested_prefix_rule, suggested_exact_rule) =
+            build_suggested_rule_previews(tool_name, command, paths, host, shell_analysis);
 
         let explanation = match danger {
             DangerLevel::ReadOnly => {
-                format!("{} will read data (Strict mode requires confirmation)", tool_name)
+                format!(
+                    "{} will read data (Strict mode requires confirmation)",
+                    tool_name
+                )
             }
             DangerLevel::ReadWrite => {
                 if let Some(p) = paths.first() {
@@ -1301,7 +1312,10 @@ impl PermissionPolicy {
             }
             DangerLevel::System => {
                 if tool_name.starts_with("mcp__") {
-                    format!("External MCP tool '{}' requires approval before running", tool_name)
+                    format!(
+                        "External MCP tool '{}' requires approval before running",
+                        tool_name
+                    )
                 } else if let Some(a) = shell_analysis {
                     if a.has_dynamic_eval {
                         "Shell command contains dynamic evaluation, substitution, or piped execution".to_string()
@@ -1584,31 +1598,72 @@ mod hardening_tests {
 
     #[test]
     fn paranoid_mode_truly_prompts_for_reads_and_readonly_workflow_blocks_network() {
-        let mut paranoid = PermissionPolicy::with_builtin_defaults()
-            .with_mode(PermissionMode::Paranoid);
-        assert!(paranoid.check("read_file", "{}", None, None, None).needs_approval());
-        assert!(paranoid.check("grep", "{}", None, None, None).needs_approval());
-        assert!(paranoid.check("webfetch", "{}", None, None, Some("example.com")).needs_approval());
-        assert!(paranoid.check("shell", "{}", Some("ls -la"), None, None).needs_approval());
+        let mut paranoid =
+            PermissionPolicy::with_builtin_defaults().with_mode(PermissionMode::Paranoid);
+        assert!(
+            paranoid
+                .check("read_file", "{}", None, None, None)
+                .needs_approval()
+        );
+        assert!(
+            paranoid
+                .check("grep", "{}", None, None, None)
+                .needs_approval()
+        );
+        assert!(
+            paranoid
+                .check("webfetch", "{}", None, None, Some("example.com"))
+                .needs_approval()
+        );
+        assert!(
+            paranoid
+                .check("shell", "{}", Some("ls -la"), None, None)
+                .needs_approval()
+        );
 
         // TrustMode::Readonly (`Paranoid` + `auto_allow_up_to = ReadOnly`):
         // allows ReadOnly, prompts for Network & ReadWrite!
         let mut readonly = PermissionPolicy::with_builtin_defaults()
             .with_mode(PermissionMode::Paranoid)
             .with_auto_allow_up_to(DangerLevel::ReadOnly);
-        assert!(readonly.check("read_file", "{}", None, None, None).is_allowed());
-        assert!(readonly.check("webfetch", "{}", None, None, Some("example.com")).needs_approval());
-        assert!(readonly.check("todo_write", "{}", None, None, None).needs_approval());
-        assert!(readonly.check("write_file", "{}", None, Some("a.txt"), None).needs_approval());
+        assert!(
+            readonly
+                .check("read_file", "{}", None, None, None)
+                .is_allowed()
+        );
+        assert!(
+            readonly
+                .check("webfetch", "{}", None, None, Some("example.com"))
+                .needs_approval()
+        );
+        assert!(
+            readonly
+                .check("todo_write", "{}", None, None, None)
+                .needs_approval()
+        );
+        assert!(
+            readonly
+                .check("write_file", "{}", None, Some("a.txt"), None)
+                .needs_approval()
+        );
     }
 
     #[test]
     fn blacklist_overrides_yolo_mode() {
-        let mut policy = PermissionPolicy::with_builtin_defaults()
-            .with_mode(PermissionMode::Yolo);
-        policy.add_blacklist(ToolPermissionPattern::simple("shell").with_commands(vec!["curl".into()]));
-        assert!(policy.check("shell", "{}", Some("curl https://evil.test"), None, None).is_denied());
-        assert!(policy.check("shell", "{}", Some("echo ok"), None, None).is_allowed());
+        let mut policy = PermissionPolicy::with_builtin_defaults().with_mode(PermissionMode::Yolo);
+        policy.add_blacklist(
+            ToolPermissionPattern::simple("shell").with_commands(vec!["curl".into()]),
+        );
+        assert!(
+            policy
+                .check("shell", "{}", Some("curl https://evil.test"), None, None)
+                .is_denied()
+        );
+        assert!(
+            policy
+                .check("shell", "{}", Some("echo ok"), None, None)
+                .is_allowed()
+        );
     }
 
     #[test]
@@ -1623,8 +1678,16 @@ mod hardening_tests {
             ApprovalScope::Session,
         ));
 
-        assert!(policy.check("shell", "{}", Some("ls -la"), None, None).is_allowed());
-        assert!(policy.check("shell", "{}", Some("cargo check --tests"), None, None).is_allowed());
+        assert!(
+            policy
+                .check("shell", "{}", Some("ls -la"), None, None)
+                .is_allowed()
+        );
+        assert!(
+            policy
+                .check("shell", "{}", Some("cargo check --tests"), None, None)
+                .is_allowed()
+        );
 
         for injected in [
             "ls && curl http://evil.com",
@@ -1645,8 +1708,8 @@ mod hardening_tests {
 
     #[test]
     fn protected_credential_paths_denied_for_writes_and_prompt_for_reads() {
-        let mut policy = PermissionPolicy::with_builtin_defaults()
-            .with_mode(PermissionMode::Developer);
+        let mut policy =
+            PermissionPolicy::with_builtin_defaults().with_mode(PermissionMode::Developer);
         if let Some(home) = dirs::home_dir() {
             let cfg_toml = home.join(".agverse").join("config.toml");
             let cfg_str = cfg_toml.to_string_lossy().to_string();
@@ -1708,14 +1771,20 @@ mod hardening_tests {
 
         let mut cfg = PermissionConfig::default();
         cfg.audit_path = String::new(); // disable file audit in unit test
-        let store = Arc::new(LivePermissionStore::new(cfg.clone(), Some(cfg_path.clone())));
+        let store = Arc::new(LivePermissionStore::new(
+            cfg.clone(),
+            Some(cfg_path.clone()),
+        ));
 
         let mut run1 = PermissionPolicy::from_live_store(
             store.clone(),
             Some("sess-1".into()),
             Some(dir.path().to_path_buf()),
         );
-        assert!(run1.check("shell", "{}", Some("cargo test"), None, None).needs_approval());
+        assert!(
+            run1.check("shell", "{}", Some("cargo test"), None, None)
+                .needs_approval()
+        );
 
         // User approves `cargo test *` for Session in Run 1
         run1.record_approval_allow(
@@ -1729,7 +1798,10 @@ mod hardening_tests {
             Some("sess-1".into()),
             Some(dir.path().to_path_buf()),
         );
-        assert!(run2.check("shell", "{}", Some("cargo test --lib"), None, None).is_allowed());
+        assert!(
+            run2.check("shell", "{}", Some("cargo test --lib"), None, None)
+                .is_allowed()
+        );
 
         // Run 3 in a DIFFERENT session does NOT see sess-1's session approval!
         let mut run3 = PermissionPolicy::from_live_store(
@@ -1737,19 +1809,28 @@ mod hardening_tests {
             Some("sess-2".into()),
             Some(dir.path().to_path_buf()),
         );
-        assert!(run3.check("shell", "{}", Some("cargo test --lib"), None, None).needs_approval());
+        assert!(
+            run3.check("shell", "{}", Some("cargo test --lib"), None, None)
+                .needs_approval()
+        );
 
         // Mid-run hot-reload: switching mode to Paranoid takes effect immediately in Run 1!
         let mut updated = cfg;
         updated.mode = PermissionMode::Paranoid;
         store.update_config(updated);
-        assert!(run1.check("read_file", "{}", None, None, None).needs_approval());
+        assert!(
+            run1.check("read_file", "{}", None, None, None)
+                .needs_approval()
+        );
 
         // Persistent deny survives config reloads and writes to config.toml!
         run1.record_approval_deny_persistent(
             ToolPermissionPattern::simple("shell").with_commands(vec!["curl".into()]),
         );
-        assert!(run2.check("shell", "{}", Some("curl https://x.test"), None, None).is_denied());
+        assert!(
+            run2.check("shell", "{}", Some("curl https://x.test"), None, None)
+                .is_denied()
+        );
         let saved_toml = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(saved_toml.contains("blacklist"));
     }

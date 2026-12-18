@@ -320,7 +320,8 @@ impl EventLog {
         let mut removed = 0usize;
         for (_, size, path) in files {
             let within_file_cap = kept_files < max_files;
-            let within_byte_cap = kept_files == 0 || kept_bytes.saturating_add(size) <= max_total_bytes;
+            let within_byte_cap =
+                kept_files == 0 || kept_bytes.saturating_add(size) <= max_total_bytes;
             if within_file_cap && within_byte_cap {
                 kept_files += 1;
                 kept_bytes = kept_bytes.saturating_add(size);
@@ -520,10 +521,10 @@ impl EventLog {
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(seq) = fast_extract_seq(trimmed) {
-                    if seq <= from_seq {
-                        continue;
-                    }
+                if let Some(seq) = fast_extract_seq(trimmed)
+                    && seq <= from_seq
+                {
+                    continue;
                 }
                 match serde_json::from_str::<SeqIdProbe>(trimmed) {
                     Ok(probe) if probe.seq > from_seq => {
@@ -549,18 +550,18 @@ impl EventLog {
         entries.sort_by_key(|(seq, _, _)| *seq);
         let mut deduped: Vec<(u64, String, String)> = Vec::with_capacity(entries.len());
         for entry in entries {
-            if let Some(prev) = deduped.last() {
-                if prev.0 == entry.0 {
-                    if prev.1 != entry.1 {
-                        anyhow::bail!(
-                            "conflicting events at sequence {}: {} != {}",
-                            entry.0,
-                            prev.1,
-                            entry.1
-                        );
-                    }
-                    continue;
+            if let Some(prev) = deduped.last()
+                && prev.0 == entry.0
+            {
+                if prev.1 != entry.1 {
+                    anyhow::bail!(
+                        "conflicting events at sequence {}: {} != {}",
+                        entry.0,
+                        prev.1,
+                        entry.1
+                    );
                 }
+                continue;
             }
             deduped.push(entry);
         }
@@ -580,10 +581,10 @@ impl EventLog {
         {
             let entry = entry?;
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    run_ids.push(stem.to_string());
-                }
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            {
+                run_ids.push(stem.to_string());
             }
         }
         run_ids.sort();
@@ -998,10 +999,14 @@ mod tests {
         {
             let mut log =
                 EventLog::new("run-crash", dir.path().to_str().unwrap()).with_rotation(300, 2);
-            let raw0 = log.append_returning_json(&make_env(0, &payload), true).unwrap();
+            let raw0 = log
+                .append_returning_json(&make_env(0, &payload), true)
+                .unwrap();
             assert!(raw0.starts_with("{\"seq\":0,"));
-            log.append_returning_json(&make_env(1, &payload), true).unwrap();
-            log.append_returning_json(&make_env(2, &payload), true).unwrap();
+            log.append_returning_json(&make_env(1, &payload), true)
+                .unwrap();
+            log.append_returning_json(&make_env(2, &payload), true)
+                .unwrap();
         }
 
         // Simulate a sudden crash/power loss mid-write at EOF (partial JSON, no trailing newline).

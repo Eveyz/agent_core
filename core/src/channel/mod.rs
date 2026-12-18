@@ -18,9 +18,7 @@ pub use coordinate::{
     coordinate_with, coordinate_with_history, coordinator_model_key, infer_roles,
     parse_classified_intent,
 };
-pub use driver::{
-    ChannelDriver, ChannelEventSink, NoopChannelEventSink, TurnEventRegistration,
-};
+pub use driver::{ChannelDriver, ChannelEventSink, NoopChannelEventSink, TurnEventRegistration};
 pub use projection::{
     AgentTurnContext, ChannelContext, ProjectedTurnInput, RunContext, causal_entries, project,
     project_enriched,
@@ -41,9 +39,7 @@ pub use speakers::{
     strip_outcome_from_messages, text_addresses_all, visible_turn_text,
 };
 pub use store::ChannelStore;
-pub use tools::{
-    ChannelToolContext, ChannelTurnSignals, HandoffRequest, register_channel_tools,
-};
+pub use tools::{ChannelToolContext, ChannelTurnSignals, HandoffRequest, register_channel_tools};
 pub use workspace_lease::{
     WorkspaceAccess, WorkspaceLease, WorkspaceLeaseManager, access_for_agent,
 };
@@ -337,10 +333,10 @@ fn title_is_placeholder(channel: &Channel) -> bool {
 /// Recents and the chat header should show the persona name, not a UUID.
 /// Direct chats always follow the live lead name. Team chats keep a real title.
 pub fn resolved_title(channel: &Channel, storage: &Storage) -> String {
-    if let Ok(agent) = crate::agent_registry::get(storage, &channel.lead_agent_id) {
-        if channel.is_direct() || title_is_placeholder(channel) {
-            return agent.name;
-        }
+    if let Ok(agent) = crate::agent_registry::get(storage, &channel.lead_agent_id)
+        && (channel.is_direct() || title_is_placeholder(channel))
+    {
+        return agent.name;
     }
     let stored = channel.title.trim();
     if !stored.is_empty() {

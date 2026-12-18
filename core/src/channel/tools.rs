@@ -88,7 +88,9 @@ impl ChannelToolContext {
         self.members.iter().find(|member| {
             member.agent_id.eq_ignore_ascii_case(&needle)
                 || member.name.replace(' ', "_").eq_ignore_ascii_case(&needle)
-                || member.name.eq_ignore_ascii_case(query.trim().trim_start_matches('@'))
+                || member
+                    .name
+                    .eq_ignore_ascii_case(query.trim().trim_start_matches('@'))
         })
     }
 }

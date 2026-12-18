@@ -89,16 +89,16 @@ impl Run {
                 // Stable prefix so mid-Run Core Memory edits never bust provider
                 // KV-Cache; route any mid-Run delta to trailing dynamic memory
                 // until a compaction boundary promotes the refreshed baseline.
-                if let Some(ref mem_arc) = self.brain.memory {
-                    if let Some(guard) = mem_arc.try_lock_for(Duration::from_secs(1)) {
-                        let current_core = guard.core().to_nonempty_context_string();
-                        route_core_memory_sections(
-                            &mut self.baseline_core_memory,
-                            &current_core,
-                            &mut frozen_sections,
-                            &mut dynamic_instructions,
-                        );
-                    }
+                if let Some(ref mem_arc) = self.brain.memory
+                    && let Some(guard) = mem_arc.try_lock_for(Duration::from_secs(1))
+                {
+                    let current_core = guard.core().to_nonempty_context_string();
+                    route_core_memory_sections(
+                        &mut self.baseline_core_memory,
+                        &current_core,
+                        &mut frozen_sections,
+                        &mut dynamic_instructions,
+                    );
                 }
 
                 // Load static disk instruction files (`agverse.md`, `AGENTS.md`,
@@ -198,14 +198,14 @@ impl Run {
             self.execution.sync_from_todos(&list);
             let mut plan_str = String::new();
 
-            if let Some(ref g) = self.goal {
-                if !self.goal_completed {
-                    plan_str.push_str(&format!(
-                        "## PRIMARY GOAL (pinned)\n{g}\n\n\
+            if let Some(ref g) = self.goal
+                && !self.goal_completed
+            {
+                plan_str.push_str(&format!(
+                    "## PRIMARY GOAL (pinned)\n{g}\n\n\
                          Drive it to completion. Prefer tools over prose. \
                          If ambiguous, ask_user first.\n\n"
-                    ));
-                }
+                ));
             }
 
             plan_str.push_str(&self.execution.to_injection(&list, self.mode));
@@ -393,23 +393,23 @@ fn load_disk_instructions(cwd: Option<&str>) -> CachedDiskInstructions {
         }
 
         let rules_dir = std::path::Path::new(dir).join(".agverse/rules");
-        if rules_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&rules_dir) {
-                let mut rule_files: Vec<_> = entries
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
-                    .collect();
-                rule_files.sort_by_key(|e| e.path());
-                for entry in rule_files {
-                    if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                        let path = entry.path();
-                        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rule");
-                        let name_lower = name.to_lowercase();
-                        if name_lower == "global" || name_lower == "default" {
-                            frozen_sections.push((format!("Rule: {name}"), content));
-                        } else {
-                            scoped_rules.push((name_lower, name.to_string(), content));
-                        }
+        if rules_dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&rules_dir)
+        {
+            let mut rule_files: Vec<_> = entries
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == "md"))
+                .collect();
+            rule_files.sort_by_key(|e| e.path());
+            for entry in rule_files {
+                if let Ok(content) = std::fs::read_to_string(entry.path()) {
+                    let path = entry.path();
+                    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("rule");
+                    let name_lower = name.to_lowercase();
+                    if name_lower == "global" || name_lower == "default" {
+                        frozen_sections.push((format!("Rule: {name}"), content));
+                    } else {
+                        scoped_rules.push((name_lower, name.to_string(), content));
                     }
                 }
             }

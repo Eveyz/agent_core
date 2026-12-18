@@ -239,20 +239,15 @@ pub struct RuntimeOverrides {
     pub max_tokens: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum MemoryMode {
     /// No memory — no SQLite, no recall, no agverse.md injection.
     Stateless,
     /// Standard dual-track: core memory + recall + agverse.md.
+    #[default]
     Standard,
     /// Deep: standard + background reflection + advanced recall.
     Deep,
-}
-
-impl Default for MemoryMode {
-    fn default() -> Self {
-        Self::Standard
-    }
 }
 
 impl MemoryMode {
@@ -341,8 +336,7 @@ impl MemoryConfig {
         if mode == MemoryMode::Stateless {
             return false;
         }
-        self.proactive_recall
-            .unwrap_or(mode == MemoryMode::Deep)
+        self.proactive_recall.unwrap_or(mode == MemoryMode::Deep)
     }
 
     /// Whether background reflection is configured to run.
@@ -1376,6 +1370,7 @@ model_id = "claude-3"
     }
 
     #[test]
+    #[allow(clippy::invisible_characters)] // fixture intentionally embeds U+200B
     fn resolve_model_name_ignores_zero_width_characters() {
         let path = write_temp_config(
             r#"

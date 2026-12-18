@@ -59,8 +59,12 @@ impl Tool for EditTool {
         let session_id = args.get("_session_id").and_then(|v| v.as_str());
         let prompt_id = args.get("_prompt_id").and_then(|v| v.as_str());
         let working_dir = args.get("_working_dir").and_then(|v| v.as_str());
-        let resolved_path =
-            crate::paths::resolve_tool_path_for_read(&file_path, session_id, prompt_id, working_dir);
+        let resolved_path = crate::paths::resolve_tool_path_for_read(
+            &file_path,
+            session_id,
+            prompt_id,
+            working_dir,
+        );
         let resolved_path_str = resolved_path.to_string_lossy().to_string();
 
         // Consolidate read + metadata + apply_edit + atomic write/chmod/rename +
@@ -107,7 +111,8 @@ impl Tool for EditTool {
             // Compute the line range of the edited region (1-based) in the
             // *original* file, so the UI can show "Edited lines L12–L18".
             let line_start = count_newlines(&old_content.as_bytes()[..first_start]) + 1;
-            let line_end = line_start + count_newlines(&old_content.as_bytes()[first_start..first_end]);
+            let line_end =
+                line_start + count_newlines(&old_content.as_bytes()[first_start..first_end]);
 
             // Generate unified diff (scoped to a local ±4-line window for single-hunk
             // edits on large files so editing 2 lines in a 20k-line file stays O(1)).
@@ -200,8 +205,16 @@ fn build_unified_diff(
         let old_len = old_end - old_start;
         let new_len = new_end - new_start;
 
-        let old_hdr_start = if old_len == 0 { old_start } else { old_start + 1 };
-        let new_hdr_start = if new_len == 0 { new_start } else { new_start + 1 };
+        let old_hdr_start = if old_len == 0 {
+            old_start
+        } else {
+            old_start + 1
+        };
+        let new_hdr_start = if new_len == 0 {
+            new_start
+        } else {
+            new_start + 1
+        };
         let _ = writeln!(
             out,
             "@@ -{},{} +{},{} @@",
@@ -288,7 +301,7 @@ fn try_replace_exact(
     let end = start + needle.len();
 
     if !replace_all {
-        if haystack[end..].find(needle).is_some() {
+        if haystack[end..].contains(needle) {
             let total = 1 + haystack[end..].matches(needle).count();
             anyhow::bail!(
                 "old_string found {} times in '{}'; provide more context to make it unique or set replace_all=true",
@@ -296,8 +309,7 @@ fn try_replace_exact(
                 resolved_path_str
             );
         }
-        let mut updated =
-            String::with_capacity(haystack.len() - needle.len() + replacement.len());
+        let mut updated = String::with_capacity(haystack.len() - needle.len() + replacement.len());
         updated.push_str(&haystack[..start]);
         updated.push_str(replacement);
         updated.push_str(&haystack[end..]);
@@ -722,7 +734,10 @@ mod tests {
         r1.unwrap();
         r2.unwrap();
         assert_eq!(tokio::fs::read_to_string(&rs).await.unwrap(), "fn y() {}\n");
-        assert_eq!(tokio::fs::read_to_string(&py).await.unwrap(), "def y(): pass\n");
+        assert_eq!(
+            tokio::fs::read_to_string(&py).await.unwrap(),
+            "def y(): pass\n"
+        );
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())

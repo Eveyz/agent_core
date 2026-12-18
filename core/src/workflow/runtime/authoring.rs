@@ -220,6 +220,7 @@ pub struct ApplyWorkflowDraft {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Default)]
 pub enum WorkflowScope {
     Session {
         session_id: String,
@@ -228,13 +229,8 @@ pub enum WorkflowScope {
         project_id: String,
         workspace: String,
     },
+    #[default]
     User,
-}
-
-impl Default for WorkflowScope {
-    fn default() -> Self {
-        Self::User
-    }
 }
 
 impl WorkflowScope {
@@ -1284,17 +1280,16 @@ impl WorkflowAuthoringService {
             let parsed_program = serde_json::from_str::<WorkflowSpec>(&compiled_json).ok();
             let mut draft: WorkflowDraftSpec =
                 serde_json::from_str(&draft_json).context("invalid stored workflow draft")?;
-            if draft.steps.is_empty() {
-                if let Some(program) = parsed_program.as_ref() {
-                    if !program.nodes.is_empty() {
-                        draft = synthesize_draft_from_program(
-                            &name,
-                            &description,
-                            draft.input_schema.clone(),
-                            program,
-                        );
-                    }
-                }
+            if draft.steps.is_empty()
+                && let Some(program) = parsed_program.as_ref()
+                && !program.nodes.is_empty()
+            {
+                draft = synthesize_draft_from_program(
+                    &name,
+                    &description,
+                    draft.input_schema.clone(),
+                    program,
+                );
             }
             let step_count = if !draft.steps.is_empty() {
                 draft.steps.len()
@@ -1654,17 +1649,16 @@ impl WorkflowAuthoringService {
         let parsed_program = serde_json::from_str::<WorkflowSpec>(&compiled_json).ok();
         let mut draft: WorkflowDraftSpec =
             serde_json::from_str(&draft_json).context("invalid stored workflow draft")?;
-        if draft.steps.is_empty() {
-            if let Some(program) = parsed_program.as_ref() {
-                if !program.nodes.is_empty() {
-                    draft = synthesize_draft_from_program(
-                        &name,
-                        &description,
-                        draft.input_schema.clone(),
-                        program,
-                    );
-                }
-            }
+        if draft.steps.is_empty()
+            && let Some(program) = parsed_program.as_ref()
+            && !program.nodes.is_empty()
+        {
+            draft = synthesize_draft_from_program(
+                &name,
+                &description,
+                draft.input_schema.clone(),
+                program,
+            );
         }
         let step_count = if !draft.steps.is_empty() {
             draft.steps.len()
@@ -1854,12 +1848,12 @@ impl WorkflowAuthoringService {
         // Also remove any legacy canvas row with the same id so it is not re-migrated.
         let _ = transaction.execute("DELETE FROM workflows WHERE id = ?1", params![workflow_id]);
         transaction.commit()?;
-        if let Some(directory) = project_directory {
-            if directory.exists() {
-                fs::remove_dir_all(&directory).with_context(|| {
-                    format!("delete project workflow package {}", directory.display())
-                })?;
-            }
+        if let Some(directory) = project_directory
+            && directory.exists()
+        {
+            fs::remove_dir_all(&directory).with_context(|| {
+                format!("delete project workflow package {}", directory.display())
+            })?;
         }
         // Clean up any renamed project workflow folder carrying the same short id suffix.
         if let Some(workspace) = workspace_for_cleanup {
@@ -1898,10 +1892,7 @@ impl WorkflowAuthoringService {
 
     /// Idempotently import any rows from the legacy `workflows` canvas tables into
     /// the unified workflow library so existing user work is preserved without split views.
-    pub fn migrate_legacy_workflows(
-        &self,
-        caller_permission: &PermissionConfig,
-    ) -> Result<usize> {
+    pub fn migrate_legacy_workflows(&self, caller_permission: &PermissionConfig) -> Result<usize> {
         let legacy_list = match crate::workflow::list(&self.storage) {
             Ok(list) => list,
             Err(_) => return Ok(0),
@@ -1923,18 +1914,19 @@ impl WorkflowAuthoringService {
                 continue;
             };
             let draft = convert_legacy_workflow_to_draft(&legacy);
-            let (compiled_json, program_hash, status) = match self.compile(&draft, caller_permission) {
-                Ok(spec) => (
-                    serde_json::to_string(&spec)?,
-                    hash_json(&spec)?,
-                    "valid".to_string(),
-                ),
-                Err(_) => (
-                    serde_json::to_string(&empty_placeholder_spec())?,
-                    String::new(),
-                    "incomplete".to_string(),
-                ),
-            };
+            let (compiled_json, program_hash, status) =
+                match self.compile(&draft, caller_permission) {
+                    Ok(spec) => (
+                        serde_json::to_string(&spec)?,
+                        hash_json(&spec)?,
+                        "valid".to_string(),
+                    ),
+                    Err(_) => (
+                        serde_json::to_string(&empty_placeholder_spec())?,
+                        String::new(),
+                        "incomplete".to_string(),
+                    ),
+                };
             let draft_id = uuid::Uuid::new_v4().to_string();
             let draft_json = serde_json::to_string(&draft)?;
             let now = if legacy.updated_at.is_empty() {
@@ -2250,7 +2242,11 @@ impl WorkflowAuthoringService {
 
         for step in &draft.steps {
             let key = step.key.0.as_str();
-            let display = if step.label.is_empty() { key } else { &step.label };
+            let display = if step.label.is_empty() {
+                key
+            } else {
+                &step.label
+            };
             if key.trim().is_empty() {
                 issues.push(ValidationIssue {
                     severity: Severity::Error,
@@ -2267,20 +2263,19 @@ impl WorkflowAuthoringService {
                 });
             }
 
-            if !step.output_key.trim().is_empty() {
-                if let Some(prev) =
+            if !step.output_key.trim().is_empty()
+                && let Some(prev) =
                     seen_output_keys.insert(step.output_key.clone(), step.key.0.clone())
-                {
-                    issues.push(ValidationIssue {
-                        severity: Severity::Warning,
-                        code: "duplicate_output_key".to_string(),
-                        message: format!(
-                            "Steps '{prev}' and '{}' both write to state key '{}'",
-                            step.key.0, step.output_key
-                        ),
-                        node_ids: vec![prev, step.key.0.clone()],
-                    });
-                }
+            {
+                issues.push(ValidationIssue {
+                    severity: Severity::Warning,
+                    code: "duplicate_output_key".to_string(),
+                    message: format!(
+                        "Steps '{prev}' and '{}' both write to state key '{}'",
+                        step.key.0, step.output_key
+                    ),
+                    node_ids: vec![prev, step.key.0.clone()],
+                });
             }
 
             for dep in &step.after {
@@ -2288,10 +2283,7 @@ impl WorkflowAuthoringService {
                     issues.push(ValidationIssue {
                         severity: Severity::Error,
                         code: "missing_dependency".to_string(),
-                        message: format!(
-                            "Step '{display}' depends on missing step '{}'",
-                            dep.0
-                        ),
+                        message: format!("Step '{display}' depends on missing step '{}'", dep.0),
                         node_ids: vec![step.key.0.clone()],
                     });
                 }
@@ -2311,7 +2303,9 @@ impl WorkflowAuthoringService {
                                 issues.push(ValidationIssue {
                                     severity: Severity::Error,
                                     code: "missing_agent".to_string(),
-                                    message: format!("Agent step '{display}' has no saved agent selected"),
+                                    message: format!(
+                                        "Agent step '{display}' has no saved agent selected"
+                                    ),
                                     node_ids: vec![step.key.0.clone()],
                                 });
                             } else if agent_registry::get(&self.storage, agent_id).is_err() {
@@ -2344,19 +2338,16 @@ impl WorkflowAuthoringService {
                             node_ids: vec![step.key.0.clone()],
                         });
                     }
-                    if let Some(schema) = &step.output_schema {
-                        if schema.is_object() {
-                            if let Err(err) = jsonschema::validator_for(schema) {
-                                issues.push(ValidationIssue {
-                                    severity: Severity::Error,
-                                    code: "invalid_output_schema".to_string(),
-                                    message: format!(
-                                        "Step '{display}' has invalid JSON Schema: {err}"
-                                    ),
-                                    node_ids: vec![step.key.0.clone()],
-                                });
-                            }
-                        }
+                    if let Some(schema) = &step.output_schema
+                        && schema.is_object()
+                        && let Err(err) = jsonschema::validator_for(schema)
+                    {
+                        issues.push(ValidationIssue {
+                            severity: Severity::Error,
+                            code: "invalid_output_schema".to_string(),
+                            message: format!("Step '{display}' has invalid JSON Schema: {err}"),
+                            node_ids: vec![step.key.0.clone()],
+                        });
                     }
                 }
                 DraftStepKind::Router => {
@@ -2415,15 +2406,15 @@ impl WorkflowAuthoringService {
             }
         }
 
-        if !issues.iter().any(|i| i.severity == Severity::Error) {
-            if let Err(err) = self.compile(draft, caller_permission) {
-                issues.push(ValidationIssue {
-                    severity: Severity::Error,
-                    code: "compile_error".to_string(),
-                    message: err.to_string(),
-                    node_ids: vec![],
-                });
-            }
+        if !issues.iter().any(|i| i.severity == Severity::Error)
+            && let Err(err) = self.compile(draft, caller_permission)
+        {
+            issues.push(ValidationIssue {
+                severity: Severity::Error,
+                code: "compile_error".to_string(),
+                message: err.to_string(),
+                node_ids: vec![],
+            });
         }
 
         let valid = !issues.iter().any(|i| i.severity == Severity::Error);
@@ -2675,8 +2666,9 @@ impl WorkflowAuthoringService {
             return Ok(());
         };
         let workspace_key = workspace.clone();
-        let directory = project_workflow_directory(&workspace_key, &entry.name, &entry.workflow_id)?
-            .join("revisions");
+        let directory =
+            project_workflow_directory(&workspace_key, &entry.name, &entry.workflow_id)?
+                .join("revisions");
         fs::create_dir_all(&directory)
             .with_context(|| format!("create revision directory {}", directory.display()))?;
         let spec = self.revision_store.load_revision(&receipt.revision_id)?;
@@ -2833,12 +2825,12 @@ impl WorkflowAuthoringService {
                     if let Some(max_iters) = step.max_iterations_override.filter(|&v| v > 0) {
                         agent.max_iterations = max_iters;
                     }
-                    if let Some(schema) = &step.output_schema {
-                        if schema.is_object() {
-                            jsonschema::validator_for(schema).with_context(|| {
-                                format!("invalid output_schema on step '{}'", step.key.0)
-                            })?;
-                        }
+                    if let Some(schema) = &step.output_schema
+                        && schema.is_object()
+                    {
+                        jsonschema::validator_for(schema).with_context(|| {
+                            format!("invalid output_schema on step '{}'", step.key.0)
+                        })?;
                     }
                     let requested =
                         agent_registry::build_permission_config(&agent, effective_ceiling);
@@ -3099,14 +3091,13 @@ fn cap_workflow_permission(
     caller_permission: &PermissionConfig,
 ) -> Result<WorkflowSpec> {
     for node in &mut program.nodes {
-        if let NodeKind::Activity { kind, config } = &mut node.kind {
-            if kind == CUSTOM_AGENT_ACTIVITY_KIND {
-                let mut frozen: FrozenCustomAgentConfig = serde_json::from_value(config.clone())
-                    .context("invalid frozen custom-agent config in project workflow")?;
-                frozen.permission =
-                    intersect_permission_ceiling(caller_permission, frozen.permission);
-                *config = serde_json::to_value(frozen)?;
-            }
+        if let NodeKind::Activity { kind, config } = &mut node.kind
+            && kind == CUSTOM_AGENT_ACTIVITY_KIND
+        {
+            let mut frozen: FrozenCustomAgentConfig = serde_json::from_value(config.clone())
+                .context("invalid frozen custom-agent config in project workflow")?;
+            frozen.permission = intersect_permission_ceiling(caller_permission, frozen.permission);
+            *config = serde_json::to_value(frozen)?;
         }
     }
     Ok(program)
@@ -3301,8 +3292,9 @@ fn convert_legacy_workflow_to_draft(legacy: &crate::workflow::WorkflowDef) -> Wo
             max_concurrency: legacy.max_concurrent.max(1),
             on_failure: match legacy.on_node_failure {
                 crate::workflow::OnNodeFailure::Abort => super::model::FailurePolicy::Abort,
-                crate::workflow::OnNodeFailure::Continue
-                | crate::workflow::OnNodeFailure::Skip => super::model::FailurePolicy::Continue,
+                crate::workflow::OnNodeFailure::Continue | crate::workflow::OnNodeFailure::Skip => {
+                    super::model::FailurePolicy::Continue
+                }
             },
         },
         trust_mode: legacy.trust_mode.as_str().to_string(),
@@ -3382,8 +3374,7 @@ fn synthesize_draft_from_program(
                 exit_field,
                 exit_value,
             } => {
-                let body_draft =
-                    synthesize_draft_from_program("", "", Value::Null, body.as_ref());
+                let body_draft = synthesize_draft_from_program("", "", Value::Null, body.as_ref());
                 (
                     DraftStepKind::Loop,
                     None,
@@ -3396,9 +3387,15 @@ fn synthesize_draft_from_program(
                     }),
                 )
             }
-            NodeKind::Output | NodeKind::Timer { .. } | NodeKind::ChildWorkflow { .. } | NodeKind::ForEach { .. } => {
-                (DraftStepKind::Output, None, None, Value::Object(serde_json::Map::new()))
-            }
+            NodeKind::Output
+            | NodeKind::Timer { .. }
+            | NodeKind::ChildWorkflow { .. }
+            | NodeKind::ForEach { .. } => (
+                DraftStepKind::Output,
+                None,
+                None,
+                Value::Object(serde_json::Map::new()),
+            ),
         };
         steps.push(DraftStep {
             key: node.key.clone(),
@@ -3527,21 +3524,20 @@ fn fingerprint_project_workflows_dir(root: &Path) -> Result<ProjectDirFingerprin
     {
         let dir = child?.path();
         let pkg = dir.join("workflow.json");
-        if let Ok(meta) = fs::metadata(&pkg) {
-            if meta.is_file() {
-                entries.push((pkg, meta.len(), meta.modified().ok()));
-            }
+        if let Ok(meta) = fs::metadata(&pkg)
+            && meta.is_file()
+        {
+            entries.push((pkg, meta.len(), meta.modified().ok()));
         }
         let rev_dir = dir.join("revisions");
         if let Ok(revs) = fs::read_dir(&rev_dir) {
             for rev in revs.flatten() {
                 let p = rev.path();
-                if p.extension().and_then(|v| v.to_str()) == Some("json") {
-                    if let Ok(meta) = fs::metadata(&p) {
-                        if meta.is_file() {
-                            entries.push((p, meta.len(), meta.modified().ok()));
-                        }
-                    }
+                if p.extension().and_then(|v| v.to_str()) == Some("json")
+                    && let Ok(meta) = fs::metadata(&p)
+                    && meta.is_file()
+                {
+                    entries.push((p, meta.len(), meta.modified().ok()));
                 }
             }
         }
@@ -3977,7 +3973,10 @@ mod tests {
         let catalog = service.catalog(None, true).expect("catalog");
         assert_eq!(catalog.len(), 1);
         assert_eq!(catalog[0].workflow_id, created.workflow_id);
-        assert_eq!(catalog[0].latest_revision.as_ref().unwrap().revision_number, 2);
+        assert_eq!(
+            catalog[0].latest_revision.as_ref().unwrap().revision_number,
+            2
+        );
 
         // 4. Delete cleans it up completely
         service
@@ -4042,7 +4041,9 @@ mod tests {
         let count2 = service.migrate_legacy_workflows(&perm).expect("migrate 2");
         assert_eq!(count2, 0);
 
-        let entry = service.get_library_entry(&legacy.id).expect("migrated entry");
+        let entry = service
+            .get_library_entry(&legacy.id)
+            .expect("migrated entry");
         assert_eq!(entry.name, "Legacy Research Flow");
         let steps = &entry.workflow.expect("draft").steps;
         assert_eq!(steps.len(), 1);
@@ -4174,7 +4175,10 @@ mod tests {
             let list = service.catalog(None, false).expect("fast catalog");
             fast_cat_elapsed += t.elapsed();
             assert_eq!(list.len(), 60);
-            assert!(list.iter().all(|e| e.step_count == 6 && e.workflow.is_none()));
+            assert!(
+                list.iter()
+                    .all(|e| e.step_count == 6 && e.workflow.is_none())
+            );
 
             let t = Instant::now();
             let list = service.catalog(None, true).expect("full catalog");
@@ -4188,10 +4192,15 @@ mod tests {
             assert_eq!(entry.step_count, 6);
 
             let t = Instant::now();
-            let runs = service.runtime_history(target_id, 20).expect("runtime history");
+            let runs = service
+                .runtime_history(target_id, 20)
+                .expect("runtime history");
             hist_elapsed += t.elapsed();
             assert_eq!(runs.len(), 20);
-            assert!(runs.iter().all(|r| r.failed_nodes == vec!["step_3".to_string()]));
+            assert!(
+                runs.iter()
+                    .all(|r| r.failed_nodes == vec!["step_3".to_string()])
+            );
         }
 
         let catalog_speedup =

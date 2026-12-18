@@ -199,7 +199,12 @@ mod tests {
         assert!(!index.dirty.load(Ordering::Acquire));
 
         // Verify content is indexed-only (not duplicated in Tantivy docstore).
-        assert!(!index.schema.get_field_entry(index.content_field).is_stored());
+        assert!(
+            !index
+                .schema
+                .get_field_entry(index.content_field)
+                .is_stored()
+        );
 
         index.delete("doc-1").unwrap();
         assert!(index.dirty.load(Ordering::Acquire));

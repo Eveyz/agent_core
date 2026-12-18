@@ -149,11 +149,12 @@ impl ActiveAgentRuns {
             })
             .clone();
         let active = slot.active.lock();
-        if let Some(active) = active.as_ref() {
-            if (!peer_only || active.lane == AgentRunLane::Peer) && active.run_id == run_id {
-                active.cancel.cancel();
-                return true;
-            }
+        if let Some(active) = active.as_ref()
+            && (!peer_only || active.lane == AgentRunLane::Peer)
+            && active.run_id == run_id
+        {
+            active.cancel.cancel();
+            return true;
         }
         // Keep the active-state lock until the pending cancellation is stored.
         // `activate` takes the same locks in this order, closing the gap where
@@ -178,10 +179,10 @@ impl ActiveAgentRunLease {
             cancel,
             preempted: self.preempted.clone(),
         });
-        if self.slot.cancelled_run_ids.lock().remove(&run_id) {
-            if let Some(run) = active.as_ref() {
-                run.cancel.cancel();
-            }
+        if self.slot.cancelled_run_ids.lock().remove(&run_id)
+            && let Some(run) = active.as_ref()
+        {
+            run.cancel.cancel();
         }
         drop(active);
         self.run_id = Some(run_id);

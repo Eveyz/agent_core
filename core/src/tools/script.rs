@@ -195,18 +195,17 @@ Args: skill (string), script (string), args (optional JSON object converted to C
             .schema
             .as_object()
             .is_some_and(|obj| !obj.is_empty())
+            && let Ok(validator) = jsonschema::validator_for(&script_entry.schema)
         {
-            if let Ok(validator) = jsonschema::validator_for(&script_entry.schema) {
-                let errors: Vec<String> = validator
-                    .iter_errors(&script_args)
-                    .map(|e| e.to_string())
-                    .collect();
-                if !errors.is_empty() {
-                    anyhow::bail!(
-                        "invalid args for skill '{skill_name}' script '{script_name}': {}",
-                        errors.join("; ")
-                    );
-                }
+            let errors: Vec<String> = validator
+                .iter_errors(&script_args)
+                .map(|e| e.to_string())
+                .collect();
+            if !errors.is_empty() {
+                anyhow::bail!(
+                    "invalid args for skill '{skill_name}' script '{script_name}': {}",
+                    errors.join("; ")
+                );
             }
         }
 
@@ -401,11 +400,8 @@ impl SkillScriptTool {
             Err(_) => {
                 drop(pgid_guard);
                 let _ = child.start_kill();
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    child.wait(),
-                )
-                .await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await;
                 anyhow::bail!("script execution timed out after {timeout_secs}s");
             }
         }

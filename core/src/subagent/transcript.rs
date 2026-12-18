@@ -233,10 +233,7 @@ impl TranscriptRecorder {
     }
 
     fn persist(&self, outcome: TranscriptOutcome) -> Result<()> {
-        let trailing_partial = self
-            .partial_assistant
-            .as_deref()
-            .map(Message::assistant);
+        let trailing_partial = self.partial_assistant.as_deref().map(Message::assistant);
         let document = TranscriptDocumentRef {
             runtime_id: &self.runtime_id,
             scope: &self.scope,
@@ -285,14 +282,14 @@ impl TranscriptRecorder {
 
 impl Drop for TranscriptRecorder {
     fn drop(&mut self) {
-        if !self.finalized {
-            if let Err(error) = self.persist(TranscriptOutcome::Aborted) {
-                tracing::warn!(
-                    runtime_id = %self.runtime_id,
-                    error = %error,
-                    "Failed to persist aborted subagent transcript"
-                );
-            }
+        if !self.finalized
+            && let Err(error) = self.persist(TranscriptOutcome::Aborted)
+        {
+            tracing::warn!(
+                runtime_id = %self.runtime_id,
+                error = %error,
+                "Failed to persist aborted subagent transcript"
+            );
         }
     }
 }

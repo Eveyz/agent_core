@@ -827,34 +827,34 @@ impl<'a> ToolOrchestrator<'a> {
         };
 
         let mut modified_args = args;
-        if let Some(ref sid) = self.session_id {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert(
-                    "_session_id".to_string(),
-                    serde_json::Value::String(sid.clone()),
-                );
-            }
+        if let Some(ref sid) = self.session_id
+            && let Some(obj) = modified_args.as_object_mut()
+        {
+            obj.insert(
+                "_session_id".to_string(),
+                serde_json::Value::String(sid.clone()),
+            );
         }
-        if let Some(ref pid) = self.prompt_id {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert(
-                    "_prompt_id".to_string(),
-                    serde_json::Value::String(pid.clone()),
-                );
-            }
+        if let Some(ref pid) = self.prompt_id
+            && let Some(obj) = modified_args.as_object_mut()
+        {
+            obj.insert(
+                "_prompt_id".to_string(),
+                serde_json::Value::String(pid.clone()),
+            );
         }
-        if let Some(ref run_id) = self.run_id {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert("_parent_run_id".to_string(), Value::String(run_id.clone()));
-            }
+        if let Some(ref run_id) = self.run_id
+            && let Some(obj) = modified_args.as_object_mut()
+        {
+            obj.insert("_parent_run_id".to_string(), Value::String(run_id.clone()));
         }
-        if let Some(ref wd) = self.working_dir {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert(
-                    "_working_dir".to_string(),
-                    serde_json::Value::String(wd.clone()),
-                );
-            }
+        if let Some(ref wd) = self.working_dir
+            && let Some(obj) = modified_args.as_object_mut()
+        {
+            obj.insert(
+                "_working_dir".to_string(),
+                serde_json::Value::String(wd.clone()),
+            );
         }
         if let Some(obj) = modified_args.as_object_mut() {
             obj.insert(
@@ -1026,8 +1026,7 @@ fn build_approval_pattern(
                 let mut pattern = ToolPermissionPattern::simple(tool_name)
                     .with_commands(vec![format!("{prefix} *")]);
                 if !paths.is_empty() {
-                    pattern =
-                        pattern.with_paths(paths.iter().map(|s| (*s).to_string()).collect());
+                    pattern = pattern.with_paths(paths.iter().map(|s| (*s).to_string()).collect());
                 }
                 return pattern;
             }
@@ -1142,16 +1141,8 @@ fn extract_tool_paths(tool_name: &str, args: &Value) -> Vec<String> {
             out.dedup();
             out
         }
-        "webfetch"
-        | "tavily_search"
-        | "ask_user"
-        | "todo_write"
-        | "todo_read"
-        | "todo_list"
-        | "todo_update"
-        | "todo_clear"
-        | "subagent"
-        | "subagents" => Vec::new(),
+        "webfetch" | "tavily_search" | "ask_user" | "todo_write" | "todo_read" | "todo_list"
+        | "todo_update" | "todo_clear" | "subagent" | "subagents" => Vec::new(),
         _ => invocation_paths(args),
     }
 }

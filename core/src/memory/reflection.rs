@@ -808,10 +808,10 @@ pub(crate) fn resolve_real_project_root(
     if path == Path::new("/") || path == std::env::temp_dir() {
         return None;
     }
-    if let Some(home) = dirs::home_dir() {
-        if path == home {
-            return None;
-        }
+    if let Some(home) = dirs::home_dir()
+        && path == home
+    {
+        return None;
     }
 
     // Registered non-adhoc project sessions are always real project workspaces.
@@ -916,8 +916,7 @@ Rules:
     let _persist_guard = reflection_persistence_guard();
     agverse_md::save_agverse_backup(agverse_path, &original)
         .context("failed to save backup before reorganizing agverse.md")?;
-    write_atomic(agverse_path, &final_content)
-        .context("failed to write reorganized agverse.md")?;
+    write_atomic(agverse_path, &final_content).context("failed to write reorganized agverse.md")?;
 
     Ok(ReorganizeReport {
         before_chars,
@@ -930,10 +929,7 @@ Rules:
 fn strip_outer_markdown_fence(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .split_once('\n')
-            .map(|(_, body)| body)
-            .unwrap_or(rest);
+        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
         let stripped = after_lang.trim_end();
         if let Some(inner) = stripped.strip_suffix("```") {
             return inner.trim().to_string();
@@ -1061,12 +1057,12 @@ pub fn set_fact_pinned(storage: Storage, fact_key_or_short_id: &str, pinned: boo
 }
 
 fn target_agverse_path_for_scope(storage: &Storage, scope: &str, source_session: &str) -> PathBuf {
-    if scope == "project" && !source_session.is_empty() {
-        if let Ok(Some(root)) =
+    if scope == "project"
+        && !source_session.is_empty()
+        && let Ok(Some(root)) =
             ReflectionRepository::new(storage.clone()).session_project_root(source_session)
-        {
-            return root.join("agverse.md");
-        }
+    {
+        return root.join("agverse.md");
     }
     crate::paths::get_global_agverse_md_path()
 }
@@ -1194,11 +1190,7 @@ fn undo_memory_change_at(
 /// - `apply_new = false`: keep the pinned fact unchanged and dismiss the conflict.
 /// - `apply_new = true`: apply the proposed update/delete to the pinned fact & `agverse.md`
 ///   (preserving `pinned = 1` on updated facts).
-pub fn resolve_pinned_conflict(
-    storage: Storage,
-    change_id: &str,
-    apply_new: bool,
-) -> Result<bool> {
+pub fn resolve_pinned_conflict(storage: Storage, change_id: &str, apply_new: bool) -> Result<bool> {
     let global_path = crate::paths::get_global_agverse_md_path();
     resolve_pinned_conflict_at(storage, change_id, apply_new, Some(&global_path))
 }
@@ -1557,10 +1549,10 @@ impl ReflectionDaemon {
         }
         self.ensure_spawned();
         let guard = self.sender.lock();
-        if let Some(sender) = guard.as_ref() {
-            if let Err(e) = sender.try_send(DaemonCommand::NotifySession(session_id.to_string())) {
-                tracing::warn!(session_id, "reflection notification dropped: {e}");
-            }
+        if let Some(sender) = guard.as_ref()
+            && let Err(e) = sender.try_send(DaemonCommand::NotifySession(session_id.to_string()))
+        {
+            tracing::warn!(session_id, "reflection notification dropped: {e}");
         }
     }
 }
@@ -1626,13 +1618,12 @@ fn should_skip(role: &str, content: &str) -> bool {
     }
 
     // Tool output: pure stdout / exit codes
-    if role == "tool" {
-        if content.starts_with("stdout:")
+    if role == "tool"
+        && (content.starts_with("stdout:")
             || content.starts_with("exit code")
-            || content.starts_with("Output:")
-        {
-            return true;
-        }
+            || content.starts_with("Output:"))
+    {
+        return true;
     }
 
     // Pure error stack traces
@@ -1829,7 +1820,12 @@ async fn persist_reflection_output(
             "noop" | "" => continue,
 
             "delete" => {
-                let Some(target_id) = op.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                let Some(target_id) = op
+                    .target_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
                 let Some(target) = repository.find_active_fact_by_id(target_id)? else {
@@ -1883,10 +1879,16 @@ async fn persist_reflection_output(
             }
 
             "update" => {
-                let Some(target_id) = op.target_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                let Some(target_id) = op
+                    .target_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
-                let Some(new_text) = op.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                let Some(new_text) = op.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
                 let Some(target) = repository.find_active_fact_by_id(target_id)? else {
@@ -2001,7 +2003,8 @@ async fn persist_reflection_output(
             }
 
             "add" => {
-                let Some(raw_text) = op.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                let Some(raw_text) = op.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
                 let raw_section = op.section.as_deref().unwrap_or("");
@@ -2056,9 +2059,8 @@ async fn persist_reflection_output(
                         let conflicts = repository
                             .find_conflicting_active_facts(&section, raw_text)
                             .unwrap_or_default();
-                        if let Some(pinned_hit) = conflicts
-                            .iter()
-                            .find(|c| c.pinned && c.fact_key != key)
+                        if let Some(pinned_hit) =
+                            conflicts.iter().find(|c| c.pinned && c.fact_key != key)
                         {
                             let _ = repository.record_changelog(
                                 "conflict_pinned",
@@ -2183,10 +2185,8 @@ async fn persist_reflection_output(
         let _ = agverse_md::maintain_agverse_file(agverse_path);
     }
 
-    if project_dirty {
-        if let Some(ref path) = project_path {
-            write_atomic(path, &project_md)?;
-        }
+    if project_dirty && let Some(ref path) = project_path {
+        write_atomic(path, &project_md)?;
     }
 
     repository.complete_batch(batch, output.summary.trim(), claim_token)?;
@@ -2963,7 +2963,10 @@ This follows the requested schema."#;
             .unwrap();
         let repository = ReflectionRepository::new(storage.clone());
         repository.enable().unwrap();
-        let batch = repository.load_pending_batch("adhoc-1", 20).unwrap().unwrap();
+        let batch = repository
+            .load_pending_batch("adhoc-1", 20)
+            .unwrap()
+            .unwrap();
         let claim = repository.try_claim("adhoc-1", 2100).unwrap().unwrap();
         let memory = Arc::new(Mutex::new(
             crate::memory::MemoryManager::without_embedding(db_path.to_str().unwrap(), 2000, None)
@@ -2992,7 +2995,9 @@ This follows the requested schema."#;
                         op: "add".into(),
                         target_id: None,
                         section: Some("Global Coding Conventions".into()),
-                        text: Some("Always mark capturing Rust closures with explicit move.".into()),
+                        text: Some(
+                            "Always mark capturing Rust closures with explicit move.".into(),
+                        ),
                         reason: Some("cross-project convention".into()),
                     },
                 ],
@@ -3030,8 +3035,12 @@ This follows the requested schema."#;
         let db_path = dir.path().join("memory.db");
         let storage = crate::memory::storage::Storage::new(db_path.to_str().unwrap()).unwrap();
         let recall = crate::memory::recall::RecallMemory::without_embedding(storage.clone());
-        recall.store("s1", "user", "Use npm for JS projects", None).unwrap();
-        recall.store("s1", "user", "Always reply in Chinese", None).unwrap();
+        recall
+            .store("s1", "user", "Use npm for JS projects", None)
+            .unwrap();
+        recall
+            .store("s1", "user", "Always reply in Chinese", None)
+            .unwrap();
         let repository = ReflectionRepository::new(storage.clone());
         repository.enable().unwrap();
         let memory = Arc::new(Mutex::new(
@@ -3039,7 +3048,9 @@ This follows the requested schema."#;
                 .unwrap(),
         ));
         let agverse_path = dir.path().join("agverse.md");
-        tokio::fs::write(&agverse_path, "# User Preferences\n").await.unwrap();
+        tokio::fs::write(&agverse_path, "# User Preferences\n")
+            .await
+            .unwrap();
 
         // 1. Add two durable facts
         let batch1 = repository.load_pending_batch("s1", 20).unwrap().unwrap();
@@ -3076,14 +3087,29 @@ This follows the requested schema."#;
 
         let active = list_durable_facts(storage.clone(), 50).unwrap();
         assert_eq!(active.len(), 2);
-        let npm_fact = active.iter().find(|f| f.content.contains("npm")).unwrap().clone();
-        let zh_fact = active.iter().find(|f| f.content.contains("Chinese")).unwrap().clone();
+        let npm_fact = active
+            .iter()
+            .find(|f| f.content.contains("npm"))
+            .unwrap()
+            .clone();
+        let zh_fact = active
+            .iter()
+            .find(|f| f.content.contains("Chinese"))
+            .unwrap()
+            .clone();
 
         // Pin the language rule so background reflection cannot silently overwrite it
         assert!(set_fact_pinned(storage.clone(), &zh_fact.short_id, true).unwrap());
 
         // 2. Semantic UPDATE on unpinned npm -> pnpm AND attempted UPDATE on pinned Chinese -> English
-        recall.store("s1", "user", "Switch to pnpm; write this email in English", None).unwrap();
+        recall
+            .store(
+                "s1",
+                "user",
+                "Switch to pnpm; write this email in English",
+                None,
+            )
+            .unwrap();
         let batch2 = repository.load_pending_batch("s1", 20).unwrap().unwrap();
         let claim2 = repository.try_claim("s1", 2100).unwrap().unwrap();
         persist_reflection_output(
@@ -3125,15 +3151,23 @@ This follows the requested schema."#;
 
         let changes = list_memory_changes(storage.clone(), 20).unwrap();
         let update_change = changes.iter().find(|c| c.action == "update").unwrap();
-        let conflict = changes.iter().find(|c| c.action == "conflict_pinned").unwrap();
+        let conflict = changes
+            .iter()
+            .find(|c| c.action == "conflict_pinned")
+            .unwrap();
         assert_eq!(repository.status().unwrap().pinned_conflicts, 1);
 
         // 3. Dismiss pinned conflict (keep pinned fact)
-        assert!(resolve_pinned_conflict_at(storage.clone(), &conflict.id, false, Some(&agverse_path)).unwrap());
+        assert!(
+            resolve_pinned_conflict_at(storage.clone(), &conflict.id, false, Some(&agverse_path))
+                .unwrap()
+        );
         assert_eq!(repository.status().unwrap().pinned_conflicts, 0);
 
         // 4. Undo the unpinned update (pnpm -> restores npm!)
-        assert!(undo_memory_change_at(storage.clone(), &update_change.id, Some(&agverse_path)).unwrap());
+        assert!(
+            undo_memory_change_at(storage.clone(), &update_change.id, Some(&agverse_path)).unwrap()
+        );
         let md_undone = tokio::fs::read_to_string(&agverse_path).await.unwrap();
         assert!(md_undone.contains("Use npm for JS projects"));
         assert!(!md_undone.contains("Use pnpm for JS projects"));
@@ -3146,9 +3180,14 @@ This follows the requested schema."#;
         let storage = crate::memory::storage::Storage::new(db_path.to_str().unwrap()).unwrap();
         let recall = crate::memory::recall::RecallMemory::without_embedding(storage.clone());
         for i in 0..5 {
-            recall.store("s1", "user", &format!("msg {i}"), None).unwrap();
+            recall
+                .store("s1", "user", &format!("msg {i}"), None)
+                .unwrap();
         }
-        assert_eq!(reflection_status(storage.clone()).unwrap().pending_messages, 5);
+        assert_eq!(
+            reflection_status(storage.clone()).unwrap().pending_messages,
+            5
+        );
         let skipped = skip_reflection_backlog(storage.clone()).unwrap();
         assert_eq!(skipped, 5);
         assert_eq!(reflection_status(storage).unwrap().pending_messages, 0);

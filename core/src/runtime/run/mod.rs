@@ -53,7 +53,6 @@ use crate::config::ModelConfig;
 use crate::context::ContextEngine as Context;
 use crate::context::ContextUsageSnapshot;
 use crate::context_processor::ContextProcessor;
-use crate::runtime::guard::LoopGuard;
 use crate::error_recovery::{RecoveryContext, RecoveryEngine};
 use crate::hooks::HookRegistry;
 use crate::mode::AgentMode;
@@ -63,6 +62,7 @@ use crate::runtime::brain::{Brain, ExtraToolContext};
 use crate::runtime::command::RunCommand;
 use crate::runtime::event::{CacheMetrics, Envelope, RunEvent, RunEventEmit, RunId};
 use crate::runtime::execution::ExecutionState;
+use crate::runtime::guard::LoopGuard;
 use crate::runtime::input::InputResolver;
 use crate::runtime::state::RunState;
 use crate::runtime::steering::SteeringController;
@@ -498,14 +498,12 @@ impl Run {
             session_id.as_deref(),
             skill_manager.as_ref(),
             session_manager.as_ref(),
-        ) {
-            if let Ok(persisted) = sess_mgr.get_active_skills(sid) {
-                if !persisted.is_empty() {
-                    let mut mgr = sm.lock();
-                    let _ = mgr.restore_session_skills(sid, &persisted);
-                    last_persisted_skills = mgr.requested_skill_names_for(Some(sid));
-                }
-            }
+        ) && let Ok(persisted) = sess_mgr.get_active_skills(sid)
+            && !persisted.is_empty()
+        {
+            let mut mgr = sm.lock();
+            let _ = mgr.restore_session_skills(sid, &persisted);
+            last_persisted_skills = mgr.requested_skill_names_for(Some(sid));
         }
 
         // Seed shared snapshots so Context Usage / btw work before the first turn.
@@ -831,12 +829,12 @@ fn build_iteration_limit_summary(context: &Context, max_iterations: usize) -> St
     let mut total_tool_calls = 0;
 
     for msg in &messages {
-        if msg.role == Role::Assistant {
-            if let Some(ref calls) = msg.tool_calls {
-                for call in calls {
-                    *tool_counts.entry(&call.function.name).or_insert(0) += 1;
-                    total_tool_calls += 1;
-                }
+        if msg.role == Role::Assistant
+            && let Some(ref calls) = msg.tool_calls
+        {
+            for call in calls {
+                *tool_counts.entry(&call.function.name).or_insert(0) += 1;
+                total_tool_calls += 1;
             }
         }
     }

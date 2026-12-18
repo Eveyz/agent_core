@@ -103,7 +103,7 @@ fn strip_json_code_fence(raw: &str) -> &str {
             .strip_prefix("json")
             .or_else(|| rest.strip_prefix("JSON"))
             .unwrap_or(rest)
-            .trim_start_matches(|c: char| c == ' ' || c == '\t' || c == '\r' || c == '\n');
+            .trim_start_matches([' ', '\t', '\r', '\n']);
         let rest = rest.strip_suffix("```").unwrap_or(rest);
         return rest.trim();
     }
@@ -265,8 +265,12 @@ impl Run {
         )
         .await;
         if outcome.compacted && !self.cancel.is_cancelled() {
-            self.emit_context_compacted(&outcome.strategy, outcome.tokens_before, outcome.tokens_after)
-                .await;
+            self.emit_context_compacted(
+                &outcome.strategy,
+                outcome.tokens_before,
+                outcome.tokens_after,
+            )
+            .await;
         }
         debug_assert_eq!(
             self.full_transcript.len(),
@@ -506,10 +510,10 @@ impl Run {
         // 3. Fallback: chunked_drop_to_target so we always make real progress.
         let target_tokens = ((usable as f64 * target_ratio.clamp(0.25, 0.65)) as usize)
             .min(tokens_before.saturating_mul(2) / 3);
-        let dropped = self
-            .context
-            .chunked_drop_to_target(target_tokens, self.context.compressor.gradient_keep_recent.min(4))
-            > 0;
+        let dropped = self.context.chunked_drop_to_target(
+            target_tokens,
+            self.context.compressor.gradient_keep_recent.min(4),
+        ) > 0;
         if dropped {
             self.context.strip_thinking_after_compact();
             if !self.file_ledger.is_empty() {
@@ -803,7 +807,8 @@ mod tests {
         let s1 = parse_turn_summary(plain).expect("plain JSON");
         assert_eq!(s1.decisions, vec!["use WAL"]);
 
-        let fenced = "```json\n{\"decisions\":[\"keep prefix\"],\"facts\":[],\"open_items\":[]}\n```";
+        let fenced =
+            "```json\n{\"decisions\":[\"keep prefix\"],\"facts\":[],\"open_items\":[]}\n```";
         let s2 = parse_turn_summary(fenced).expect("fenced JSON");
         assert_eq!(s2.decisions, vec!["keep prefix"]);
 
@@ -831,19 +836,41 @@ mod tests {
         let mut engine = ContextEngine::new("id", 10_000);
         let payload = "alpha beta gamma delta ".repeat(500);
         engine.add(Message::user("turn 1"));
-        engine.add(Message::tool("c1".into(), payload.clone(), Some("grep".into())));
-        engine.add(Message::tool("c2".into(), payload.clone(), Some("grep".into())));
-        engine.add(Message::tool("c3".into(), payload.clone(), Some("grep".into())));
+        engine.add(Message::tool(
+            "c1".into(),
+            payload.clone(),
+            Some("grep".into()),
+        ));
+        engine.add(Message::tool(
+            "c2".into(),
+            payload.clone(),
+            Some("grep".into()),
+        ));
+        engine.add(Message::tool(
+            "c3".into(),
+            payload.clone(),
+            Some("grep".into()),
+        ));
         engine.add(Message::user("turn 2"));
         engine.add(Message::assistant("working"));
 
         let before = engine.current_token_count();
         let usable = usable_input_budget(10_000, Some(3_000));
-        assert!(before >= (usable as f64 * 0.8) as usize, "before={before}, usable={usable}");
-        assert!(before < 8_000, "before={before} should be below raw 80% to prove bug fix");
+        assert!(
+            before >= (usable as f64 * 0.8) as usize,
+            "before={before}, usable={usable}"
+        );
+        assert!(
+            before < 8_000,
+            "before={before} should be below raw 80% to prove bug fix"
+        );
 
         let res = engine.trim_to_fit_with_budget(usable);
-        assert!(res.stages_ran.contains(&"dedupCompact"), "stages={:?}", res.stages_ran);
+        assert!(
+            res.stages_ran.contains(&"dedupCompact"),
+            "stages={:?}",
+            res.stages_ran
+        );
         assert!(res.tokens_after < before);
     }
 
@@ -871,8 +898,14 @@ mod tests {
         let client = OpenAIClient::new(model);
         let mut engine = ContextEngine::new("id", 10_000);
         for i in 0..8 {
-            engine.add(Message::user(&format!("turn {i} {}", "payload ".repeat(60))));
-            engine.add(Message::assistant(&format!("reply {i} {}", "detail ".repeat(60))));
+            engine.add(Message::user(&format!(
+                "turn {i} {}",
+                "payload ".repeat(60)
+            )));
+            engine.add(Message::assistant(&format!(
+                "reply {i} {}",
+                "detail ".repeat(60)
+            )));
         }
         let len_before = engine.len();
         let ledger = FileLedger::new();

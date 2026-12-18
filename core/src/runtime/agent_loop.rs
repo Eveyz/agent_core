@@ -159,12 +159,9 @@ pub fn apply_compact_with_output_budget(
 ) {
     match policy.compact {
         CompactMode::TrimToFit => {
-            let usable = crate::context::usable_input_budget(
-                context.max_tokens(),
-                max_output_tokens,
-            );
-            let threshold =
-                (usable as f64 * context.compressor.auto_compact_threshold) as usize;
+            let usable =
+                crate::context::usable_input_budget(context.max_tokens(), max_output_tokens);
+            let threshold = (usable as f64 * context.compressor.auto_compact_threshold) as usize;
             // O(1) fast path: when under threshold, skip compaction pipeline completely.
             if context.current_token_count() < threshold {
                 return;
@@ -217,7 +214,7 @@ fn join_continuation(prefix: &str, continuation: &str) -> String {
         if !prefix.is_char_boundary(prefix_start) || !continuation.is_char_boundary(byte_len) {
             continue;
         }
-        if &prefix[prefix_start..] == &continuation[..byte_len] {
+        if prefix[prefix_start..] == continuation[..byte_len] {
             best_overlap = byte_len;
         }
     }
@@ -368,7 +365,7 @@ pub async fn run_model_phase(call: ModelCall<'_>) -> Result<CollectedStream> {
                 }
 
                 let model_err = err.downcast_ref::<ModelCallError>();
-                let is_retryable = model_err.map_or(true, ModelCallError::is_retryable);
+                let is_retryable = model_err.is_none_or(ModelCallError::is_retryable);
                 tracing::warn!(
                     attempt,
                     retryable = is_retryable,
@@ -637,7 +634,8 @@ pub async fn collect_model_stream(
                 text_buffer.push_str(&delta);
                 partial.text.push_str(&delta);
                 if let Some(on_partial) = callbacks.on_partial
-                    && last_partial_emit.is_none_or(|t| now.duration_since(t) >= PARTIAL_CHECKPOINT_INTERVAL)
+                    && last_partial_emit
+                        .is_none_or(|t| now.duration_since(t) >= PARTIAL_CHECKPOINT_INTERVAL)
                 {
                     on_partial(partial);
                     last_partial_emit = Some(now);
@@ -676,7 +674,8 @@ pub async fn collect_model_stream(
                 thinking_buffer.push_str(&delta);
                 partial.thinking.push_str(&delta);
                 if let Some(on_partial) = callbacks.on_partial
-                    && last_partial_emit.is_none_or(|t| now.duration_since(t) >= PARTIAL_CHECKPOINT_INTERVAL)
+                    && last_partial_emit
+                        .is_none_or(|t| now.duration_since(t) >= PARTIAL_CHECKPOINT_INTERVAL)
                 {
                     on_partial(partial);
                     last_partial_emit = Some(now);
@@ -699,23 +698,23 @@ pub async fn collect_model_stream(
                     &mut max_gap_from,
                     &mut max_gap_to,
                 );
-                if let Some(blob) = encrypted_content {
-                    if !blob.is_empty() {
-                        reasoning_blob.encrypted_content = Some(blob);
+                if let Some(blob) = encrypted_content
+                    && !blob.is_empty()
+                {
+                    reasoning_blob.encrypted_content = Some(blob);
+                }
+                if let Some(sig) = signature
+                    && !sig.is_empty()
+                {
+                    match &mut reasoning_blob.signature {
+                        Some(existing) => existing.push_str(&sig),
+                        None => reasoning_blob.signature = Some(sig),
                     }
                 }
-                if let Some(sig) = signature {
-                    if !sig.is_empty() {
-                        match &mut reasoning_blob.signature {
-                            Some(existing) => existing.push_str(&sig),
-                            None => reasoning_blob.signature = Some(sig),
-                        }
-                    }
-                }
-                if let Some(s) = summary {
-                    if !s.is_empty() {
-                        reasoning_blob.summary = Some(s);
-                    }
+                if let Some(s) = summary
+                    && !s.is_empty()
+                {
+                    reasoning_blob.summary = Some(s);
                 }
             }
             StreamEvent::ToolCallDelta { .. } => {
@@ -749,10 +748,10 @@ pub async fn collect_model_stream(
                     );
                 }
                 if let Some(notify) = accumulator.push(event) {
-                    if first_tool_name.is_none() {
-                        if let Some(ref name) = notify.name {
-                            first_tool_name = Some(name.clone());
-                        }
+                    if first_tool_name.is_none()
+                        && let Some(ref name) = notify.name
+                    {
+                        first_tool_name = Some(name.clone());
                     }
                     if first_preparing_ms.is_none() {
                         first_preparing_ms = Some(since);
@@ -937,11 +936,7 @@ fn estimate_output_tokens(text: &str, thinking: &str, tool_args_bytes: usize) ->
         (ascii as f64 / 4.0) + (non_ascii as f64 / 1.5)
     };
     let total = count_str(text) + count_str(thinking) + (tool_args_bytes as f64 / 4.0);
-    if total <= 0.0 {
-        0
-    } else {
-        total.ceil() as u64
-    }
+    if total <= 0.0 { 0 } else { total.ceil() as u64 }
 }
 
 async fn next_event<S>(
@@ -1401,10 +1396,7 @@ mod tests {
             join_continuation("Hello world", "world, welcome!"),
             "Hello world, welcome!"
         );
-        assert_eq!(
-            join_continuation("Hello", "Hello, world!"),
-            "Hello, world!"
-        );
+        assert_eq!(join_continuation("Hello", "Hello, world!"), "Hello, world!");
         assert_eq!(
             join_continuation("第一部分内容结束", "内容结束，继续第二部分"),
             "第一部分内容结束，继续第二部分"

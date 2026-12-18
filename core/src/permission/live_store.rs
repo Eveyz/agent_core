@@ -151,7 +151,9 @@ impl LivePermissionStore {
         let mut guard = self.inner.write();
         guard.compiled = Arc::new(CompiledConfigIndex::from_config(&config));
         guard.sandbox_spec = Arc::new(OsSandboxSpec::from_config(&config));
-        guard.global_whitelist.load_persistent(config.whitelist.clone());
+        guard
+            .global_whitelist
+            .load_persistent(config.whitelist.clone());
         guard.config = config;
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -281,7 +283,10 @@ impl LivePermissionStore {
             let mut guard = self.inner.write();
             let wl = guard.project_whitelists.entry(canon.clone()).or_default();
             wl.add(entry);
-            wl.project_entries().into_iter().cloned().collect::<Vec<_>>()
+            wl.project_entries()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
         };
         let path = project_permissions_path(&canon);
         persist_whitelist_to_toml(&path, &entries_to_save)?;
@@ -436,7 +441,11 @@ impl LivePermissionStore {
             if removed {
                 guard.compiled = Arc::new(CompiledConfigIndex::from_config(&guard.config));
             }
-            (removed, guard.config_path.clone(), guard.config.blacklist.clone())
+            (
+                removed,
+                guard.config_path.clone(),
+                guard.config.blacklist.clone(),
+            )
         };
         if removed {
             self.version.fetch_add(1, Ordering::Release);

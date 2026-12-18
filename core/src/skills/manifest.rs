@@ -235,10 +235,10 @@ impl SkillManifest {
 
     fn from_markdown(content: &str, file_path: &std::path::Path) -> Result<Self> {
         let stripped = content.strip_prefix('\u{feff}').unwrap_or(content);
-        if !stripped
+        if stripped
             .lines()
             .next()
-            .is_some_and(|line| line.trim() == "---")
+            .is_none_or(|line| line.trim() != "---")
         {
             anyhow::bail!("Skill file must start with YAML frontmatter (---)");
         }
@@ -371,7 +371,10 @@ impl SkillManifest {
         } else {
             format!(" [{}]", truncate_single_line(&extras.join(" | "), 120))
         };
-        format!("- **{}** (p{}): {}{}", self.name, self.priority, desc, extras_str)
+        format!(
+            "- **{}** (p{}): {}{}",
+            self.name, self.priority, desc, extras_str
+        )
     }
 }
 
@@ -380,7 +383,10 @@ fn truncate_single_line(s: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         collapsed
     } else {
-        let kept: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+        let kept: String = collapsed
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
         format!("{kept}…")
     }
 }
@@ -460,11 +466,7 @@ fn strip_inline_comment(val: &str) -> &str {
             in_double = !in_double;
             continue;
         }
-        if !in_single
-            && !in_double
-            && b == b'#'
-            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-        {
+        if !in_single && !in_double && b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
             return val[..i].trim_end();
         }
     }
@@ -529,7 +531,12 @@ fn is_block_scalar_indicator(val: &str) -> Option<bool> {
     }
 }
 
-fn consume_block_scalar(lines: &[&str], idx: &mut usize, parent_indent: usize, folded: bool) -> String {
+fn consume_block_scalar(
+    lines: &[&str],
+    idx: &mut usize,
+    parent_indent: usize,
+    folded: bool,
+) -> String {
     let mut raw_lines: Vec<&str> = Vec::new();
     let mut min_indent: Option<usize> = None;
 
@@ -650,7 +657,9 @@ fn parse_yaml_frontmatter(content: &str) -> Result<SkillManifest> {
         ProvidesTools,
         AllowedTools,
         /// Nested block under an unrecognized top-level key (e.g. `metadata:`).
-        IgnoreBlock { parent_indent: usize },
+        IgnoreBlock {
+            parent_indent: usize,
+        },
         /// Parsing `scripts:` section — accumulating fields for one ScriptEntry.
         Scripts {
             parent_indent: usize,
@@ -688,10 +697,9 @@ fn parse_yaml_frontmatter(content: &str) -> Result<SkillManifest> {
             if !still_in_scripts {
                 if let ListMode::Scripts { current, .. } =
                     std::mem::replace(&mut list_mode, ListMode::None)
+                    && !current.name.is_empty()
                 {
-                    if !current.name.is_empty() {
-                        scripts.push(current);
-                    }
+                    scripts.push(current);
                 }
                 // Fall through to parse this top-level key normally!
             } else {
@@ -700,10 +708,9 @@ fn parse_yaml_frontmatter(content: &str) -> Result<SkillManifest> {
                     let prev_parent = parent_indent;
                     if let ListMode::Scripts { current, .. } =
                         std::mem::replace(&mut list_mode, ListMode::None)
+                        && !current.name.is_empty()
                     {
-                        if !current.name.is_empty() {
-                            scripts.push(current);
-                        }
+                        scripts.push(current);
                     }
                     let script_name = unquote_yaml_scalar(after_dash);
                     list_mode = ListMode::Scripts {
@@ -720,7 +727,10 @@ fn parse_yaml_frontmatter(content: &str) -> Result<SkillManifest> {
                 }
 
                 // Sub-field of the current script entry.
-                if let ListMode::Scripts { ref mut current, .. } = list_mode {
+                if let ListMode::Scripts {
+                    ref mut current, ..
+                } = list_mode
+                {
                     if let Some(val) = line.strip_prefix("description:") {
                         current.description = parse_scalar_or_block(val, &lines, &mut idx, indent);
                     } else if let Some(val) = line.strip_prefix("file:") {
@@ -892,10 +902,10 @@ fn parse_yaml_frontmatter(content: &str) -> Result<SkillManifest> {
     }
 
     // Flush final script entry if one was being accumulated.
-    if let ListMode::Scripts { current, .. } = list_mode {
-        if !current.name.is_empty() {
-            scripts.push(current);
-        }
+    if let ListMode::Scripts { current, .. } = list_mode
+        && !current.name.is_empty()
+    {
+        scripts.push(current);
     }
 
     Ok(SkillManifest {
@@ -1232,7 +1242,10 @@ Body text here
             m.description,
             "Multi-line folded description covering --- dashes safely."
         );
-        assert_eq!(m.version, "3.1", "nested metadata.version must not clobber top-level version");
+        assert_eq!(
+            m.version, "3.1",
+            "nested metadata.version must not clobber top-level version"
+        );
         assert_eq!(m.priority, 42);
         assert!(m.disable_model_invocation);
         assert!(!m.user_invocable);

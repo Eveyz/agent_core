@@ -87,16 +87,13 @@ Format: {{"confidence": 0.9, "rule": "Use early returns instead of nested if sta
             .trim_end_matches("```")
             .trim();
 
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(clean_response) {
-            if let Some(conf) = parsed["confidence"].as_f64() {
-                if conf > 0.7 {
-                    if let Some(rule) = parsed["rule"].as_str() {
-                        if !rule.is_empty() {
-                            return Ok(Some(rule.to_string()));
-                        }
-                    }
-                }
-            }
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(clean_response)
+            && let Some(conf) = parsed["confidence"].as_f64()
+            && conf > 0.7
+            && let Some(rule) = parsed["rule"].as_str()
+            && !rule.is_empty()
+        {
+            return Ok(Some(rule.to_string()));
         }
 
         Ok(None)

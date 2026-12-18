@@ -78,11 +78,11 @@ impl WorkflowContext {
 
             if mapping.pass_through {
                 input.insert(key, upstream);
-            } else if let Some(source_field) = mapping.source_field {
-                if let Some(val) = upstream.get(&source_field) {
-                    let target = mapping.target_field.unwrap_or(source_field);
-                    input.insert(target, val.clone());
-                }
+            } else if let Some(source_field) = mapping.source_field
+                && let Some(val) = upstream.get(&source_field)
+            {
+                let target = mapping.target_field.unwrap_or(source_field);
+                input.insert(target, val.clone());
             }
         }
 

@@ -119,10 +119,10 @@ impl Digester {
                     }
                 }
                 DigestEventKind::ToolEnd => {
-                    if let Some(ref name) = ev.tool_name {
-                        if let Some(t) = current_turn {
-                            per_turn.entry(t).or_default().push(name.clone());
-                        }
+                    if let Some(ref name) = ev.tool_name
+                        && let Some(t) = current_turn
+                    {
+                        per_turn.entry(t).or_default().push(name.clone());
                     }
                 }
                 _ => {}

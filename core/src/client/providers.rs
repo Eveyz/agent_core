@@ -231,7 +231,7 @@ fn build_chat_completions_body_with_base_url(
             return false;
         }
         let before_last_user = last_user_idx.is_some_and(|u| idx < u);
-        let prose_only_followed = !m.tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+        let prose_only_followed = m.tool_calls.as_ref().is_none_or(|c| c.is_empty())
             && is_post_prose_nudge(messages.get(idx + 1));
         before_last_user || prose_only_followed
     });
@@ -241,7 +241,7 @@ fn build_chat_completions_body_with_base_url(
     // the prior assistant response. Normalize those to `role: "user"` on the wire.
     let has_post_prose_system = messages.windows(2).any(|pair| {
         pair[0].role == Role::Assistant
-            && !pair[0].tool_calls.as_ref().is_some_and(|c| !c.is_empty())
+            && pair[0].tool_calls.as_ref().is_none_or(|c| c.is_empty())
             && is_post_prose_nudge(Some(&pair[1]))
     });
     let api_messages = if has_images
@@ -293,8 +293,8 @@ fn build_chat_completions_body_with_base_url(
             }
             let include_reasoning =
                 emit_reasoning_content && last_user_idx.is_some_and(|u| idx > u);
-            let is_prose_only_assistant = msg.role == Role::Assistant
-                && !msg.tool_calls.as_ref().is_some_and(|c| !c.is_empty());
+            let is_prose_only_assistant =
+                msg.role == Role::Assistant && msg.tool_calls.as_ref().is_none_or(|c| c.is_empty());
             let strip_historical_think = last_user_idx.is_some_and(|u| idx < u)
                 || (is_prose_only_assistant && is_post_prose_nudge(messages.get(idx + 1)));
             out.push(chat_completions_message_value(
@@ -673,13 +673,13 @@ fn build_responses_body(
     for (idx, msg) in messages.iter().enumerate() {
         match msg.role {
             Role::System => {
-                if let Some(content) = msg.content.as_deref() {
-                    if !content.is_empty() {
-                        input.push(json!({
-                            "role": "system",
-                            "content": content,
-                        }));
-                    }
+                if let Some(content) = msg.content.as_deref()
+                    && !content.is_empty()
+                {
+                    input.push(json!({
+                        "role": "system",
+                        "content": content,
+                    }));
                 }
             }
             Role::User => {
@@ -693,21 +693,19 @@ fn build_responses_body(
             Role::Assistant => {
                 // Opaque reasoning item first (Codex / Responses requirement in tool loops).
                 let mut has_opaque_reasoning = false;
-                if let Some(ref reasoning) = msg.reasoning {
-                    if let Some(ref blob) = reasoning.encrypted_content {
-                        if !blob.is_empty() {
-                            has_opaque_reasoning = true;
-                            let mut item = json!({
-                                "type": "reasoning",
-                                "encrypted_content": blob,
-                            });
-                            if let Some(ref summary) = reasoning.summary {
-                                item["summary"] =
-                                    json!([{ "type": "summary_text", "text": summary }]);
-                            }
-                            input.push(item);
-                        }
+                if let Some(ref reasoning) = msg.reasoning
+                    && let Some(ref blob) = reasoning.encrypted_content
+                    && !blob.is_empty()
+                {
+                    has_opaque_reasoning = true;
+                    let mut item = json!({
+                        "type": "reasoning",
+                        "encrypted_content": blob,
+                    });
+                    if let Some(ref summary) = reasoning.summary {
+                        item["summary"] = json!([{ "type": "summary_text", "text": summary }]);
                     }
+                    input.push(item);
                 }
                 // Responses-compatible providers may return plaintext thinking
                 // without an opaque blob. Preserve that active-loop state as
@@ -850,7 +848,10 @@ fn push_anthropic_user_blocks(api_messages: &mut Vec<Value>, new_blocks: Vec<Val
     if let Some(last) = api_messages.last_mut()
         && last.get("role").and_then(|r| r.as_str()) == Some("user")
     {
-        let existing = last.get_mut("content").map(Value::take).unwrap_or(Value::Null);
+        let existing = last
+            .get_mut("content")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
         let mut merged = anthropic_blocks_from_content(existing);
         merged.extend(new_blocks);
         last["content"] = Value::Array(merged);
@@ -875,7 +876,10 @@ fn push_anthropic_assistant_blocks(api_messages: &mut Vec<Value>, new_blocks: Ve
     if let Some(last) = api_messages.last_mut()
         && last.get("role").and_then(|r| r.as_str()) == Some("assistant")
     {
-        let existing = last.get_mut("content").map(Value::take).unwrap_or(Value::Null);
+        let existing = last
+            .get_mut("content")
+            .map(Value::take)
+            .unwrap_or(Value::Null);
         let mut merged = anthropic_blocks_from_content(existing);
         merged.extend(new_blocks);
         last["content"] = Value::Array(merged);
@@ -1451,7 +1455,11 @@ mod tests {
             Message::system("sys"),
             Message::user("inspect repo"),
             assistant,
-            Message::tool("call_1".into(), "[package]".into(), Some("read_file".into())),
+            Message::tool(
+                "call_1".into(),
+                "[package]".into(),
+                Some("read_file".into()),
+            ),
         ];
 
         let body = build_chat_completions_body_with_base_url(
@@ -1479,7 +1487,11 @@ mod tests {
             None,
             false,
         );
-        assert!(openai_body["messages"][2].get("reasoning_content").is_none());
+        assert!(
+            openai_body["messages"][2]
+                .get("reasoning_content")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1532,7 +1544,11 @@ mod tests {
             Message::system("sys"),
             Message::user("check repo"),
             turn1_tool_asst.clone(),
-            Message::tool("call_1".into(), "[package]".into(), Some("read_file".into())),
+            Message::tool(
+                "call_1".into(),
+                "[package]".into(),
+                Some("read_file".into()),
+            ),
         ];
         let body_t1 = build_chat_completions_body_with_base_url(
             Some("https://api.deepseek.com/v1"),
@@ -1555,7 +1571,11 @@ mod tests {
             Message::system("sys"),
             Message::user("check repo"),
             turn1_tool_asst,
-            Message::tool("call_1".into(), "[package]".into(), Some("read_file".into())),
+            Message::tool(
+                "call_1".into(),
+                "[package]".into(),
+                Some("read_file".into()),
+            ),
             turn1_final,
             Message::user("follow up question"),
         ];
@@ -1672,10 +1692,7 @@ mod tests {
 
         let (mime, b64) = image_base64_parts(&img).expect("cached parts should succeed");
         assert_eq!(mime, "image/png");
-        assert_eq!(
-            first_url,
-            format!("data:{mime};base64,{b64}")
-        );
+        assert_eq!(first_url, format!("data:{mime};base64,{b64}"));
     }
 
     #[test]

@@ -113,24 +113,21 @@ leading `N\\t` prefix before using a line as `old_string` for `edit`."
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let tail = match args.get("tail") {
-            Some(v) if !v.is_null() => Some(
-                v.as_u64()
-                    .context("'tail' must be a positive integer")? as usize,
-            ),
+            Some(v) if !v.is_null() => {
+                Some(v.as_u64().context("'tail' must be a positive integer")? as usize)
+            }
             _ => None,
         };
         let explicit_offset = match args.get("offset") {
-            Some(v) if !v.is_null() => Some(
-                v.as_u64()
-                    .context("'offset' must be a positive integer")? as usize,
-            ),
+            Some(v) if !v.is_null() => {
+                Some(v.as_u64().context("'offset' must be a positive integer")? as usize)
+            }
             _ => None,
         };
         let explicit_limit = match args.get("limit") {
-            Some(v) if !v.is_null() => Some(
-                v.as_u64()
-                    .context("'limit' must be a positive integer")? as usize,
-            ),
+            Some(v) if !v.is_null() => {
+                Some(v.as_u64().context("'limit' must be a positive integer")? as usize)
+            }
             _ => None,
         };
         let explicit_end_line = match args.get("end_line") {
@@ -542,8 +539,9 @@ fn read_tail(
             }
             let mut decoded = Vec::with_capacity(ring.len());
             for (ln, bytes) in ring {
-                let s = std::str::from_utf8(&bytes)
-                    .with_context(|| format!("failed to read file as UTF-8: {resolved_path_str}"))?;
+                let s = std::str::from_utf8(&bytes).with_context(|| {
+                    format!("failed to read file as UTF-8: {resolved_path_str}")
+                })?;
                 let trimmed = s.strip_suffix('\n').unwrap_or(s);
                 let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
                 decoded.push((Some(ln), trimmed.to_string()));
@@ -800,7 +798,10 @@ fn read_outline(
 }
 
 fn extract_outline_entry(lang: OutlineLang, line: &str) -> Option<String> {
-    let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -917,18 +918,14 @@ fn extract_outline_entry(lang: OutlineLang, line: &str) -> Option<String> {
                 || trimmed.starts_with("### ")
                 || trimmed.starts_with("#### ")
         }
-        OutlineLang::TomlIni => {
-            indent == 0 && trimmed.starts_with('[') && trimmed.ends_with(']')
-        }
+        OutlineLang::TomlIni => indent == 0 && trimmed.starts_with('[') && trimmed.ends_with(']'),
         OutlineLang::Yaml => {
             indent == 0
                 && !trimmed.starts_with('#')
                 && !trimmed.starts_with('-')
                 && trimmed.contains(':')
         }
-        OutlineLang::Json => {
-            indent <= 2 && trimmed.starts_with('"') && trimmed.contains("\":")
-        }
+        OutlineLang::Json => indent <= 2 && trimmed.starts_with('"') && trimmed.contains("\":"),
         OutlineLang::Generic => {
             indent <= 4
                 && (trimmed.starts_with("fn ")
@@ -967,10 +964,10 @@ fn strip_rust_visibility(s: &str) -> &str {
     if let Some(rest) = s.strip_prefix("pub ") {
         return rest;
     }
-    if let Some(rest) = s.strip_prefix("pub(") {
-        if let Some(close) = rest.find(") ") {
-            return &rest[close + 2..];
-        }
+    if let Some(rest) = s.strip_prefix("pub(")
+        && let Some(close) = rest.find(") ")
+    {
+        return &rest[close + 2..];
     }
     s
 }
@@ -1047,7 +1044,10 @@ mod tests {
         assert!(out.contains("line 200"));
         assert!(!out.contains("line 201"));
         assert!(out.contains("offset=201"), "out={out}");
-        assert!(out.contains("outline=true"), "large remainder should suggest outline: {out}");
+        assert!(
+            out.contains("outline=true"),
+            "large remainder should suggest outline: {out}"
+        );
     }
 
     #[tokio::test]
@@ -1146,7 +1146,11 @@ mod tests {
             .await
             .unwrap();
         assert!(out.len() <= MAX_OUTPUT_CHARS + 512, "len={}", out.len());
-        assert!(out.contains("Output truncated at"), "out_tail={}", &out[out.len().saturating_sub(200)..]);
+        assert!(
+            out.contains("Output truncated at"),
+            "out_tail={}",
+            &out[out.len().saturating_sub(200)..]
+        );
     }
 
     #[tokio::test]
@@ -1187,7 +1191,10 @@ mod tests {
             .execute(json!({"path": p.to_string_lossy()}))
             .await
             .unwrap();
-        assert_eq!(out, format!("[Lines 0-0 of 0 in '{}']\n", p.to_string_lossy()));
+        assert_eq!(
+            out,
+            format!("[Lines 0-0 of 0 in '{}']\n", p.to_string_lossy())
+        );
     }
 
     #[tokio::test]
@@ -1302,8 +1309,14 @@ impl Engine {
         assert!(out_rs.contains("3\tpub struct Engine"), "out={out_rs}");
         assert!(out_rs.contains("7\timpl Engine"), "out={out_rs}");
         assert!(out_rs.contains("8\t  pub fn new() -> Self"), "out={out_rs}");
-        assert!(out_rs.contains("12\t  async fn run(&mut self)"), "out={out_rs}");
-        assert!(!out_rs.contains("Self { x: 0 }"), "outline should omit bodies");
+        assert!(
+            out_rs.contains("12\t  async fn run(&mut self)"),
+            "out={out_rs}"
+        );
+        assert!(
+            !out_rs.contains("Self { x: 0 }"),
+            "outline should omit bodies"
+        );
 
         let md = "# Top\nIntro\n```bash\n# not a heading\n```\n## Section Two\nText\n";
         let p_md = write_tmp("sample_outline.md", md);
@@ -1313,6 +1326,9 @@ impl Engine {
             .unwrap();
         assert!(out_md.contains("1\t# Top"), "out={out_md}");
         assert!(out_md.contains("6\t## Section Two"), "out={out_md}");
-        assert!(!out_md.contains("# not a heading"), "must ignore fenced code blocks: {out_md}");
+        assert!(
+            !out_md.contains("# not a heading"),
+            "must ignore fenced code blocks: {out_md}"
+        );
     }
 }

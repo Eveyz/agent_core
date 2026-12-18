@@ -125,28 +125,25 @@ impl ArchivalMemory {
         // FTS5 pre-filter: collect candidate rowids
         let mut candidates = std::collections::HashSet::new();
 
-        if let Some(fts_query) = build_fts_query(query_text) {
-            if let Ok(mut stmt) = db.prepare_cached(
+        if let Some(fts_query) = build_fts_query(query_text)
+            && let Ok(mut stmt) = db.prepare_cached(
                 "SELECT rowid FROM archival_memory_fts WHERE archival_memory_fts MATCH ?1 LIMIT 50",
-            ) {
-                if let Ok(rows) =
-                    stmt.query_map(rusqlite::params![fts_query], |row| row.get::<_, i64>(0))
-                {
-                    for row in rows.flatten() {
-                        candidates.insert(row);
-                    }
-                }
+            )
+            && let Ok(rows) =
+                stmt.query_map(rusqlite::params![fts_query], |row| row.get::<_, i64>(0))
+        {
+            for row in rows.flatten() {
+                candidates.insert(row);
             }
         }
 
         // Always include recent records for recency
         if let Ok(mut stmt) = db
             .prepare_cached("SELECT rowid FROM archival_memory ORDER BY created_at DESC LIMIT 100")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0))
         {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, i64>(0)) {
-                for row in rows.flatten() {
-                    candidates.insert(row);
-                }
+            for row in rows.flatten() {
+                candidates.insert(row);
             }
         }
 

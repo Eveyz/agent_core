@@ -417,7 +417,7 @@ impl ChannelRoom {
         self.cancellations
             .lock()
             .entry(run_id.to_string())
-            .or_insert_with(CancellationToken::new)
+            .or_default()
             .clone()
     }
 
@@ -425,7 +425,7 @@ impl ChannelRoom {
         self.cancellations
             .lock()
             .entry(run_id.to_string())
-            .or_insert_with(CancellationToken::new)
+            .or_default()
             .cancel();
     }
 
@@ -584,7 +584,9 @@ impl ChannelRoom {
     }
 
     pub fn observe(&self, channel_id: &str, cursor: ObserveCursor) -> Result<RoomDelta> {
-        let entries = self.store.entries_after(channel_id, cursor.entry_sequence)?;
+        let entries = self
+            .store
+            .entries_after(channel_id, cursor.entry_sequence)?;
         let live = self.live.lock();
         let state = live.get(channel_id);
         let overlay_revision = state.map(|s| s.revision).unwrap_or(0);
@@ -774,8 +776,7 @@ impl ChannelRoom {
                 && batch.len() < MAX_PARALLEL_SPEAKERS
             {
                 let now = self.clock.now_rfc3339();
-                let mut seen: HashSet<String> =
-                    batch.iter().map(|t| t.agent_id.clone()).collect();
+                let mut seen: HashSet<String> = batch.iter().map(|t| t.agent_id.clone()).collect();
                 for turn in turns
                     .into_iter()
                     .filter(|t| t.status == AgentTurnStatus::Queued)
@@ -990,7 +991,7 @@ impl ChannelRoom {
             .into_iter()
             .any(|turn| turn.status == AgentTurnStatus::Running);
         if remaining_running {
-            return Ok(self.store.run(run_id)?);
+            return self.store.run(run_id);
         }
         if let Some(next) = next_queued_turn(&self.storage, run_id)? {
             set_current_speaker(&self.storage, run_id, &next.agent_id, &now)?;
@@ -1031,10 +1032,7 @@ impl ChannelRoom {
             return Ok(false);
         }
         let turns = load_turns(&self.storage, &run.id)?;
-        let lead_turns = turns
-            .iter()
-            .filter(|t| t.agent_id == lead)
-            .count();
+        let lead_turns = turns.iter().filter(|t| t.agent_id == lead).count();
         // Only synthesize if Lead started the run (1 turn so far) and hasn't already wrapped up.
         if lead_turns != 1 {
             return Ok(false);
@@ -1042,9 +1040,7 @@ impl ChannelRoom {
         let delegated_specialists: HashSet<&str> = turns
             .iter()
             .filter(|t| {
-                t.agent_id != lead
-                    && t.depth >= 1
-                    && t.status == AgentTurnStatus::Completed
+                t.agent_id != lead && t.depth >= 1 && t.status == AgentTurnStatus::Completed
             })
             .map(|t| t.agent_id.as_str())
             .collect();
@@ -1342,17 +1338,17 @@ impl ChannelRoom {
         let (run_id, status, queue_position) =
             insert_run_tx(&tx, &channel, &user_post, &plan, &now)?;
         let first_turn_id = insert_turns_tx(&tx, &run_id, &plan)?;
-        if status == ChannelRunStatus::Running {
-            if let (Some(first), Some(turn_id)) = (plan.agent_ids.first(), first_turn_id) {
-                tx.execute(
-                    "UPDATE channel_runs SET current_speaker = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![first, now, run_id],
-                )?;
-                tx.execute(
-                    "UPDATE channel_agent_turns SET status = 'running', started_at = ?1 WHERE id = ?2",
-                    params![now, turn_id],
-                )?;
-            }
+        if status == ChannelRunStatus::Running
+            && let (Some(first), Some(turn_id)) = (plan.agent_ids.first(), first_turn_id)
+        {
+            tx.execute(
+                "UPDATE channel_runs SET current_speaker = ?1, updated_at = ?2 WHERE id = ?3",
+                params![first, now, run_id],
+            )?;
+            tx.execute(
+                "UPDATE channel_agent_turns SET status = 'running', started_at = ?1 WHERE id = ?2",
+                params![now, turn_id],
+            )?;
         }
         let outcome = CommandOutcome::PostAccepted {
             entry_id: user_post.id,
@@ -1821,7 +1817,8 @@ fn insert_run_row(
     plan_json: &str,
     participants_json: &str,
 ) -> rusqlite::Result<usize> {
-    let max_turns = (channel.members.len() as i64 + 3).clamp(4, super::CHANNEL_RUN_MAX_TURNS as i64);
+    let max_turns =
+        (channel.members.len() as i64 + 3).clamp(4, super::CHANNEL_RUN_MAX_TURNS as i64);
     tx.execute(
         "INSERT INTO channel_runs
          (id, channel_id, lead_agent_id, status, goal, max_messages, messages_used,

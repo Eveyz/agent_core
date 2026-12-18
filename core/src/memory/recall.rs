@@ -241,32 +241,29 @@ impl RecallMemory {
         let mut candidates = std::collections::HashSet::new();
 
         // Source 1: FTS5 keyword match
-        if let Some(fts_query) = Self::build_fts_query(query_text) {
-            if let Ok(mut stmt) = db.prepare_cached(
+        if let Some(fts_query) = Self::build_fts_query(query_text)
+            && let Ok(mut stmt) = db.prepare_cached(
                 "SELECT rowid FROM recall_memory_fts WHERE recall_memory_fts MATCH ?1 LIMIT ?2",
-            ) {
-                if let Ok(rows) = stmt
-                    .query_map(rusqlite::params![fts_query, fts_limit as i64], |row| {
-                        row.get::<_, i64>(0)
-                    })
-                {
-                    for row in rows.flatten() {
-                        candidates.insert(row);
-                    }
-                }
+            )
+            && let Ok(rows) = stmt
+                .query_map(rusqlite::params![fts_query, fts_limit as i64], |row| {
+                    row.get::<_, i64>(0)
+                })
+        {
+            for row in rows.flatten() {
+                candidates.insert(row);
             }
         }
 
         // Source 2: Most recent records (always include for recency-based recall)
         if let Ok(mut stmt) =
             db.prepare_cached("SELECT rowid FROM recall_memory ORDER BY created_at DESC LIMIT ?1")
-        {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![recent_limit as i64], |row| {
+            && let Ok(rows) = stmt.query_map(rusqlite::params![recent_limit as i64], |row| {
                 row.get::<_, i64>(0)
-            }) {
-                for row in rows.flatten() {
-                    candidates.insert(row);
-                }
+            })
+        {
+            for row in rows.flatten() {
+                candidates.insert(row);
             }
         }
 
@@ -281,29 +278,27 @@ impl RecallMemory {
         recent_limit: usize,
     ) -> Vec<i64> {
         let mut candidates = std::collections::HashSet::new();
-        if let Some(fts_query) = Self::build_fts_query(query_text) {
-            if let Ok(mut stmt) = db.prepare_cached(
+        if let Some(fts_query) = Self::build_fts_query(query_text)
+            && let Ok(mut stmt) = db.prepare_cached(
                 "SELECT r.rowid FROM recall_memory_fts f JOIN recall_memory r ON r.rowid = f.rowid \
                  WHERE recall_memory_fts MATCH ?1 AND r.session_id = ?2 LIMIT ?3",
-            ) {
-                if let Ok(rows) = stmt.query_map(
-                    rusqlite::params![fts_query, session_id, fts_limit as i64],
-                    |row| row.get::<_, i64>(0),
-                ) {
-                    candidates.extend(rows.flatten());
-                }
-            }
+            )
+            && let Ok(rows) = stmt.query_map(
+                rusqlite::params![fts_query, session_id, fts_limit as i64],
+                |row| row.get::<_, i64>(0),
+            )
+        {
+            candidates.extend(rows.flatten());
         }
         if let Ok(mut stmt) = db.prepare_cached(
             "SELECT rowid FROM recall_memory WHERE session_id = ?1 ORDER BY created_at DESC LIMIT ?2",
-        ) {
-            if let Ok(rows) = stmt.query_map(
+        )
+            && let Ok(rows) = stmt.query_map(
                 rusqlite::params![session_id, recent_limit as i64],
                 |row| row.get::<_, i64>(0),
             ) {
                 candidates.extend(rows.flatten());
             }
-        }
         candidates.into_iter().collect()
     }
 
@@ -481,7 +476,7 @@ impl RecallMemory {
             rowids.iter().map(|r| r as &dyn rusqlite::ToSql).collect();
 
         let mut stmt = db.prepare(&sql)?;
-        let rows = stmt.query_map(params.as_slice(), |row| Self::parse_recall_row(row))?;
+        let rows = stmt.query_map(params.as_slice(), Self::parse_recall_row)?;
 
         let now = Utc::now();
         let mut scored: Vec<(f32, RecallRecord)> = Vec::new();

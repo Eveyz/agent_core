@@ -207,11 +207,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
         Ok(pair)
     }
 
-    fn with_cached<R>(
-        &self,
-        run_id: &RunId,
-        f: impl FnOnce(&CachedRun) -> R,
-    ) -> Result<R> {
+    fn with_cached<R>(&self, run_id: &RunId, f: impl FnOnce(&CachedRun) -> R) -> Result<R> {
         {
             let cache = self.inner.cached_runs.lock();
             if let Some(entry) = cache.get(run_id) {
@@ -359,11 +355,7 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
             if snapshot.status == RunStatus::Pending {
                 let last_seq = snapshot.last_sequence;
                 drop(snapshot);
-                match self.append_events(
-                    run_id,
-                    last_seq,
-                    vec![WorkflowEventKind::RunStarted],
-                ) {
+                match self.append_events(run_id, last_seq, vec![WorkflowEventKind::RunStarted]) {
                     Ok(_) => {}
                     Err(error) if is_history_conflict(&error) => continue,
                     Err(error) => return Err(error),
@@ -534,25 +526,23 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
             if matches!(
                 run.manifest.program.policy.on_failure,
                 super::model::FailurePolicy::Abort
-            ) {
-                if let Some(failed) = snapshot.nodes.values().find(|node| {
-                    matches!(
-                        node.status,
-                        super::model::NodeStatus::Failed | super::model::NodeStatus::NeedsAttention
-                    )
-                }) {
-                    let fail_err = failed.error.clone();
-                    let last_seq = snapshot.last_sequence;
-                    drop(snapshot);
-                    match self.append_events(
-                        run_id,
-                        last_seq,
-                        vec![WorkflowEventKind::RunFailed { error: fail_err }],
-                    ) {
-                        Ok(_) => {}
-                        Err(error) if is_history_conflict(&error) => continue,
-                        Err(error) => return Err(error),
-                    }
+            ) && let Some(failed) = snapshot.nodes.values().find(|node| {
+                matches!(
+                    node.status,
+                    super::model::NodeStatus::Failed | super::model::NodeStatus::NeedsAttention
+                )
+            }) {
+                let fail_err = failed.error.clone();
+                let last_seq = snapshot.last_sequence;
+                drop(snapshot);
+                match self.append_events(
+                    run_id,
+                    last_seq,
+                    vec![WorkflowEventKind::RunFailed { error: fail_err }],
+                ) {
+                    Ok(_) => {}
+                    Err(error) if is_history_conflict(&error) => continue,
+                    Err(error) => return Err(error),
                 }
             }
             return Ok(());
@@ -746,13 +736,17 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
             });
             let timer_fire_at = if let NodeKind::Timer { delay_ms } = &node.kind {
                 let prior = self.with_cached(&run.run_id, |cached| {
-                    cached.history.iter().rev().find_map(|event| match &event.kind {
-                        WorkflowEventKind::TimerScheduled {
-                            node: scheduled_node,
-                            fire_at,
-                        } if scheduled_node == &node.key => Some(fire_at.clone()),
-                        _ => None,
-                    })
+                    cached
+                        .history
+                        .iter()
+                        .rev()
+                        .find_map(|event| match &event.kind {
+                            WorkflowEventKind::TimerScheduled {
+                                node: scheduled_node,
+                                fire_at,
+                            } if scheduled_node == &node.key => Some(fire_at.clone()),
+                            _ => None,
+                        })
                 })?;
                 let fire_at = prior.unwrap_or_else(|| {
                     (Utc::now() + chrono::Duration::milliseconds(*delay_ms as i64)).to_rfc3339()
@@ -1015,10 +1009,8 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                     let mut last_output = Value::Null;
                     let mut exited_early = false;
                     let mut total_metrics = NodeMetrics::default();
-                    let mut carry_state: Map<String, Value> = initial_input
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
+                    let mut carry_state: Map<String, Value> =
+                        initial_input.as_object().cloned().unwrap_or_default();
 
                     for iter in 1..=max_iterations {
                         if cancellation.is_cancelled() {
@@ -1026,7 +1018,8 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
                         }
                         let mut iter_input = carry_state.clone();
                         iter_input.insert("iteration".to_string(), Value::from(iter));
-                        iter_input.insert("max_iterations".to_string(), Value::from(max_iterations));
+                        iter_input
+                            .insert("max_iterations".to_string(), Value::from(max_iterations));
                         iter_input.insert("previous_output".to_string(), last_output.clone());
 
                         let receipt = self
@@ -1089,7 +1082,8 @@ impl<S: WorkflowStore> DurableWorkflowRuntime<S> {
 
                         match observation.snapshot.status {
                             RunStatus::Succeeded => {
-                                let readable = extract_readable_output(&observation.snapshot.output);
+                                let readable =
+                                    extract_readable_output(&observation.snapshot.output);
                                 for (k, v) in &observation.snapshot.state {
                                     carry_state.insert(k.clone(), v.clone());
                                 }
@@ -1362,29 +1356,28 @@ fn node_kind_name(kind: &NodeKind) -> &'static str {
 }
 
 fn resolve_final_output(run: &StoredRun, snapshot: &RunSnapshot) -> Result<Value> {
-    if let super::model::ValueExpr::NodeOutput { node, .. } = &run.manifest.program.result {
-        if snapshot
+    if let super::model::ValueExpr::NodeOutput { node, .. } = &run.manifest.program.result
+        && snapshot
             .nodes
             .get(node)
             .is_some_and(|state| state.status == NodeStatus::Skipped)
-        {
-            // When the designated result node lies on a skipped branch, fall back
-            // to the last succeeded node in program order.
-            for candidate in run.manifest.program.nodes.iter().rev() {
-                if let Some(state) = snapshot.nodes.get(&candidate.key) {
-                    if state.status == NodeStatus::Succeeded {
-                        return Ok(state.output.clone());
-                    }
-                }
+    {
+        // When the designated result node lies on a skipped branch, fall back
+        // to the last succeeded node in program order.
+        for candidate in run.manifest.program.nodes.iter().rev() {
+            if let Some(state) = snapshot.nodes.get(&candidate.key)
+                && state.status == NodeStatus::Succeeded
+            {
+                return Ok(state.output.clone());
             }
-            return Ok(Value::Object(
-                snapshot
-                    .state
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-            ));
         }
+        return Ok(Value::Object(
+            snapshot
+                .state
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ));
     }
     resolve_value(&run.manifest.program.result, run, snapshot).context("resolve workflow result")
 }
@@ -1456,7 +1449,9 @@ fn resolve_router_field(
             return Some(val.clone());
         }
         if let Some((head, tail)) = state_key.split_once('.') {
-            return state.get(head).and_then(|root| lookup_dotted_path(root, tail));
+            return state
+                .get(head)
+                .and_then(|root| lookup_dotted_path(root, tail));
         }
         return None;
     }
@@ -1470,7 +1465,9 @@ fn resolve_router_field(
         return Some(val.clone());
     }
     if let Some((head, tail)) = field.split_once('.') {
-        return state.get(head).and_then(|root| lookup_dotted_path(root, tail));
+        return state
+            .get(head)
+            .and_then(|root| lookup_dotted_path(root, tail));
     }
     None
 }
@@ -1550,8 +1547,8 @@ fn should_exit_loop(
     exit_value: &str,
 ) -> bool {
     if !exit_field.trim().is_empty() {
-        let actual = lookup_dotted_path(output, exit_field)
-            .or_else(|| state.get(exit_field).cloned());
+        let actual =
+            lookup_dotted_path(output, exit_field).or_else(|| state.get(exit_field).cloned());
         if let Some(val) = actual {
             if exit_value.trim().is_empty() {
                 return match val {
@@ -1567,10 +1564,10 @@ fn should_exit_loop(
     if output.get("exit_loop").and_then(Value::as_bool) == Some(true) {
         return true;
     }
-    if let Some(text) = output.as_str() {
-        if text.contains("EXIT_LOOP") || text.contains("[EXIT_LOOP]") {
-            return true;
-        }
+    if let Some(text) = output.as_str()
+        && (text.contains("EXIT_LOOP") || text.contains("[EXIT_LOOP]"))
+    {
+        return true;
     }
     false
 }
@@ -1773,7 +1770,9 @@ impl<S: WorkflowStore> WorkflowRuntime for DurableWorkflowRuntime<S> {
             let events = match query.after_sequence {
                 None => cached.history.clone(),
                 Some(after) => {
-                    let start = cached.history.partition_point(|event| event.sequence <= after);
+                    let start = cached
+                        .history
+                        .partition_point(|event| event.sequence <= after);
                     cached.history[start..].to_vec()
                 }
             };
@@ -2341,9 +2340,9 @@ mod tests {
                         inputs: BTreeMap::new(),
                         after: Vec::new(),
                         retry: RetryPolicy::default(),
-                label: String::new(),
-                output_key: String::new(),
-                when: None,
+                        label: String::new(),
+                        output_key: String::new(),
+                        when: None,
                         timeout_ms: None,
                         effect: EffectPolicy::Pure,
                         resources: Vec::new(),
@@ -2432,9 +2431,9 @@ mod tests {
                         inputs: BTreeMap::new(),
                         after: Vec::new(),
                         retry: RetryPolicy::default(),
-                label: String::new(),
-                output_key: String::new(),
-                when: None,
+                        label: String::new(),
+                        output_key: String::new(),
+                        when: None,
                         timeout_ms: None,
                         effect: EffectPolicy::Pure,
                         resources: Vec::new(),
@@ -2571,9 +2570,9 @@ mod tests {
                             inputs: BTreeMap::new(),
                             after: Vec::new(),
                             retry: RetryPolicy::default(),
-                label: String::new(),
-                output_key: String::new(),
-                when: None,
+                            label: String::new(),
+                            output_key: String::new(),
+                            when: None,
                             timeout_ms: None,
                             effect: EffectPolicy::Pure,
                             resources: Vec::new(),
@@ -2587,9 +2586,9 @@ mod tests {
                             inputs: BTreeMap::new(),
                             after: Vec::new(),
                             retry: RetryPolicy::default(),
-                label: String::new(),
-                output_key: String::new(),
-                when: None,
+                            label: String::new(),
+                            output_key: String::new(),
+                            when: None,
                             timeout_ms: None,
                             effect: EffectPolicy::ReadOnly,
                             resources: Vec::new(),
@@ -2767,9 +2766,9 @@ mod tests {
                         inputs: BTreeMap::new(),
                         after: Vec::new(),
                         retry: RetryPolicy::default(),
-                label: String::new(),
-                output_key: String::new(),
-                when: None,
+                        label: String::new(),
+                        output_key: String::new(),
+                        when: None,
                         timeout_ms: None,
                         effect: EffectPolicy::Pure,
                         resources: Vec::new(),
@@ -2826,9 +2825,9 @@ mod tests {
                             inputs: BTreeMap::new(),
                             after: Vec::new(),
                             retry: RetryPolicy::default(),
-                label: String::new(),
-                output_key: String::new(),
-                when: None,
+                            label: String::new(),
+                            output_key: String::new(),
+                            when: None,
                             timeout_ms: None,
                             effect: EffectPolicy::Pure,
                             resources: Vec::new(),
@@ -2841,9 +2840,9 @@ mod tests {
                             inputs: BTreeMap::new(),
                             after: vec![NodeKey::from("delay")],
                             retry: RetryPolicy::default(),
-                label: String::new(),
-                output_key: String::new(),
-                when: None,
+                            label: String::new(),
+                            output_key: String::new(),
+                            when: None,
                             timeout_ms: None,
                             effect: EffectPolicy::Pure,
                             resources: Vec::new(),
@@ -2945,8 +2944,9 @@ mod tests {
 
     #[tokio::test]
     async fn router_skips_unchosen_branch_and_join_converges() {
-        let activities = ActivityRegistry::new([Arc::new(EchoActivity) as Arc<dyn ActivityAdapter>])
-            .expect("activities");
+        let activities =
+            ActivityRegistry::new([Arc::new(EchoActivity) as Arc<dyn ActivityAdapter>])
+                .expect("activities");
         let observed_events = Arc::new(AtomicUsize::new(0));
         let counter = observed_events.clone();
         let runtime = DurableWorkflowRuntime::new_with_listener(
@@ -2976,7 +2976,9 @@ mod tests {
                     },
                     inputs: BTreeMap::from([(
                         "value".to_string(),
-                        ValueExpr::RunInput { pointer: String::new() },
+                        ValueExpr::RunInput {
+                            pointer: String::new(),
+                        },
                     )]),
                     after: Vec::new(),
                     output_key: String::new(),
@@ -2995,7 +2997,9 @@ mod tests {
                     },
                     inputs: BTreeMap::from([(
                         "msg".to_string(),
-                        ValueExpr::Literal { value: json!("approved path") },
+                        ValueExpr::Literal {
+                            value: json!("approved path"),
+                        },
                     )]),
                     after: vec![NodeKey::from("router")],
                     output_key: "branch_result".to_string(),
@@ -3017,7 +3021,9 @@ mod tests {
                     },
                     inputs: BTreeMap::from([(
                         "msg".to_string(),
-                        ValueExpr::Literal { value: json!("rejected path") },
+                        ValueExpr::Literal {
+                            value: json!("rejected path"),
+                        },
                     )]),
                     after: vec![NodeKey::from("router")],
                     output_key: "branch_result".to_string(),
@@ -3265,7 +3271,10 @@ mod tests {
                         Vec::new()
                     } else {
                         // Each node joins on its corresponding node + neighbor in previous wave
-                        vec![prev_wave[branch].clone(), prev_wave[(branch + 1) % 15].clone()]
+                        vec![
+                            prev_wave[branch].clone(),
+                            prev_wave[(branch + 1) % 15].clone(),
+                        ]
                     },
                     output_key: format!("out_{wave}_{branch}"),
                     when: None,

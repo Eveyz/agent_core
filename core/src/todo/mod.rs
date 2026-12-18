@@ -178,8 +178,8 @@ impl TodoList {
             .items
             .iter()
             .any(|i| i.status == TodoStatus::InProgress);
-        if !has_ip {
-            if let Some(ready_id) = self
+        if !has_ip
+            && let Some(ready_id) = self
                 .ready_items()
                 .first()
                 .map(|i| i.id.clone())
@@ -189,9 +189,8 @@ impl TodoList {
                         .find(|i| i.status == TodoStatus::Pending)
                         .map(|i| i.id.clone())
                 })
-            {
-                let _ = self.update_status(&ready_id, TodoStatus::InProgress);
-            }
+        {
+            let _ = self.update_status(&ready_id, TodoStatus::InProgress);
         }
 
         self.persist();
@@ -923,17 +922,16 @@ impl SessionPlanStore {
                 .plans
                 .iter()
                 .position(|p| p.status == PlanStatus::Active)
+                && !Self::same_prompt(&state.plans[idx], source_prompt_id)
             {
-                if !Self::same_prompt(&state.plans[idx], source_prompt_id) {
-                    if state.plans[idx].items.items.is_empty() {
-                        state.plans[idx].status = PlanStatus::Cancelled;
-                    } else {
-                        state.plans[idx].status = PlanStatus::Parked;
-                    }
-                    state.plans[idx].updated_at = Utc::now();
-                    let parked = state.plans[idx].clone();
-                    self.flush_plan(key, &parked);
+                if state.plans[idx].items.items.is_empty() {
+                    state.plans[idx].status = PlanStatus::Cancelled;
+                } else {
+                    state.plans[idx].status = PlanStatus::Parked;
                 }
+                state.plans[idx].updated_at = Utc::now();
+                let parked = state.plans[idx].clone();
+                self.flush_plan(key, &parked);
             }
 
             let active_idx = state
@@ -1708,7 +1706,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(store.snapshot(Some("sess1")).active_plan_id.is_some(), true);
+        assert!(store.snapshot(Some("sess1")).active_plan_id.is_some());
 
         // New store instance = process restart.
         let store2 = SessionPlanStore::with_storage(Some(storage));

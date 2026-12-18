@@ -332,11 +332,10 @@ fn summarize_args(arguments: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(arguments) {
         Ok(serde_json::Value::Object(mut map)) => {
             for (_key, value) in map.iter_mut() {
-                if let serde_json::Value::String(s) = value {
-                    if s.len() > TOOL_ARG_STRING_MAX_CHARS {
-                        *value =
-                            serde_json::Value::String(format!("[truncated {} chars]", s.len()));
-                    }
+                if let serde_json::Value::String(s) = value
+                    && s.len() > TOOL_ARG_STRING_MAX_CHARS
+                {
+                    *value = serde_json::Value::String(format!("[truncated {} chars]", s.len()));
                 }
             }
             serde_json::to_string(&map).unwrap_or_else(|_| fallback_args_stub(arguments))

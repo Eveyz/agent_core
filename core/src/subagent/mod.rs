@@ -33,19 +33,15 @@ pub mod transcript;
 /// How the subagent's result should be formatted before returning to the parent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum ResultStrategy {
     /// Preserve current behaviour: all_text + tool_summary (backward-compat).
+    #[default]
     Auto,
     /// Return complete last-turn text without truncation. Best for code / data.
     Full,
     /// Inject summarisation instruction; return only the last-turn text.
     Summary,
-}
-
-impl Default for ResultStrategy {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -357,9 +353,7 @@ impl Subagent {
     /// Return this subagent's dedicated child cancellation token so callers can
     /// trigger cooperative clean exit from outside.
     pub fn cancel_token(&self) -> CancellationToken {
-        self.cancel_token
-            .clone()
-            .unwrap_or_else(CancellationToken::new)
+        self.cancel_token.clone().unwrap_or_default()
     }
 
     /// Trigger cooperative cancellation of this subagent (and any descendants).
@@ -422,7 +416,9 @@ impl Subagent {
             }
         }
         if let Some(ref recorder) = self.transcript {
-            recorder.lock().set_messages_arc(self.full_transcript.clone());
+            recorder
+                .lock()
+                .set_messages_arc(self.full_transcript.clone());
         }
         self
     }
@@ -441,7 +437,9 @@ impl Subagent {
             }
         }
         if let Some(ref recorder) = self.transcript {
-            recorder.lock().set_messages_arc(self.full_transcript.clone());
+            recorder
+                .lock()
+                .set_messages_arc(self.full_transcript.clone());
         }
         for message in model_window {
             if message.role != crate::types::Role::System {
@@ -779,7 +777,7 @@ impl Subagent {
                     .map(|tc| tc.function.name.len() + tc.function.arguments.len())
                     .sum::<usize>();
             total_token_output =
-                total_token_output.saturating_add(((turn_output_chars as u64) + 3) / 4);
+                total_token_output.saturating_add((turn_output_chars as u64).div_ceil(4));
 
             if self.is_cancelled() {
                 anyhow::bail!("subagent cancelled");
@@ -851,10 +849,7 @@ impl Subagent {
 
             // Execute tools, emitting SubagentToolStart/SubagentToolEnd events
             let results = {
-                let cancel = self
-                    .cancel_token
-                    .clone()
-                    .unwrap_or_else(CancellationToken::new);
+                let cancel = self.cancel_token.clone().unwrap_or_default();
                 let mut orchestrator = crate::runtime::tool_orchestrator::ToolOrchestrator::new(
                     &self.registry,
                     &mut self.permission_policy,
@@ -931,8 +926,8 @@ impl Subagent {
             let cancelled_during_tools = self.is_cancelled();
             let mut batch_action = LoopAction::Continue;
             for (call, result) in tool_calls.iter().zip(&results) {
-                let is_error =
-                    cancelled_during_tools || crate::runtime::execution::tool_result_is_error(result);
+                let is_error = cancelled_during_tools
+                    || crate::runtime::execution::tool_result_is_error(result);
                 emit_nested(
                     &self.run_event_sink,
                     event_sender.as_ref(),
@@ -1114,7 +1109,8 @@ impl Subagent {
     /// never blocks Tokio async worker threads).
     #[allow(dead_code)]
     async fn inject_memory(&mut self, task: &str) {
-        let (Some(store), Some(identity)) = (self.memory_store.clone(), self.memory_identity.clone())
+        let (Some(store), Some(identity)) =
+            (self.memory_store.clone(), self.memory_identity.clone())
         else {
             return;
         };
@@ -1146,7 +1142,8 @@ impl Subagent {
     /// batched embedding call and single SQLite transaction.
     #[allow(dead_code)]
     async fn persist_memory(&self, task: &str, output: &str) {
-        let (Some(store), Some(identity)) = (self.memory_store.clone(), self.memory_identity.clone())
+        let (Some(store), Some(identity)) =
+            (self.memory_store.clone(), self.memory_identity.clone())
         else {
             return;
         };
@@ -1248,6 +1245,32 @@ impl Drop for Subagent {
 
 pub struct SubagentManager {
     subagents: HashMap<String, SubagentConfig>,
+}
+
+impl Default for SubagentManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubagentManager {
+    pub fn new() -> Self {
+        Self {
+            subagents: HashMap::new(),
+        }
+    }
+
+    pub fn register(&mut self, name: &str, config: SubagentConfig) {
+        self.subagents.insert(name.to_string(), config);
+    }
+
+    pub fn get_config(&self, name: &str) -> Option<&SubagentConfig> {
+        self.subagents.get(name)
+    }
+
+    pub fn list(&self) -> Vec<&str> {
+        self.subagents.keys().map(|s: &String| s.as_str()).collect()
+    }
 }
 
 #[cfg(test)]
@@ -1553,15 +1576,12 @@ mod identity_tests {
         assert_eq!(result.iterations_used, 6);
         assert_eq!(mock.call_count(), 6);
         assert!(result.output.contains("Loop guard"));
-        assert!(
-            subagent
-                .messages()
-                .iter()
-                .any(|m| m.role == Role::System
-                    && m.content
-                        .as_deref()
-                        .is_some_and(|c| c.contains("Loop guard warning")))
-        );
+        assert!(subagent.messages().iter().any(|m| {
+            m.role == Role::System
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Loop guard warning"))
+        }));
 
         mock.shutdown().await;
     }
@@ -1677,7 +1697,10 @@ mod identity_tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(dead, "grandchild pid {grandchild_pid} must be terminated on clean exit");
+        assert!(
+            dead,
+            "grandchild pid {grandchild_pid} must be terminated on clean exit"
+        );
 
         // Transcript must be cleanly persisted as Cancelled (not Failed or Aborted).
         let doc = TranscriptRecorder::read(&transcript_file).expect("transcript exists");
@@ -1800,33 +1823,10 @@ mod identity_tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(dead, "subagent REPL process {repl_pid} must not leak after clean exit");
+        assert!(
+            dead,
+            "subagent REPL process {repl_pid} must not leak after clean exit"
+        );
         mock.shutdown().await;
-    }
-}
-
-impl Default for SubagentManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SubagentManager {
-    pub fn new() -> Self {
-        Self {
-            subagents: HashMap::new(),
-        }
-    }
-
-    pub fn register(&mut self, name: &str, config: SubagentConfig) {
-        self.subagents.insert(name.to_string(), config);
-    }
-
-    pub fn get_config(&self, name: &str) -> Option<&SubagentConfig> {
-        self.subagents.get(name)
-    }
-
-    pub fn list(&self) -> Vec<&str> {
-        self.subagents.keys().map(|s: &String| s.as_str()).collect()
     }
 }

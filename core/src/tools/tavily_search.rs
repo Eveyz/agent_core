@@ -50,9 +50,7 @@ impl TavilySearchTool {
 
     /// Try to create from the TAVILY_API_KEY environment variable.
     pub fn from_env() -> Option<Self> {
-        std::env::var("TAVILY_API_KEY")
-            .ok()
-            .map(|key| Self::new(key))
+        std::env::var("TAVILY_API_KEY").ok().map(Self::new)
     }
 
     fn cache_get(&self, key: &str) -> Option<String> {
@@ -143,10 +141,10 @@ Use this whenever you need to find up-to-date information on the internet."
                         .context("Failed to parse Tavily JSON response")?;
                     // ── Parse and format ─────────────────────────
                     let mut output = String::new();
-                    if let Some(answer) = response["answer"].as_str() {
-                        if !answer.is_empty() {
-                            output.push_str(&format!("{}\n\n", answer));
-                        }
+                    if let Some(answer) = response["answer"].as_str()
+                        && !answer.is_empty()
+                    {
+                        output.push_str(&format!("{}\n\n", answer));
                     }
                     if let Some(results) = response["results"].as_array() {
                         if results.is_empty() {
@@ -174,8 +172,9 @@ Use this whenever you need to find up-to-date information on the internet."
                     let status = r.status();
                     let err = anyhow::anyhow!("Tavily API error: {status}");
                     // Fail fast on non-retryable 4xx client errors (400/401/403/404/422).
-                    let retryable =
-                        status.is_server_error() || status.as_u16() == 429 || status.as_u16() == 408;
+                    let retryable = status.is_server_error()
+                        || status.as_u16() == 429
+                        || status.as_u16() == 408;
                     if !retryable {
                         return Err(err);
                     }

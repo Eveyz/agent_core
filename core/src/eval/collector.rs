@@ -88,12 +88,13 @@ pub fn collect_ledger(envelopes: &[Envelope], opts: CollectOpts) -> RunLedger {
     let mut tool_ms_acc = 0u64;
 
     for env in envelopes {
-        if let Some(prev) = last_seq {
-            if env.seq != prev + 1 && env.seq != prev {
-                // allow equal only if duplicate delivery; otherwise gap
-                if env.seq > prev + 1 {
-                    push_tag(&mut fail_tags, "seq_gap");
-                }
+        if let Some(prev) = last_seq
+            && env.seq != prev + 1
+            && env.seq != prev
+        {
+            // allow equal only if duplicate delivery; otherwise gap
+            if env.seq > prev + 1 {
+                push_tag(&mut fail_tags, "seq_gap");
             }
         }
         last_seq = Some(env.seq);

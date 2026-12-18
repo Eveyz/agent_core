@@ -14,14 +14,14 @@ impl DiffObserver {
     pub fn take_snapshot(run_id: &str, events: &[DigestEvent]) {
         let mut paths = HashSet::new();
         for ev in events {
-            if ev.kind == DigestEventKind::ToolStart {
-                if let Some(args) = &ev.args {
-                    for key in &["file_path", "target_file", "path", "file", "TargetFile"] {
-                        if let Some(val) = args.get(key) {
-                            if let Some(path_str) = val.as_str() {
-                                paths.insert(path_str.to_string());
-                            }
-                        }
+            if ev.kind == DigestEventKind::ToolStart
+                && let Some(args) = &ev.args
+            {
+                for key in &["file_path", "target_file", "path", "file", "TargetFile"] {
+                    if let Some(val) = args.get(key)
+                        && let Some(path_str) = val.as_str()
+                    {
+                        paths.insert(path_str.to_string());
                     }
                 }
             }
@@ -43,10 +43,10 @@ impl DiffObserver {
                 continue;
             }
             // limit to < 1MB
-            if let Ok(metadata) = std::fs::metadata(path) {
-                if metadata.len() > 1024 * 1024 {
-                    continue;
-                }
+            if let Ok(metadata) = std::fs::metadata(path)
+                && metadata.len() > 1024 * 1024
+            {
+                continue;
             }
 
             // Copy file to snapshot dir, preserving the absolute path structure by replacing slashes
@@ -75,25 +75,24 @@ impl DiffObserver {
                     continue;
                 }
 
-                if let Ok(snap_content) = std::fs::read_to_string(entry.path()) {
-                    if let Ok(curr_content) = std::fs::read_to_string(orig_path) {
-                        if snap_content != curr_content {
-                            use similar::TextDiff;
-                            let diff = TextDiff::from_lines(&snap_content, &curr_content);
-                            let mut diff_bytes = Vec::new();
-                            let _ = diff
-                                .unified_diff()
-                                .header(&orig_path_str, &orig_path_str)
-                                .context_radius(3)
-                                .to_writer(&mut diff_bytes);
+                if let Ok(snap_content) = std::fs::read_to_string(entry.path())
+                    && let Ok(curr_content) = std::fs::read_to_string(orig_path)
+                    && snap_content != curr_content
+                {
+                    use similar::TextDiff;
+                    let diff = TextDiff::from_lines(&snap_content, &curr_content);
+                    let mut diff_bytes = Vec::new();
+                    let _ = diff
+                        .unified_diff()
+                        .header(&orig_path_str, &orig_path_str)
+                        .context_radius(3)
+                        .to_writer(&mut diff_bytes);
 
-                            if let Ok(diff_str) = String::from_utf8(diff_bytes) {
-                                diffs.push(UserEditDiffEvent {
-                                    file_path: orig_path_str,
-                                    diff: diff_str,
-                                });
-                            }
-                        }
+                    if let Ok(diff_str) = String::from_utf8(diff_bytes) {
+                        diffs.push(UserEditDiffEvent {
+                            file_path: orig_path_str,
+                            diff: diff_str,
+                        });
                     }
                 }
             }

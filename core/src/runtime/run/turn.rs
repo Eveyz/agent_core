@@ -32,7 +32,10 @@ fn attach_turn_metadata(
         );
     }
     if output_tokens > 0 && tokens_per_sec > 0.0 {
-        map.insert("tokensPerSec".to_string(), serde_json::json!(tokens_per_sec));
+        map.insert(
+            "tokensPerSec".to_string(),
+            serde_json::json!(tokens_per_sec),
+        );
         map.insert("outputTokens".to_string(), serde_json::json!(output_tokens));
         map.insert("generationMs".to_string(), serde_json::json!(generation_ms));
     }
@@ -243,12 +246,12 @@ impl Run {
                 assistant_msg = assistant_msg.with_reasoning(reasoning);
             }
             attach_turn_metadata(
-            &mut assistant_msg,
-            &cache_usage,
-            output_tokens,
-            generation_ms,
-            tokens_per_sec,
-        );
+                &mut assistant_msg,
+                &cache_usage,
+                output_tokens,
+                generation_ms,
+                tokens_per_sec,
+            );
             self.append_conversation(assistant_msg.clone());
             self.save_session_snapshot();
             self.emit(RunEvent::MessageEnd {
@@ -273,11 +276,10 @@ impl Run {
                     // embedding model takes. The lock is then only held for
                     // the lightweight I/O + index update.
                     let model = { mem.lock().embedding_model().cloned() };
-                    let embedding = model
-                        .map(|model| model.embed_single(&assistant_text).unwrap_or_default());
+                    let embedding =
+                        model.map(|model| model.embed_single(&assistant_text).unwrap_or_default());
                     let m = mem.lock();
-                    let memory_session_id =
-                        session_id.as_deref().unwrap_or_else(|| m.session_id());
+                    let memory_session_id = session_id.as_deref().unwrap_or_else(|| m.session_id());
                     let stored = m.store_conversation_for_session_precomputed(
                         memory_session_id,
                         "assistant",
@@ -538,11 +540,8 @@ impl Run {
                 .await
                 .unwrap_or_else(|_| result.clone())
             } else {
-                crate::hygiene::policy::truncate_content(
-                    Some(call.function.name.as_str()),
-                    result,
-                )
-                .unwrap_or_else(|| result.clone())
+                crate::hygiene::policy::truncate_content(Some(call.function.name.as_str()), result)
+                    .unwrap_or_else(|| result.clone())
             };
 
             // Incremental O(1) loop-guard update (replaces O(k²) full-turn replay).
@@ -889,11 +888,12 @@ impl Run {
         };
         *self.usage_snapshot.write() = self.context.usage_snapshot();
 
-        let Ok(prev_gen) = self.session_snapshot_gen.fetch_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |g| if g == u64::MAX { None } else { Some(g + 1) },
-        ) else {
+        let Ok(prev_gen) =
+            self.session_snapshot_gen
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |g| {
+                    if g == u64::MAX { None } else { Some(g + 1) }
+                })
+        else {
             return;
         };
         let generation = prev_gen + 1;
@@ -939,13 +939,12 @@ impl Run {
                 if gen_arc.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                if let Some(ref path) = snapshot_path {
-                    if let Err(e) =
+                if let Some(ref path) = snapshot_path
+                    && let Err(e) =
                         write_snapshot_file_locked(path, &transcript_arc, generation, &gen_arc)
                     {
                         tracing::warn!(error = %e, "failed to write session snapshot");
                     }
-                }
             })
             .await;
 
@@ -960,7 +959,10 @@ impl Run {
     /// UI tabs (`Plan`, `Walkthrough`, `Overview → Artifacts`) read exact
     /// resolved paths without fragile frontend string matching.
     fn record_session_artifact_if_applicable(&self, tool_name: &str, args_json: &str) {
-        if !matches!(tool_name, "write_file" | "write_to_file" | "edit" | "edit_file") {
+        if !matches!(
+            tool_name,
+            "write_file" | "write_to_file" | "edit" | "edit_file"
+        ) {
             return;
         }
         let (Some(sm), Some(sid)) = (self.session_manager.as_ref(), self.session_id.as_deref())
@@ -1080,6 +1082,23 @@ fn write_snapshot_if_current(
     write_snapshot_file_locked(path, &arc_msgs, generation, current_generation)
 }
 
+fn format_user_friendly_error(err: &str) -> String {
+    let lower = err.to_lowercase();
+    if lower.contains("503")
+        || lower.contains("service unavailable")
+        || lower.contains("502")
+        || lower.contains("bad gateway")
+        || lower.contains("504")
+        || lower.contains("gateway timeout")
+    {
+        "The AI model service is temporarily unavailable or overloaded (returned a server 503/502 error). I tried to connect several times but it is still not responding. Please try again in a minute; this is usually a brief issue on the provider's side.".to_string()
+    } else if lower.contains("429") || lower.contains("rate limit") {
+        "The AI model service is currently rate-limiting requests (HTTP 429). I retried several times but it is still busy — please wait a moment and try again.".to_string()
+    } else {
+        err.to_string()
+    }
+}
+
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
@@ -1115,22 +1134,5 @@ mod snapshot_tests {
             !path.exists(),
             "a writer invalidated while waiting for the live-checkpoint lock must skip rename"
         );
-    }
-}
-
-fn format_user_friendly_error(err: &str) -> String {
-    let lower = err.to_lowercase();
-    if lower.contains("503")
-        || lower.contains("service unavailable")
-        || lower.contains("502")
-        || lower.contains("bad gateway")
-        || lower.contains("504")
-        || lower.contains("gateway timeout")
-    {
-        "The AI model service is temporarily unavailable or overloaded (returned a server 503/502 error). I tried to connect several times but it is still not responding. Please try again in a minute; this is usually a brief issue on the provider's side.".to_string()
-    } else if lower.contains("429") || lower.contains("rate limit") {
-        "The AI model service is currently rate-limiting requests (HTTP 429). I retried several times but it is still busy — please wait a moment and try again.".to_string()
-    } else {
-        err.to_string()
     }
 }

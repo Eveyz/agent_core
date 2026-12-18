@@ -18,9 +18,9 @@ impl MemoryManager {
         let pruned_ids = self
             .recall()
             .prune_cold_memories_returning_ids(0.08, 0.35, 200)?;
-        let promoted_ids = self
-            .recall()
-            .promote_to_archival_returning_ids(self.archival(), 0.85, 50)?;
+        let promoted_ids =
+            self.recall()
+                .promote_to_archival_returning_ids(self.archival(), 0.85, 50)?;
 
         let pruned = pruned_ids.len();
         let promoted = promoted_ids.len();

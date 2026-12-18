@@ -344,37 +344,35 @@ embedding_enabled = false
 
                     let tag = event_tag_name(&env.event);
 
-                    if !cancel_sent {
-                        if let Some(ref after) = cancel_after {
-                            if tag == after.as_str() {
-                                if action_delay > 0 {
-                                    tokio::time::sleep(Duration::from_millis(action_delay)).await;
-                                }
-                                let _ = manager.command(&run_id, RunCommand::Cancel).await;
-                                cancel_sent = true;
-                            }
+                    if !cancel_sent
+                        && let Some(ref after) = cancel_after
+                        && tag == after.as_str()
+                    {
+                        if action_delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(action_delay)).await;
                         }
+                        let _ = manager.command(&run_id, RunCommand::Cancel).await;
+                        cancel_sent = true;
                     }
 
-                    if !steer_sent {
-                        if let Some(ref after) = steer_after {
-                            if tag == after.as_str() {
-                                if action_delay > 0 {
-                                    tokio::time::sleep(Duration::from_millis(action_delay)).await;
-                                }
-                                let steer_id = uuid::Uuid::new_v4().to_string();
-                                let _ = manager
-                                    .command(
-                                        &run_id,
-                                        RunCommand::Steer {
-                                            steer_id,
-                                            message: steer_msg.clone(),
-                                        },
-                                    )
-                                    .await;
-                                steer_sent = true;
-                            }
+                    if !steer_sent
+                        && let Some(ref after) = steer_after
+                        && tag == after.as_str()
+                    {
+                        if action_delay > 0 {
+                            tokio::time::sleep(Duration::from_millis(action_delay)).await;
                         }
+                        let steer_id = uuid::Uuid::new_v4().to_string();
+                        let _ = manager
+                            .command(
+                                &run_id,
+                                RunCommand::Steer {
+                                    steer_id,
+                                    message: steer_msg.clone(),
+                                },
+                            )
+                            .await;
+                        steer_sent = true;
                     }
 
                     let terminal = matches!(
@@ -396,8 +394,7 @@ embedding_enabled = false
                         let _ = manager.cancel_run(&run_id).await;
                         // Drain up to 3s for RunCancelled so timed-out live runs
                         // are not falsely tagged `hung_no_terminal`.
-                        let drain_deadline =
-                            tokio::time::Instant::now() + Duration::from_secs(3);
+                        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
                         loop {
                             let remaining = drain_deadline
                                 .saturating_duration_since(tokio::time::Instant::now());

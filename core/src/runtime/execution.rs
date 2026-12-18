@@ -282,13 +282,13 @@ impl ExecutionState {
             }
         }
 
-        if let Some(ready) = list.ready_items().first() {
-            if self.active_step_id.as_deref() != Some(ready.id.as_str()) {
-                out.push_str(&format!(
-                    "READY: [{}] {} — {}\n",
-                    ready.status, ready.id, ready.description
-                ));
-            }
+        if let Some(ready) = list.ready_items().first()
+            && self.active_step_id.as_deref() != Some(ready.id.as_str())
+        {
+            out.push_str(&format!(
+                "READY: [{}] {} — {}\n",
+                ready.status, ready.id, ready.description
+            ));
         }
 
         if !self.artifacts.is_empty() {

@@ -202,7 +202,7 @@ pub fn build_context_presets(context_tokens: usize) -> Vec<usize> {
     if context_tokens >= 128_000 {
         presets.push(128_000);
     }
-    if context_tokens >= 256_000 && context_tokens < 1_000_000 {
+    if (256_000..1_000_000).contains(&context_tokens) {
         presets.push(context_tokens);
     } else if context_tokens >= 1_000_000 {
         presets.push(256_000);
@@ -499,10 +499,9 @@ pub fn lookup_cached_catalog_sync(model_id: &str) -> Option<CatalogSpecEntry> {
 
     let disk_path = crate::paths::get_model_catalog_cache_path();
     let loaded = load_disk_catalog(&disk_path);
-    let result = loaded.as_ref().and_then(|cat| {
-        keys.iter()
-            .find_map(|k| cat.entries.get(k).cloned())
-    });
+    let result = loaded
+        .as_ref()
+        .and_then(|cat| keys.iter().find_map(|k| cat.entries.get(k).cloned()));
     if let Some(cat) = loaded {
         *catalog_lock().write() = Some(cat);
     }
@@ -583,8 +582,7 @@ pub fn resolve_effective_capabilities(
     let known = builtin.known
         || catalog.is_some()
         || entry.is_some_and(|e| {
-            e.supports_thinking.is_some()
-                || e.effort_levels.as_ref().is_some_and(|v| !v.is_empty())
+            e.supports_thinking.is_some() || e.effort_levels.as_ref().is_some_and(|v| !v.is_empty())
         });
 
     let base_context = catalog
@@ -671,7 +669,9 @@ pub fn resolve_effective_capabilities(
 }
 
 /// Discover live models for a provider and enrich each model via the 3-layer pipeline.
-pub async fn discover_provider_models(req: DiscoverModelsRequest) -> Result<DiscoverModelsResponse> {
+pub async fn discover_provider_models(
+    req: DiscoverModelsRequest,
+) -> Result<DiscoverModelsResponse> {
     let started = Instant::now();
     let preset = match_preset(req.preset_id.as_deref(), &req.base_url);
     let matched_preset_id = preset.map(|p| p.id.to_string());
@@ -963,9 +963,7 @@ async fn fetch_provider_models_live(
     let client = build_http_client(DISCOVERY_TIMEOUT_SECS, is_local_url(trimmed))?;
 
     match mode {
-        DiscoveryMode::OpenRouterModels => {
-            fetch_openrouter_models(&client, trimmed, api_key).await
-        }
+        DiscoveryMode::OpenRouterModels => fetch_openrouter_models(&client, trimmed, api_key).await,
         DiscoveryMode::GeminiModels => fetch_gemini_models(&client, trimmed, api_key).await,
         DiscoveryMode::AnthropicModels => fetch_anthropic_models(&client, trimmed, api_key).await,
         DiscoveryMode::OllamaNative => fetch_ollama_models(&client, trimmed).await,
@@ -1069,9 +1067,7 @@ async fn fetch_gemini_models(
 ) -> Result<Vec<RawProviderModel>> {
     // Prefer Google's native `/v1beta/models` endpoint which exposes exact
     // `inputTokenLimit`, `outputTokenLimit`, `thinking`, and `supportedGenerationMethods`.
-    let native_base = base_url
-        .trim_end_matches("/openai")
-        .trim_end_matches("/v1");
+    let native_base = base_url.trim_end_matches("/openai").trim_end_matches("/v1");
     let native_url = if native_base.ends_with("/v1beta") {
         format!("{native_base}/models?pageSize=200")
     } else {
@@ -1280,15 +1276,18 @@ fn parse_ollama_show(info: &Value) -> RawProviderModel {
         let has_vision = caps
             .iter()
             .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("vision")));
-        let has_thinking = caps
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("thinking")));
-        let has_embedding = caps
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("embedding")));
-        let has_completion = caps
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("completion")));
+        let has_thinking = caps.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("thinking"))
+        });
+        let has_embedding = caps.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("embedding"))
+        });
+        let has_completion = caps.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("completion"))
+        });
         raw.supports_images = Some(has_vision);
         raw.supports_thinking = Some(has_thinking);
         if has_embedding && !has_completion {
@@ -1583,7 +1582,9 @@ mod tests {
     #[test]
     fn non_chat_models_are_filtered_cleanly() {
         assert!(is_likely_chat_model("gpt-5"));
-        assert!(is_likely_chat_model("nvidia/nemotron-3.5-lightning-30b-a3b"));
+        assert!(is_likely_chat_model(
+            "nvidia/nemotron-3.5-lightning-30b-a3b"
+        ));
         assert!(is_likely_chat_model("deepseek-ai/deepseek-v4-pro"));
         assert!(!is_likely_chat_model("text-embedding-3-large"));
         assert!(!is_likely_chat_model("whisper-1"));

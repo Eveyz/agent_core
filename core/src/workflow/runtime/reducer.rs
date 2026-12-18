@@ -122,14 +122,14 @@ fn validate_value_expr(
             if !keys.contains(node) {
                 bail!("value expression references missing node '{}'", node.0);
             }
-            if let Some((consumer, dependencies)) = consumer {
-                if !dependencies.contains(node) {
-                    bail!(
-                        "node '{}' reads '{}' without declaring it in after",
-                        consumer.0,
-                        node.0
-                    );
-                }
+            if let Some((consumer, dependencies)) = consumer
+                && !dependencies.contains(node)
+            {
+                bail!(
+                    "node '{}' reads '{}' without declaring it in after",
+                    consumer.0,
+                    node.0
+                );
             }
         }
         ValueExpr::Object { fields } => {
@@ -171,24 +171,26 @@ fn seed_initial_state(input: &Value) -> BTreeMap<String, Value> {
 pub fn extract_readable_output(output: &Value) -> Value {
     if let Some(obj) = output.as_object() {
         if obj.get("schema").and_then(Value::as_str) == Some("agent.handoff@1") {
-            if let Some(parsed) = obj.get("data").and_then(|d| d.get("parsed")) {
-                if !parsed.is_null() {
-                    return parsed.clone();
-                }
+            if let Some(parsed) = obj.get("data").and_then(|d| d.get("parsed"))
+                && !parsed.is_null()
+            {
+                return parsed.clone();
             }
             if let Some(summary) = obj.get("summary") {
                 return summary.clone();
             }
         }
-        if obj.contains_key("signal") && obj.contains_key("payload") {
-            if let Some(payload) = obj.get("payload") {
-                return payload.clone();
-            }
+        if obj.contains_key("signal")
+            && obj.contains_key("payload")
+            && let Some(payload) = obj.get("payload")
+        {
+            return payload.clone();
         }
-        if obj.contains_key("selected") && obj.contains_key("output") {
-            if let Some(inner) = obj.get("output") {
-                return inner.clone();
-            }
+        if obj.contains_key("selected")
+            && obj.contains_key("output")
+            && let Some(inner) = obj.get("output")
+        {
+            return inner.clone();
         }
     }
     output.clone()
@@ -198,10 +200,10 @@ pub fn extract_node_metrics(output: &Value) -> NodeMetrics {
     let Some(obj) = output.as_object() else {
         return NodeMetrics::default();
     };
-    if let Some(metrics_val) = obj.get("metrics") {
-        if let Ok(metrics) = serde_json::from_value::<NodeMetrics>(metrics_val.clone()) {
-            return metrics;
-        }
+    if let Some(metrics_val) = obj.get("metrics")
+        && let Ok(metrics) = serde_json::from_value::<NodeMetrics>(metrics_val.clone())
+    {
+        return metrics;
     }
     if let Some(data) = obj.get("data").and_then(Value::as_object) {
         return NodeMetrics {
@@ -316,10 +318,12 @@ pub fn apply_events_with_index(
                     });
                     map.get(node).copied()
                 };
-                if let Some(output_key) = output_key {
-                    if !output_key.trim().is_empty() {
-                        snapshot.state.insert(output_key.to_string(), readable.clone());
-                    }
+                if let Some(output_key) = output_key
+                    && !output_key.trim().is_empty()
+                {
+                    snapshot
+                        .state
+                        .insert(output_key.to_string(), readable.clone());
                 }
                 snapshot.state.insert(node.0.clone(), readable);
             }
@@ -418,7 +422,11 @@ fn node_mut<'a>(snapshot: &'a mut RunSnapshot, node: &NodeKey) -> Result<&'a mut
         .ok_or_else(|| anyhow::anyhow!("event references missing workflow node: {}", node.0))
 }
 
-fn branch_selected(snapshot: &RunSnapshot, guard: &BranchGuard, node_key: &NodeKey) -> Option<bool> {
+fn branch_selected(
+    snapshot: &RunSnapshot,
+    guard: &BranchGuard,
+    node_key: &NodeKey,
+) -> Option<bool> {
     let router_state = snapshot.nodes.get(&guard.router)?;
     match router_state.status {
         NodeStatus::Skipped => Some(false),
@@ -433,9 +441,8 @@ fn branch_selected(snapshot: &RunSnapshot, guard: &BranchGuard, node_key: &NodeK
                 return Some(true);
             };
             let matched = selected.iter().any(|item| {
-                item.as_str().is_some_and(|val| {
-                    val == guard.branch || val == node_key.0
-                })
+                item.as_str()
+                    .is_some_and(|val| val == guard.branch || val == node_key.0)
             });
             Some(matched)
         }
@@ -457,14 +464,17 @@ pub fn skippable_nodes(spec: &WorkflowSpec, snapshot: &RunSnapshot) -> Vec<(Node
         if state.status != NodeStatus::Pending {
             continue;
         }
-        if let Some(guard) = &node.when {
-            if branch_selected(snapshot, guard, &node.key) == Some(false) {
-                to_skip.push((
-                    node.key.clone(),
-                    format!("branch '{}' not selected by '{}'", guard.branch, guard.router.0),
-                ));
-                continue;
-            }
+        if let Some(guard) = &node.when
+            && branch_selected(snapshot, guard, &node.key) == Some(false)
+        {
+            to_skip.push((
+                node.key.clone(),
+                format!(
+                    "branch '{}' not selected by '{}'",
+                    guard.branch, guard.router.0
+                ),
+            ));
+            continue;
         }
         if !node.after.is_empty()
             && node.after.iter().all(|dependency| {
@@ -497,10 +507,10 @@ pub fn ready_nodes(spec: &WorkflowSpec, snapshot: &RunSnapshot) -> Vec<NodeKey> 
             if !is_pending {
                 return false;
             }
-            if let Some(guard) = &node.when {
-                if branch_selected(snapshot, guard, &node.key) != Some(true) {
-                    return false;
-                }
+            if let Some(guard) = &node.when
+                && branch_selected(snapshot, guard, &node.key) != Some(true)
+            {
+                return false;
             }
             if node.after.is_empty() {
                 return true;
@@ -516,13 +526,13 @@ pub fn ready_nodes(spec: &WorkflowSpec, snapshot: &RunSnapshot) -> Vec<NodeKey> 
                 return false;
             }
             // If every single dependency was skipped, `skippable_nodes` handles it.
-            let any_active_dep = node.after.iter().any(|dependency| {
+
+            node.after.iter().any(|dependency| {
                 snapshot
                     .nodes
                     .get(dependency)
                     .is_some_and(|state| state.status != NodeStatus::Skipped)
-            });
-            any_active_dep
+            })
         })
         .map(|node| node.key.clone())
         .collect()
@@ -544,20 +554,16 @@ pub fn resolve_value(expr: &ValueExpr, run: &StoredRun, snapshot: &RunSnapshot) 
             resolve_pointer(&output, pointer)
         }
         ValueExpr::StateKey { key, pointer } => {
-            let value = snapshot
-                .state
-                .get(key)
-                .cloned()
-                .unwrap_or(Value::Null);
+            let value = snapshot.state.get(key).cloned().unwrap_or(Value::Null);
             if pointer.is_empty() {
                 Ok(value)
             } else {
                 resolve_pointer(&value, pointer)
             }
         }
-        ValueExpr::Template { template } => Ok(Value::String(render_template(
-            template, run, snapshot,
-        ))),
+        ValueExpr::Template { template } => {
+            Ok(Value::String(render_template(template, run, snapshot)))
+        }
         ValueExpr::Object { fields } => {
             let fields: Result<Map<String, Value>> = fields
                 .iter()
@@ -601,10 +607,10 @@ fn lookup_template_token(token: &str, run: &StoredRun, snapshot: &RunSnapshot) -
         return None;
     }
     if token == "input" {
-        if let Some(task) = run.input.get("task").and_then(Value::as_str) {
-            if run.input.as_object().is_some_and(|obj| obj.len() == 1) {
-                return Some(Value::String(task.to_string()));
-            }
+        if let Some(task) = run.input.get("task").and_then(Value::as_str)
+            && run.input.as_object().is_some_and(|obj| obj.len() == 1)
+        {
+            return Some(Value::String(task.to_string()));
         }
         return Some(run.input.clone());
     }

@@ -390,7 +390,10 @@ mod tests {
             let min_bound = Duration::from_millis(cap.as_millis() as u64 / 2);
             for _ in 0..32 {
                 let d = calculate_backoff(attempt, base, max);
-                assert!(d >= min_bound && d <= cap, "attempt={attempt} d={d:?} cap={cap:?}");
+                assert!(
+                    d >= min_bound && d <= cap,
+                    "attempt={attempt} d={d:?} cap={cap:?}"
+                );
             }
         }
     }

@@ -457,7 +457,13 @@ mod tests {
             );
         }
         assert!(matches!(
-            policy.check("write_file", r#"{"path":"a.txt"}"#, None, Some("a.txt"), None),
+            policy.check(
+                "write_file",
+                r#"{"path":"a.txt"}"#,
+                None,
+                Some("a.txt"),
+                None
+            ),
             super::super::PermissionDecision::Ask(..)
         ));
     }

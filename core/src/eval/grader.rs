@@ -129,7 +129,7 @@ fn grade_expect_events(
     let tags: Vec<&str> = envelopes.iter().map(|e| event_tag(&e.event)).collect();
 
     for req in &spec.require_events {
-        if !tags.iter().any(|t| *t == req.as_str()) {
+        if !tags.contains(&req.as_str()) {
             return Ok(GradeOutcome {
                 pass: false,
                 note: Some(format!("missing required event: {req}")),
@@ -137,23 +137,23 @@ fn grade_expect_events(
         }
     }
     for forbid in &spec.forbid_events {
-        if tags.iter().any(|t| *t == forbid.as_str()) {
+        if tags.contains(&forbid.as_str()) {
             return Ok(GradeOutcome {
                 pass: false,
                 note: Some(format!("forbidden event present: {forbid}")),
             });
         }
     }
-    if let Some(term) = &spec.require_terminal {
-        if &ledger.result.terminal != term {
-            return Ok(GradeOutcome {
-                pass: false,
-                note: Some(format!(
-                    "terminal want {term}, got {}",
-                    ledger.result.terminal
-                )),
-            });
-        }
+    if let Some(term) = &spec.require_terminal
+        && &ledger.result.terminal != term
+    {
+        return Ok(GradeOutcome {
+            pass: false,
+            note: Some(format!(
+                "terminal want {term}, got {}",
+                ledger.result.terminal
+            )),
+        });
     }
     for tag in &spec.require_fail_tags {
         if !ledger.result.fail_tags.iter().any(|t| t == tag) {

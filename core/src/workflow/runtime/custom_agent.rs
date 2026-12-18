@@ -123,9 +123,8 @@ impl ActivityAdapter for CustomAgentActivityAdapter {
     }
 
     async fn invoke(&self, invocation: ActivityInvocation) -> Result<ActivityOutcome> {
-        let mut config: FrozenCustomAgentConfig =
-            serde_json::from_value(invocation.config.clone())
-                .context("invalid frozen custom-agent activity config")?;
+        let mut config: FrozenCustomAgentConfig = serde_json::from_value(invocation.config.clone())
+            .context("invalid frozen custom-agent activity config")?;
         if let Some(caller) = &invocation.scope.permission_ceiling {
             config.permission =
                 super::mention::intersect_permission_ceiling(caller, config.permission);
@@ -141,8 +140,7 @@ impl ActivityAdapter for CustomAgentActivityAdapter {
             let attempt = invocation.attempt;
             let handle = tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
-                    if let Some(stream_event) =
-                        map_agent_event(&run_id, &node_key, attempt, event)
+                    if let Some(stream_event) = map_agent_event(&run_id, &node_key, attempt, event)
                     {
                         listener(stream_event);
                     }
@@ -385,19 +383,17 @@ fn parse_and_validate_json(raw: &str, schema: &Value) -> Result<Value> {
     };
     let parsed: Value = serde_json::from_str(candidate).or_else(|first_err| {
         // Fallback: find the first `{ ... }` or `[ ... ]` block inside the response.
-        if let (Some(start), Some(end)) = (candidate.find('{'), candidate.rfind('}')) {
-            if start < end {
-                if let Ok(val) = serde_json::from_str::<Value>(&candidate[start..=end]) {
-                    return Ok(val);
-                }
-            }
+        if let (Some(start), Some(end)) = (candidate.find('{'), candidate.rfind('}'))
+            && start < end
+            && let Ok(val) = serde_json::from_str::<Value>(&candidate[start..=end])
+        {
+            return Ok(val);
         }
-        if let (Some(start), Some(end)) = (candidate.find('['), candidate.rfind(']')) {
-            if start < end {
-                if let Ok(val) = serde_json::from_str::<Value>(&candidate[start..=end]) {
-                    return Ok(val);
-                }
-            }
+        if let (Some(start), Some(end)) = (candidate.find('['), candidate.rfind(']'))
+            && start < end
+            && let Ok(val) = serde_json::from_str::<Value>(&candidate[start..=end])
+        {
+            return Ok(val);
         }
         Err(anyhow::anyhow!("invalid JSON output: {first_err}"))
     })?;

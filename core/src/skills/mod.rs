@@ -662,10 +662,10 @@ impl SkillManager {
         let stamp = file_stamp(&manifest.content_path);
         if let Some(ref st) = stamp {
             let cache = self.cache.lock();
-            if let Some((cached_st, body)) = cache.bodies.get(&manifest.content_path) {
-                if cached_st == st {
-                    return Ok(body.clone());
-                }
+            if let Some((cached_st, body)) = cache.bodies.get(&manifest.content_path)
+                && cached_st == st
+            {
+                return Ok(body.clone());
             }
         }
         let body = SkillManifest::read_body(&manifest.content_path)?;
@@ -694,19 +694,19 @@ impl SkillManager {
 
         let mut parts: Vec<String> = Vec::new();
         for skill in &self.manifests {
-            if active.contains(&skill.manifest.name) {
-                if let Ok(content) = self.load_content(&skill.manifest) {
-                    let mut block = format!(
-                        "## Skill: {} (v{})\nSkill directory: {}\n{}\n",
-                        skill.manifest.name,
-                        skill.manifest.version,
-                        skill.source_dir.display(),
-                        content,
-                    );
-                    let assets = self.discover_assets(&skill.manifest.name);
-                    block.push_str(&Self::assets_context(&assets));
-                    parts.push(block);
-                }
+            if active.contains(&skill.manifest.name)
+                && let Ok(content) = self.load_content(&skill.manifest)
+            {
+                let mut block = format!(
+                    "## Skill: {} (v{})\nSkill directory: {}\n{}\n",
+                    skill.manifest.name,
+                    skill.manifest.version,
+                    skill.source_dir.display(),
+                    content,
+                );
+                let assets = self.discover_assets(&skill.manifest.name);
+                block.push_str(&Self::assets_context(&assets));
+                parts.push(block);
             }
         }
 
@@ -818,10 +818,10 @@ impl SkillManager {
         }
         {
             let cache = self.cache.lock();
-            if let Some((cached_stamps, cached_assets)) = cache.assets.get(name) {
-                if cached_stamps == &stamp_dirs {
-                    return cached_assets.clone();
-                }
+            if let Some((cached_stamps, cached_assets)) = cache.assets.get(name)
+                && cached_stamps == &stamp_dirs
+            {
+                return cached_assets.clone();
             }
         }
         let assets = self.discover_resources_with_limits(name, ASSET_MAX_FILES, ASSET_MAX_DEPTH);
@@ -967,12 +967,11 @@ impl SkillManager {
                     .ok()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_else(|| name.to_string());
-                if seen.insert(rel.clone()) {
-                    if let Ok(canonical) =
+                if seen.insert(rel.clone())
+                    && let Ok(canonical) =
                         manifest::resolve_existing_path_within(root, &path, "skill asset")
-                    {
-                        out.push((rel, canonical));
-                    }
+                {
+                    out.push((rel, canonical));
                 }
             }
         }
@@ -1004,10 +1003,10 @@ impl SkillManager {
             .unwrap_or(None);
         {
             let cache = self.cache.lock();
-            if let Some((cached_mtime, cached_scripts)) = cache.scripts.get(name) {
-                if *cached_mtime == scripts_mtime {
-                    return cached_scripts.clone();
-                }
+            if let Some((cached_mtime, cached_scripts)) = cache.scripts.get(name)
+                && *cached_mtime == scripts_mtime
+            {
+                return cached_scripts.clone();
             }
         }
 
@@ -1027,58 +1026,58 @@ impl SkillManager {
         // 2. Auto-discover scripts in <skill_dir>/scripts/
         if let Some(source_dir) = self.source_dir_of(name) {
             let scripts_dir = source_dir.join("scripts");
-            if scripts_dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&scripts_dir) {
-                    let script_extensions: &[&str] =
-                        &["sh", "bash", "py", "js", "rb", "ts", "go", "rs"];
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if !path.is_file() {
-                            continue;
-                        }
-                        if manifest::resolve_existing_path_within(source_dir, &path, "script file")
-                            .is_err()
-                        {
-                            continue;
-                        }
-                        let script_name = path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("unknown");
-                        // Sanitize: replace dots/hyphens with underscores for tool name.
-                        let safe_name = script_name.replace(['.', '-'], "_");
-                        if seen.contains(&safe_name) {
-                            continue;
-                        }
-                        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                        if !script_extensions.contains(&ext) {
-                            continue;
-                        }
-                        seen.insert(safe_name.clone());
-                        scripts.push(ScriptEntry {
-                            name: safe_name.clone(),
-                            description: format!(
-                                "Run `{}` script from the '{name}' skill",
-                                path.file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or(script_name)
-                            ),
-                            file: path
-                                .strip_prefix(source_dir)
-                                .ok()
-                                .and_then(|p| p.to_str().map(|s| s.to_string()))
-                                .unwrap_or_else(|| {
-                                    format!(
-                                        "scripts/{}",
-                                        path.file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or(script_name)
-                                    )
-                                }),
-                            timeout_secs: 60,
-                            schema: serde_json::Value::Object(serde_json::Map::new()),
-                        });
+            if scripts_dir.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&scripts_dir)
+            {
+                let script_extensions: &[&str] =
+                    &["sh", "bash", "py", "js", "rb", "ts", "go", "rs"];
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
                     }
+                    if manifest::resolve_existing_path_within(source_dir, &path, "script file")
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    let script_name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("unknown");
+                    // Sanitize: replace dots/hyphens with underscores for tool name.
+                    let safe_name = script_name.replace(['.', '-'], "_");
+                    if seen.contains(&safe_name) {
+                        continue;
+                    }
+                    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                    if !script_extensions.contains(&ext) {
+                        continue;
+                    }
+                    seen.insert(safe_name.clone());
+                    scripts.push(ScriptEntry {
+                        name: safe_name.clone(),
+                        description: format!(
+                            "Run `{}` script from the '{name}' skill",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(script_name)
+                        ),
+                        file: path
+                            .strip_prefix(source_dir)
+                            .ok()
+                            .and_then(|p| p.to_str().map(|s| s.to_string()))
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "scripts/{}",
+                                    path.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(script_name)
+                                )
+                            }),
+                        timeout_secs: 60,
+                        schema: serde_json::Value::Object(serde_json::Map::new()),
+                    });
                 }
             }
         }
@@ -1134,9 +1133,7 @@ impl SkillManager {
         if scripts.is_empty() {
             return String::new();
         }
-        let mut lines = vec![
-            "\n### Active Scripts (call via `skill_run_script`)\n".to_string(),
-        ];
+        let mut lines = vec!["\n### Active Scripts (call via `skill_run_script`)\n".to_string()];
         for (skill_name, script) in scripts {
             lines.push(Self::script_line(skill_name, script));
         }
@@ -2077,10 +2074,8 @@ Skill body for {}"#,
         let mut mgr = SkillManager::new(dir.path().to_path_buf());
         mgr.scan().unwrap();
 
-        let restored = mgr.restore_session_skills(
-            "sess-1",
-            &["app".to_string(), "removed-skill".to_string()],
-        );
+        let restored =
+            mgr.restore_session_skills("sess-1", &["app".to_string(), "removed-skill".to_string()]);
         assert_eq!(restored, 1);
         assert!(mgr.is_active_for(Some("sess-1"), "app"));
         assert!(mgr.is_active_for(Some("sess-1"), "base"));

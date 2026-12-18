@@ -15,20 +15,16 @@ use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub enum OsSandboxMode {
     /// Allow writes only inside working directory, temp dirs, and configured
     /// sandbox_paths; block reads of sensitive credential paths (e.g. ~/.ssh).
+    #[default]
     WorkspaceWrite,
     /// Block all filesystem writes (except /dev/null) and sensitive reads.
     ReadOnly,
     /// Disable OS-level process sandbox (application-layer rules still apply).
     Off,
-}
-
-impl Default for OsSandboxMode {
-    fn default() -> Self {
-        Self::WorkspaceWrite
-    }
 }
 
 impl fmt::Display for OsSandboxMode {
@@ -45,11 +41,13 @@ impl fmt::Display for OsSandboxMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum PermissionMode {
     /// Deny/Ask-by-default. Every tool call prompts unless explicitly allowed by
     /// user config or whitelist (never falls through to built-in Allow rules).
     Paranoid,
     /// Built-in defaults: workspace read-only tools → allow; shell/writes/network/MCP → ask; destructive → deny.
+    #[default]
     Standard,
     /// Developer mode: safe workspace read-only tools, verified read-only shell commands,
     /// and SSRF-guarded web fetch are auto-allowed; mutations/system/MCP → ask.
@@ -58,12 +56,6 @@ pub enum PermissionMode {
     Permissive,
     /// Everything allowed except hard sandbox boundaries and explicit blacklist. Use at your own risk.
     Yolo,
-}
-
-impl Default for PermissionMode {
-    fn default() -> Self {
-        Self::Standard
-    }
 }
 
 impl fmt::Display for PermissionMode {
@@ -82,8 +74,10 @@ impl fmt::Display for PermissionMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum DangerLevel {
     /// Read-only: read_file, glob, grep, verified read-only shell commands
+    #[default]
     ReadOnly = 0,
     /// Read-write: write_file, edit, git_commit
     ReadWrite = 10,
@@ -93,12 +87,6 @@ pub enum DangerLevel {
     System = 30,
     /// Destructive: rm, mkfs, dd, sudo, chmod 777, git reset --hard, git push --force
     Destructive = 40,
-}
-
-impl Default for DangerLevel {
-    fn default() -> Self {
-        Self::ReadOnly
-    }
 }
 
 impl DangerLevel {
@@ -141,11 +129,12 @@ pub enum ApprovalLevel {
 
 // ── Approval scope (user's choice when prompted) ────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ApprovalScope {
     /// Single use, consumed immediately.
     Once,
     /// Valid for the entire chat session (shared across Runs and Subagents).
+    #[default]
     Session,
     /// Valid for a limited duration from approval time (serialized as "5m", "1h", etc.)
     Duration(String),
@@ -155,12 +144,6 @@ pub enum ApprovalScope {
     Project,
     /// Saved to `~/.agverse/config.toml`, persists globally across restarts.
     Persistent,
-}
-
-impl Default for ApprovalScope {
-    fn default() -> Self {
-        Self::Session
-    }
 }
 
 impl Serialize for ApprovalScope {
@@ -857,15 +840,21 @@ mod tests {
         assert!(!glob_match("*.env*", "config/.env.production"));
         assert!(glob_match("**/.env*", "config/.env.production"));
         assert!(glob_match("src/components/*", "src/components/Card.tsx"));
-        assert!(!glob_match("src/components/*", "src/components/sub/Card.tsx"));
+        assert!(!glob_match(
+            "src/components/*",
+            "src/components/sub/Card.tsx"
+        ));
         assert!(glob_match("src/**/foo/*.rs", "src/a/foo/bar.rs"));
         assert!(!glob_match("src/**/foo/*.rs", "src/a/b/foo/c/bar.rs"));
     }
 
     #[test]
     fn test_tool_pattern_matches_command() {
-        let pat = ToolPermissionPattern::simple("shell")
-            .with_commands(vec!["git".into(), "cargo".into(), "npm run *".into()]);
+        let pat = ToolPermissionPattern::simple("shell").with_commands(vec![
+            "git".into(),
+            "cargo".into(),
+            "npm run *".into(),
+        ]);
         assert!(pat.matches_command("git status"));
         assert!(pat.matches_command("cargo build"));
         assert!(pat.matches_command("npm run test"));

@@ -1088,7 +1088,11 @@ fn plain_text_at_mention_in_reply_does_not_auto_queue_turns() {
     // Plain prose `@reviewer` must NOT wake reviewer — only explicit `handoff_to` delegates.
     assert_eq!(finished.status, ChannelRunStatus::Completed);
     let turns = room.turns(&run_id).unwrap();
-    assert_eq!(turns.len(), 1, "prose @mention must not enqueue extra turns: {turns:?}");
+    assert_eq!(
+        turns.len(),
+        1,
+        "prose @mention must not enqueue extra turns: {turns:?}"
+    );
 }
 
 #[test]
@@ -1268,7 +1272,11 @@ fn handoff_dag_enforces_max_depth_and_lead_synthesizes_multi_specialist_fanout()
             .unwrap()
     );
     let done = room
-        .finish_speaker(&run_id, "coder", SpeakerOutput::reply("Final unified report"))
+        .finish_speaker(
+            &run_id,
+            "coder",
+            SpeakerOutput::reply("Final unified report"),
+        )
         .unwrap();
     assert_eq!(done.status, ChannelRunStatus::Completed);
 }
@@ -1385,7 +1393,10 @@ fn kv_cache_prefix_stays_invariant_while_trailing_context_updates() {
     room.store()
         .storage()
         .conn()
-        .execute("UPDATE agents SET memory_enabled = 1 WHERE id = 'coder'", [])
+        .execute(
+            "UPDATE agents SET memory_enabled = 1 WHERE id = 'coder'",
+            [],
+        )
         .unwrap();
     let mem_store =
         crate::agent_registry::AgentMemoryStore::without_embedding(room.store().storage().clone());
@@ -1444,9 +1455,21 @@ fn kv_cache_prefix_stays_invariant_while_trailing_context_updates() {
     assert!(proj_b.trusted_system_context.contains("@Coder"));
     assert!(proj_b.trusted_system_context.contains("@Reviewer"));
     // Dynamic state (RoomBoard, goal, recalled persona memory) lives in trailing context.
-    assert!(proj_b.trailing_turn_context.contains("Use native handoff_to tool"));
-    assert!(proj_b.trailing_turn_context.contains("Always run cargo check"));
-    assert!(proj_b.trailing_turn_context.contains("Now add tests for cargo check helper"));
+    assert!(
+        proj_b
+            .trailing_turn_context
+            .contains("Use native handoff_to tool")
+    );
+    assert!(
+        proj_b
+            .trailing_turn_context
+            .contains("Always run cargo check")
+    );
+    assert!(
+        proj_b
+            .trailing_turn_context
+            .contains("Now add tests for cargo check helper")
+    );
 }
 
 #[test]
@@ -1597,7 +1620,10 @@ async fn native_channel_tools_handoff_pass_and_room_board_work_end_to_end() {
         .iter()
         .find(|t| t.agent_id == "reviewer")
         .expect("reviewer turn should be queued by handoff_to");
-    assert_eq!(rev_turn.objective, "Verify concurrency safety of refresh.rs");
+    assert_eq!(
+        rev_turn.objective,
+        "Verify concurrency safety of refresh.rs"
+    );
 
     let entries = room.store().entries(&channel_id).unwrap();
     assert!(
@@ -1737,7 +1763,10 @@ fn indexed_store_queries_match_window_and_unread_semantics() {
     let unread = room.store().unread_count(&channel_id, 4).unwrap();
     assert_eq!(unread, 3);
 
-    let recent = room.store().recent_dialogue_snippets(&channel_id, 3).unwrap();
+    let recent = room
+        .store()
+        .recent_dialogue_snippets(&channel_id, 3)
+        .unwrap();
     assert_eq!(recent.len(), 3);
     assert_eq!(recent[0].1, "msg-8");
     assert_eq!(recent[2].1, "msg-10");
@@ -1781,10 +1810,12 @@ fn mark_read_does_not_change_activity_timestamp_or_sidebar_order() {
             limit: None,
         })
         .unwrap();
-    assert!(before_messages
-        .items
-        .iter()
-        .all(|item| item.last_activity_at.is_empty()));
+    assert!(
+        before_messages
+            .items
+            .iter()
+            .all(|item| item.last_activity_at.is_empty())
+    );
 
     // Give coder an older message and reviewer a newer message.
     let coder_entry = room
@@ -1853,9 +1884,15 @@ fn mark_read_does_not_change_activity_timestamp_or_sidebar_order() {
         })
         .unwrap();
     assert_eq!(listed.items[0].channel_id, reviewer_channel);
-    assert_eq!(listed.items[0].last_activity_at, "2026-12-08T10:00:00+00:00");
+    assert_eq!(
+        listed.items[0].last_activity_at,
+        "2026-12-08T10:00:00+00:00"
+    );
     assert_eq!(listed.items[1].channel_id, coder_channel);
-    assert_eq!(listed.items[1].last_activity_at, "2026-08-26T10:00:00+00:00");
+    assert_eq!(
+        listed.items[1].last_activity_at,
+        "2026-08-26T10:00:00+00:00"
+    );
     assert_eq!(listed.items[1].unread_count, 0);
 }
 
@@ -1948,10 +1985,20 @@ fn direct_chat_projection_omits_channel_budget_boilerplate() {
         panic!("post");
     };
     let projected = room.project_run(&run_id, "coder").unwrap();
-    assert!(projected
-        .trusted_system_context
-        .contains("direct 1:1 conversation"));
+    assert!(
+        projected
+            .trusted_system_context
+            .contains("direct 1:1 conversation")
+    );
     assert!(!projected.trusted_system_context.contains("Current lead:"));
-    assert!(!projected.trailing_turn_context.contains("Budgets remaining:"));
-    assert!(!projected.trailing_turn_context.contains("Current run goal:"));
+    assert!(
+        !projected
+            .trailing_turn_context
+            .contains("Budgets remaining:")
+    );
+    assert!(
+        !projected
+            .trailing_turn_context
+            .contains("Current run goal:")
+    );
 }

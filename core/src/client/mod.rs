@@ -239,8 +239,8 @@ impl OpenAIClient {
             } else if api_mode == ApiMode::ChatCompletions {
                 let base_lower = self.model.base_url.to_ascii_lowercase();
                 let model_lower = self.model.model_id.to_ascii_lowercase();
-                let is_anthropic_compat = base_lower.contains("anthropic.com")
-                    || base_lower.contains("api.anthropic");
+                let is_anthropic_compat =
+                    base_lower.contains("anthropic.com") || base_lower.contains("api.anthropic");
                 let is_openrouter_cacheable = base_lower.contains("openrouter.ai")
                     && (model_lower.starts_with("anthropic/")
                         || model_lower.starts_with("google/gemini"));
@@ -494,7 +494,7 @@ impl OpenAIClient {
     pub(crate) fn record_stream_failure(&self, err: &anyhow::Error) {
         let should_trip = err
             .downcast_ref::<ModelCallError>()
-            .map_or(true, ModelCallError::should_trip_circuit_breaker);
+            .is_none_or(ModelCallError::should_trip_circuit_breaker);
         if should_trip {
             self.circuit_breaker.record_failure();
         }
@@ -541,7 +541,8 @@ impl OpenAIClient {
         let mut is_primary = true;
 
         loop {
-            if let Err((retry_after_secs, message)) = current_client.circuit_breaker.acquire_permit()
+            if let Err((retry_after_secs, message)) =
+                current_client.circuit_breaker.acquire_permit()
             {
                 if let Some(ref fallback) = current_client.fallback_client {
                     tracing::warn!(
@@ -652,7 +653,8 @@ impl OpenAIClient {
         loop {
             // Circuit breaker check — pause requests after repeated provider failures
             // so we don't hammer a dead endpoint. Fall back to the next model if set.
-            if let Err((retry_after_secs, message)) = current_client.circuit_breaker.acquire_permit()
+            if let Err((retry_after_secs, message)) =
+                current_client.circuit_breaker.acquire_permit()
             {
                 if let Some(ref fallback) = current_client.fallback_client {
                     tracing::warn!(
@@ -851,10 +853,7 @@ fn apply_chat_completions_thinking_wire(body: &mut Value, model: &ModelConfig, a
         }
         ThinkingWireStyle::GeminiOpenAiCompat => {
             if thinking_active {
-                let eff = match effort
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
+                let eff = match effort.map(|s| s.to_ascii_lowercase()).as_deref() {
                     Some("low") => "low",
                     Some("high") | Some("xhigh") | Some("max") => "high",
                     _ => "medium",
@@ -910,21 +909,17 @@ fn supports_chat_completions_thinking_object(base_url: &str, model_id: &str) -> 
 fn has_trailing_non_leading_system(messages: &[Message]) -> bool {
     let seen_non_system = messages.iter().any(|m| m.role != Role::System);
     seen_non_system
-        && messages
-            .last()
-            .is_some_and(|m| m.role == Role::System && m.content.as_deref().is_some_and(|c| !c.is_empty()))
+        && messages.last().is_some_and(|m| {
+            m.role == Role::System && m.content.as_deref().is_some_and(|c| !c.is_empty())
+        })
 }
 
 fn is_context_injection_block(block: &Value) -> bool {
     block.get("type").and_then(|t| t.as_str()) == Some("text")
-        && block
-            .get("text")
-            .and_then(|t| t.as_str())
-            .is_some_and(|t| {
-                let trimmed = t.trim();
-                trimmed.starts_with("<context_injection>")
-                    && trimmed.ends_with("</context_injection>")
-            })
+        && block.get("text").and_then(|t| t.as_str()).is_some_and(|t| {
+            let trimmed = t.trim();
+            trimmed.starts_with("<context_injection>") && trimmed.ends_with("</context_injection>")
+        })
 }
 
 fn normalize_prompt_cache_key(raw: &str) -> String {
@@ -1052,7 +1047,8 @@ fn inject_anthropic_cache_breakpoints(
                 let block_count = blocks.len();
                 for (rev_block_idx, block) in blocks.iter_mut().rev().enumerate() {
                     let is_very_last_block = is_last_msg && rev_block_idx == 0 && block_count > 0;
-                    if is_very_last_block && (has_trailing_system || is_context_injection_block(block))
+                    if is_very_last_block
+                        && (has_trailing_system || is_context_injection_block(block))
                     {
                         continue;
                     }
@@ -1268,13 +1264,8 @@ mod tests {
             Message::system("<context_injection>\nCurrent Time: 10:00\n</context_injection>"),
         ];
 
-        let body = client.build_request_body(
-            &msgs,
-            &[sample_tool()],
-            true,
-            Some(test_cache_hint()),
-            None,
-        );
+        let body =
+            client.build_request_body(&msgs, &[sample_tool()], true, Some(test_cache_hint()), None);
 
         // (1) Last tool gets cache_control.
         assert_eq!(
@@ -1494,13 +1485,8 @@ mod tests {
         let client = OpenAIClient::new(model);
 
         let msgs = vec![Message::system("Frozen"), Message::user("hello")];
-        let body = client.build_request_body(
-            &msgs,
-            &[sample_tool()],
-            true,
-            Some(test_cache_hint()),
-            None,
-        );
+        let body =
+            client.build_request_body(&msgs, &[sample_tool()], true, Some(test_cache_hint()), None);
         let expected = serde_json::json!({ "type": "ephemeral", "ttl": "1h" });
         assert_eq!(body["tools"][0]["cache_control"], expected);
         assert_eq!(body["system"][0]["cache_control"], expected);
@@ -1519,7 +1505,11 @@ mod tests {
                 "gemini-2.5-pro",
                 false,
             ),
-            ("https://openrouter.ai/api/v1", "deepseek/deepseek-r1", false),
+            (
+                "https://openrouter.ai/api/v1",
+                "deepseek/deepseek-r1",
+                false,
+            ),
         ] {
             let mut model = ModelConfig::default();
             model.base_url = base_url.to_string();
@@ -1692,7 +1682,10 @@ mod tests {
             let v: Value = serde_json::from_str(&body).unwrap();
             *fb_model.lock() = v["model"].as_str().unwrap_or("").to_string();
             assert!(v.get("messages").is_some());
-            assert!(v.get("system").is_none(), "must not send Anthropic body to ChatCompletions");
+            assert!(
+                v.get("system").is_none(),
+                "must not send Anthropic body to ChatCompletions"
+            );
             (
                 200,
                 String::new(),
@@ -1713,8 +1706,7 @@ mod tests {
         primary_cfg.model_id = "claude-sonnet-4".to_string();
         primary_cfg.api_mode = Some(ApiMode::AnthropicMessages);
 
-        let client =
-            OpenAIClient::with_fallback(primary_cfg, Some(OpenAIClient::new(fb_cfg)));
+        let client = OpenAIClient::with_fallback(primary_cfg, Some(OpenAIClient::new(fb_cfg)));
         let (text, calls) = client
             .chat_completion(&[Message::system("sys"), Message::user("hi")], &[])
             .await
@@ -1736,7 +1728,11 @@ mod tests {
             let h = hits.clone();
             let (url, handle) = spawn_mock_server(move |_req, _body| {
                 h.fetch_add(1, Ordering::SeqCst);
-                (status, String::new(), r#"{"error":"bad request"}"#.to_string())
+                (
+                    status,
+                    String::new(),
+                    r#"{"error":"bad request"}"#.to_string(),
+                )
             })
             .await;
 
@@ -1785,14 +1781,24 @@ mod tests {
         let client = OpenAIClient::new(cfg);
 
         // One failed request does 3 internal attempts, yet records only 1 CB failure.
-        assert!(client.chat_completion(&[Message::user("hi")], &[]).await.is_err());
+        assert!(
+            client
+                .chat_completion(&[Message::user("hi")], &[])
+                .await
+                .is_err()
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 3);
         assert_eq!(client.circuit_breaker.failure_count(), 1);
         assert_eq!(client.circuit_breaker.state(), CircuitState::Closed);
 
         // Four more failed requests reach threshold=5 and open the circuit.
         for _ in 0..4 {
-            assert!(client.chat_completion(&[Message::user("hi")], &[]).await.is_err());
+            assert!(
+                client
+                    .chat_completion(&[Message::user("hi")], &[])
+                    .await
+                    .is_err()
+            );
         }
         assert_eq!(hits.load(Ordering::SeqCst), 15);
         assert_eq!(client.circuit_breaker.failure_count(), 5);
@@ -1906,16 +1912,26 @@ mod tests {
         or_model.thinking_enabled = true;
         or_model.reasoning_effort = Some("high".into());
         assert_eq!(or_model.resolved_api_mode(), ApiMode::ChatCompletions);
-        let body = OpenAIClient::new(or_model.clone())
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let body = OpenAIClient::new(or_model.clone()).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(body["reasoning"], serde_json::json!({ "effort": "high" }));
         assert!(body.get("thinking").is_none());
 
         // OpenRouter Off on thinking model -> reasoning: { enabled: false }
         or_model.thinking_enabled = false;
         or_model.reasoning_effort = None;
-        let off_body = OpenAIClient::new(or_model)
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let off_body = OpenAIClient::new(or_model).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(
             off_body["reasoning"],
             serde_json::json!({ "enabled": false })
@@ -1927,15 +1943,25 @@ mod tests {
         zhipu.model_id = "glm-5.2".into();
         zhipu.thinking_enabled = true;
         zhipu.reasoning_effort = Some("high".into());
-        let z_on = OpenAIClient::new(zhipu.clone())
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let z_on = OpenAIClient::new(zhipu.clone()).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(z_on["thinking"], serde_json::json!({ "type": "enabled" }));
         assert!(z_on.get("reasoning_effort").is_none());
 
         zhipu.thinking_enabled = false;
         zhipu.reasoning_effort = None;
-        let z_off = OpenAIClient::new(zhipu)
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let z_off = OpenAIClient::new(zhipu).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(z_off["thinking"], serde_json::json!({ "type": "disabled" }));
 
         // DashScope Qwen: enable_thinking + thinking_budget
@@ -1944,15 +1970,25 @@ mod tests {
         qwen.model_id = "qwen3-max".into();
         qwen.thinking_enabled = true;
         qwen.reasoning_effort = Some("high".into());
-        let q_on = OpenAIClient::new(qwen.clone())
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let q_on = OpenAIClient::new(qwen.clone()).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(q_on["enable_thinking"], serde_json::json!(true));
         assert_eq!(q_on["thinking_budget"], serde_json::json!(24_576));
 
         qwen.thinking_enabled = false;
         qwen.reasoning_effort = None;
-        let q_off = OpenAIClient::new(qwen)
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let q_off = OpenAIClient::new(qwen).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(q_off["enable_thinking"], serde_json::json!(false));
 
         // Direct Anthropic Messages: reasoning_effort scales budget_tokens
@@ -1961,13 +1997,23 @@ mod tests {
         claude.model_id = "claude-sonnet-4-5".into();
         claude.thinking_enabled = true;
         claude.reasoning_effort = Some("low".into());
-        let c_low = OpenAIClient::new(claude.clone())
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let c_low = OpenAIClient::new(claude.clone()).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(c_low["thinking"]["budget_tokens"], serde_json::json!(4_096));
 
         claude.reasoning_effort = Some("max".into());
-        let c_max = OpenAIClient::new(claude.clone())
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let c_max = OpenAIClient::new(claude.clone()).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert_eq!(
             c_max["thinking"]["budget_tokens"],
             serde_json::json!(48_000)
@@ -1976,8 +2022,13 @@ mod tests {
 
         claude.thinking_enabled = false;
         claude.reasoning_effort = None;
-        let c_off = OpenAIClient::new(claude)
-            .build_request_body(&[Message::user("hi")], &[], true, None, None);
+        let c_off = OpenAIClient::new(claude).build_request_body(
+            &[Message::user("hi")],
+            &[],
+            true,
+            None,
+            None,
+        );
         assert!(c_off.get("thinking").is_none());
     }
 
@@ -2019,7 +2070,10 @@ mod tests {
         );
         assert!(matches!(
             err.downcast_ref::<ModelCallError>(),
-            Some(ModelCallError::Network { is_timeout: true, .. })
+            Some(ModelCallError::Network {
+                is_timeout: true,
+                ..
+            })
         ));
         server.abort();
     }

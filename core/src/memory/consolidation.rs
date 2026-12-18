@@ -278,7 +278,10 @@ mod tests {
     fn find_duplicate_ids_handles_exact_and_hnsw_paths() {
         let small = vec![
             ("a".to_string(), normalize_embedding(&[1.0, 0.0, 0.0, 0.0])),
-            ("b".to_string(), normalize_embedding(&[0.99, 0.01, 0.0, 0.0])),
+            (
+                "b".to_string(),
+                normalize_embedding(&[0.99, 0.01, 0.0, 0.0]),
+            ),
             ("c".to_string(), normalize_embedding(&[0.0, 1.0, 0.0, 0.0])),
         ];
         assert_eq!(find_duplicate_ids(&small, 0.85), vec!["b".to_string()]);

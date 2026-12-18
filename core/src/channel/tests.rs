@@ -579,7 +579,11 @@ fn git_worktree_clean_has_zero_artifacts_and_apply_back_syncs_committed_changes(
     run_git(&repo, &["config", "user.name", "Test User"]);
 
     for i in 0..20 {
-        std::fs::write(repo.join(format!("file_{i:02}.txt")), format!("initial {i}\n")).unwrap();
+        std::fs::write(
+            repo.join(format!("file_{i:02}.txt")),
+            format!("initial {i}\n"),
+        )
+        .unwrap();
     }
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "initial 20 files"]);

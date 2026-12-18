@@ -323,13 +323,13 @@ fn extract_attr_with_lower(tag: &str, tag_lower: &str, attr_eq: &str) -> String 
     let rest = &tag[after_eq..];
 
     // Quoted value
-    if let Some(first_char) = rest.chars().next() {
-        if first_char == '"' || first_char == '\'' {
-            let quote = first_char;
-            let rest_after_quote = &rest[1..];
-            if let Some(end) = rest_after_quote.find(quote) {
-                return unescape_html(&rest_after_quote[..end]);
-            }
+    if let Some(first_char) = rest.chars().next()
+        && (first_char == '"' || first_char == '\'')
+    {
+        let quote = first_char;
+        let rest_after_quote = &rest[1..];
+        if let Some(end) = rest_after_quote.find(quote) {
+            return unescape_html(&rest_after_quote[..end]);
         }
     }
 

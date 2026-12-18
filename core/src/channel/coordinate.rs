@@ -126,10 +126,7 @@ impl IntentClassifier for ModelIntentClassifier {
         client.set_temperature(0.0);
         client.set_max_tokens(CLASSIFY_MAX_TOKENS);
         let payload = classify_user_payload_with_history(input, recent_history);
-        let messages = vec![
-            Message::system(COORDINATOR_SYSTEM),
-            Message::user(&payload),
-        ];
+        let messages = vec![Message::system(COORDINATOR_SYSTEM), Message::user(&payload)];
         let output = block_on_classify(async move {
             match tokio::time::timeout(CLASSIFY_TIMEOUT, client.chat_completion(&messages, &[]))
                 .await
@@ -216,10 +213,10 @@ pub fn coordinate_with_history(
         return decision_for_forced_mode(input, forced);
     }
     // 5. Optional injected intent classifier (disabled by default in favor of deterministic Lead-first).
-    if let Some(classifier) = classifier {
-        if let Some(intent) = classifier.classify_with_history(&input, recent_history) {
-            return apply_classified(input, intent);
-        }
+    if let Some(classifier) = classifier
+        && let Some(intent) = classifier.classify_with_history(&input, recent_history)
+    {
+        return apply_classified(input, intent);
     }
     // 6. Default for multi-agent channels: Lead-first orchestration.
     // The Lead responds directly for simple requests or delegates via `handoff_to`.
@@ -457,9 +454,7 @@ pub fn coordinator_model_key(
 fn reviewer_ids(members: &[MemberProfile], lead: &str) -> Vec<String> {
     members
         .iter()
-        .filter(|profile| {
-            profile.agent_id != lead && profile.roles.iter().any(|role| *role == AgentRole::Review)
-        })
+        .filter(|profile| profile.agent_id != lead && profile.roles.contains(&AgentRole::Review))
         .map(|profile| profile.agent_id.clone())
         .collect()
 }
@@ -509,8 +504,7 @@ fn parse_mode(value: &str) -> Option<ChannelRunMode> {
     match value
         .trim()
         .to_ascii_lowercase()
-        .replace('-', "_")
-        .replace(' ', "_")
+        .replace(['-', ' '], "_")
         .as_str()
     {
         "discussion" | "discuss" | "group" | "group_chat" => Some(ChannelRunMode::Discussion),
@@ -616,7 +610,9 @@ fn clip(text: &str, max_chars: usize) -> String {
     format!("{clipped}…")
 }
 
-fn block_on_classify<T: Send>(fut: impl std::future::Future<Output = Option<T>> + Send) -> Option<T> {
+fn block_on_classify<T: Send>(
+    fut: impl std::future::Future<Output = Option<T>> + Send,
+) -> Option<T> {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => match handle.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::CurrentThread => std::thread::scope(|scope| {
@@ -712,10 +708,7 @@ pub fn infer_roles(name: &str, prompt: &str, description: &str) -> Vec<AgentRole
     {
         roles.push(AgentRole::Review);
     }
-    if IMPL_NEEDLES
-        .iter()
-        .any(|needle| identity.contains(needle))
-    {
+    if IMPL_NEEDLES.iter().any(|needle| identity.contains(needle)) {
         roles.push(AgentRole::Implementation);
     }
 
@@ -987,7 +980,10 @@ mod tests {
         let (channel, members) = team();
         let history = vec![
             ("Human".to_string(), "Fix the JWT expiry race".to_string()),
-            ("Coder".to_string(), "Patched auth/jwt.rs, ready for review".to_string()),
+            (
+                "Coder".to_string(),
+                "Patched auth/jwt.rs, ready for review".to_string(),
+            ),
         ];
         let payload = classify_user_payload_with_history(
             &CoordinationInput {

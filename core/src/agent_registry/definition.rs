@@ -230,17 +230,17 @@ pub fn update(storage: &Storage, id: &str, updates: &AgentDefUpdate) -> Result<A
     let skills_json = updates
         .skills
         .as_ref()
-        .map(|s| serde_json::to_string(s))
+        .map(serde_json::to_string)
         .transpose()?;
     let tools_json = updates
         .tools
         .as_ref()
-        .map(|t| serde_json::to_string(t))
+        .map(serde_json::to_string)
         .transpose()?;
     let rules_json = updates
         .permission_rules
         .as_ref()
-        .map(|r| serde_json::to_string(r))
+        .map(serde_json::to_string)
         .transpose()?;
 
     let db = storage.conn();
@@ -336,10 +336,10 @@ pub fn build_permission_config(def: &AgentDef, base: &PermissionConfig) -> Permi
     config.mode = parse_permission_mode(&def.permission_mode).unwrap_or(config.mode);
 
     // Merge any custom rules declared on the agent definition.
-    if let Some(rules) = parse_permission_rules(&def.permission_rules) {
-        if !rules.is_empty() {
-            config.rules.extend(rules);
-        }
+    if let Some(rules) = parse_permission_rules(&def.permission_rules)
+        && !rules.is_empty()
+    {
+        config.rules.extend(rules);
     }
     config
 }

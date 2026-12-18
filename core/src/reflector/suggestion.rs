@@ -125,8 +125,8 @@ mod tests {
 
     #[test]
     fn test_security_fields_nonempty() {
-        assert!(SECURITY_FIELDS.iter().any(|f| *f == "api_key"));
-        assert!(SECURITY_FIELDS.iter().any(|f| *f == "permissions"));
+        assert!(SECURITY_FIELDS.contains(&"api_key"));
+        assert!(SECURITY_FIELDS.contains(&"permissions"));
     }
 
     #[test]

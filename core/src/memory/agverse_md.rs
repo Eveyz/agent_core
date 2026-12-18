@@ -114,10 +114,7 @@ pub fn normalize_section_name(raw: &str) -> Option<&'static str> {
     if key.contains("architecture") || key.contains("decision") || key.contains("架构") {
         return Some("Architecture & Conventions");
     }
-    if key.contains("coding")
-        || key.contains("convention")
-        || key.contains("编码规范")
-    {
+    if key.contains("coding") || key.contains("convention") || key.contains("编码规范") {
         return Some("Global Coding Conventions");
     }
     if key.contains("user profile")
@@ -226,22 +223,22 @@ pub fn prepare_for_injection(content: &str, opts: &InjectOptions) -> String {
     let (preamble, mut sections) = parse_sections(content);
 
     // Pending: exclude by default, or keep only the newest N lines.
-    if let Some(pending_body) = sections.remove(PENDING_SECTION) {
-        if opts.pending_inject_max > 0 {
-            let lines: Vec<&str> = pending_body.lines().filter(|l| is_bullet(l)).collect();
-            let keep = lines
-                .iter()
-                .rev()
-                .take(opts.pending_inject_max)
-                .copied()
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !keep.is_empty() {
-                sections.insert(PENDING_SECTION.to_string(), keep);
-            }
+    if let Some(pending_body) = sections.remove(PENDING_SECTION)
+        && opts.pending_inject_max > 0
+    {
+        let lines: Vec<&str> = pending_body.lines().filter(|l| is_bullet(l)).collect();
+        let keep = lines
+            .iter()
+            .rev()
+            .take(opts.pending_inject_max)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !keep.is_empty() {
+            sections.insert(PENDING_SECTION.to_string(), keep);
         }
     }
 
@@ -622,9 +619,10 @@ pub fn insert_fact_bullet(content: &str, section_raw: &str, text: &str) -> Strin
         return content.to_string();
     };
     let needle = normalize_bullet_key(text);
-    if content.lines().any(|line| {
-        is_bullet(line) && normalize_bullet_key(bullet_text(line)) == needle
-    }) {
+    if content
+        .lines()
+        .any(|line| is_bullet(line) && normalize_bullet_key(bullet_text(line)) == needle)
+    {
         return content.to_string();
     }
     insert_bullet_in_section(content, section, text)
@@ -1110,7 +1108,9 @@ mod tests {
 
     #[test]
     fn prepare_respects_budget() {
-        let mut md = String::from("# User Profile & Preferences\n- short pref\n\n# Architecture & Conventions\n");
+        let mut md = String::from(
+            "# User Profile & Preferences\n- short pref\n\n# Architecture & Conventions\n",
+        );
         for i in 0..80 {
             md.push_str(&format!(
                 "- decision number {i} with lots of padding text to inflate size\n"
@@ -1220,7 +1220,10 @@ mod tests {
             scope_for_section("Global Coding Conventions"),
             FactScope::Global
         );
-        assert_eq!(scope_for_section("Agent Persona & Rules"), FactScope::Global);
+        assert_eq!(
+            scope_for_section("Agent Persona & Rules"),
+            FactScope::Global
+        );
         assert_eq!(scope_for_section("Known Projects"), FactScope::Global);
         assert_eq!(
             scope_for_section("Architecture Decisions"),

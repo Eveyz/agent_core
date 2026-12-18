@@ -208,7 +208,10 @@ impl AgentTurnContext {
                     .iter()
                     .map(|id| format!("@{}", self.display_name(id).replace(' ', "_")))
                     .collect();
-                lines.push(format!("Channel members: {}.", formatted_members.join(", ")));
+                lines.push(format!(
+                    "Channel members: {}.",
+                    formatted_members.join(", ")
+                ));
             }
             lines.push(format!("Current lead: @{}.", lead_name.replace(' ', "_")));
         }
@@ -335,7 +338,8 @@ pub fn project_enriched(
         };
         let desc = profile.description.trim();
         let prompt = profile.prompt.trim();
-        let summary_source = if !desc.is_empty() && !desc.eq_ignore_ascii_case(profile.name.trim()) {
+        let summary_source = if !desc.is_empty() && !desc.eq_ignore_ascii_case(profile.name.trim())
+        {
             desc
         } else if !prompt.is_empty() {
             prompt
@@ -507,10 +511,7 @@ fn artifacts_from(entries: &[ChannelEntry]) -> Vec<String> {
     artifacts
 }
 
-fn render_entry(
-    entry: &ChannelEntry,
-    member_names: &HashMap<String, String>,
-) -> Option<String> {
+fn render_entry(entry: &ChannelEntry, member_names: &HashMap<String, String>) -> Option<String> {
     let text = entry.text();
     if text.trim().is_empty() && entry.entry_type != ChannelEntryType::MembershipEvent {
         return None;

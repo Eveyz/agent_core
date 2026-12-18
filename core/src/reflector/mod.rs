@@ -398,8 +398,8 @@ impl TraceRecord {
                 turn_index: Some(turn),
                 ts: self.ts,
             })
-        } else if let Some(msg) = self.as_error() {
-            Some(DigestEvent {
+        } else {
+            self.as_error().map(|msg| DigestEvent {
                 kind: DigestEventKind::Error,
                 tool_name: None,
                 args: None,
@@ -408,8 +408,6 @@ impl TraceRecord {
                 turn_index: None,
                 ts: self.ts,
             })
-        } else {
-            None
         }
     }
 }
@@ -553,7 +551,7 @@ mod guard_tests {
     async fn end_to_end_trace_to_skill() {
         let dir = TempDir::new().unwrap();
         let trace_path = dir.path().join("t.jsonl");
-        let lines = vec![
+        let lines = [
             r#"{"ts":"2026-06-18T10:00:00Z","event":"TurnStart","turn_index":0}"#,
             r#"{"ts":"2026-06-18T10:00:01Z","event":{"ToolExecutionEnd":{"tool_call_id":"c1","tool_name":"shell","result":"Error: not found","is_error":true}}}"#,
             r#"{"ts":"2026-06-18T10:00:02Z","event":{"ToolExecutionEnd":{"tool_call_id":"c2","tool_name":"shell","result":"Error: not found","is_error":true}}}"#,

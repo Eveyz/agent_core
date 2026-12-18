@@ -875,8 +875,10 @@ impl ContextEngine {
         // prefix that remains byte-stable across turns and can be reused
         // by a KV cache engine.
         let (_, injection_tokens) = self.context_injection_cached();
-        let uncalibrated =
-            system_tokens + injection_tokens + self.tool_definitions_tokens + self.cached_conversation_tokens;
+        let uncalibrated = system_tokens
+            + injection_tokens
+            + self.tool_definitions_tokens
+            + self.cached_conversation_tokens;
         let current_tokens = if (self.token_calibration_ratio - 1.0).abs() < f64::EPSILON {
             uncalibrated
         } else {
@@ -1228,8 +1230,11 @@ impl ContextEngine {
     /// Prepare a budget-based summary request covering roughly `target_fraction`
     /// of conversation tokens (works in both multi-turn and single-turn ReAct mode).
     pub fn prepare_summary_by_budget(&self, target_fraction: f64) -> Option<SummarizeRequest> {
-        self.compressor
-            .prepare_summary_by_budget(&self.messages, target_fraction, message_token_count)
+        self.compressor.prepare_summary_by_budget(
+            &self.messages,
+            target_fraction,
+            message_token_count,
+        )
     }
 
     /// Like [`Self::prepare_summary_by_budget`], passing optional focus instructions
@@ -1357,36 +1362,37 @@ impl ContextEngine {
         let target_keep = keep_recent.max(1);
         let prior_summary = find_rolling_summary(&self.messages);
 
-        let build_summary_text = |slice: &[Message], prior: Option<&crate::compressor::TurnSummary>| {
-            let mut summary_parts = Vec::new();
-            if let Some(p) = prior {
-                let ctx = p.to_context_string();
-                if !ctx.trim().is_empty() {
-                    summary_parts.push(ctx);
+        let build_summary_text =
+            |slice: &[Message], prior: Option<&crate::compressor::TurnSummary>| {
+                let mut summary_parts = Vec::new();
+                if let Some(p) = prior {
+                    let ctx = p.to_context_string();
+                    if !ctx.trim().is_empty() {
+                        summary_parts.push(ctx);
+                    }
                 }
-            }
-            let mut count = 0usize;
-            for msg in slice {
-                if is_compact_ack_message(msg) || is_rolling_summary_message(msg) {
-                    continue;
+                let mut count = 0usize;
+                for msg in slice {
+                    if is_compact_ack_message(msg) || is_rolling_summary_message(msg) {
+                        continue;
+                    }
+                    count += 1;
+                    if let Some(ref content) = msg.content {
+                        let preview = if content.len() > 200 {
+                            let end = content.floor_char_boundary(200);
+                            format!("{}...", &content[..end])
+                        } else {
+                            content.clone()
+                        };
+                        summary_parts.push(format!("[{}]: {}", msg.role, preview));
+                    }
                 }
-                count += 1;
-                if let Some(ref content) = msg.content {
-                    let preview = if content.len() > 200 {
-                        let end = content.floor_char_boundary(200);
-                        format!("{}...", &content[..end])
-                    } else {
-                        content.clone()
-                    };
-                    summary_parts.push(format!("[{}]: {}", msg.role, preview));
-                }
-            }
-            format!(
-                "[Context summary of {} earlier messages]\n{}",
-                count.max(slice.len()),
-                summary_parts.join("\n")
-            )
-        };
+                format!(
+                    "[Context summary of {} earlier messages]\n{}",
+                    count.max(slice.len()),
+                    summary_parts.join("\n")
+                )
+            };
 
         if real_users.len() == 1 {
             let user_idx = real_users[0];
@@ -1469,12 +1475,9 @@ impl ContextEngine {
         );
         self.messages.drain(..split_idx);
         self.messages.insert(0, Message::user(&summary));
-        if self
-            .messages
-            .get(1)
-            .is_some_and(|m| m.role == Role::User)
-        {
-            self.messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+        if self.messages.get(1).is_some_and(|m| m.role == Role::User) {
+            self.messages
+                .insert(1, Message::assistant(COMPACT_TURNS_ACK));
         }
         self.recompute_conversation_tokens();
 
@@ -1519,8 +1522,7 @@ impl ContextEngine {
     /// preserved (PLAN-0016) so file/decision memory survives the drop.
     pub fn chunked_drop(&mut self, keep_recent: usize) -> usize {
         use crate::compressor::{
-            COMPACT_TURNS_ACK, is_real_user_message, is_rolling_summary_message,
-            summary_prefix_end,
+            COMPACT_TURNS_ACK, is_real_user_message, is_rolling_summary_message, summary_prefix_end,
         };
         use crate::types::Role;
 
@@ -1547,17 +1549,22 @@ impl ContextEngine {
             self.messages.drain(..drop_end);
             self.messages.insert(0, summary_msg);
             if self.messages.get(1).is_some_and(|m| m.role == Role::User) {
-                self.messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+                self.messages
+                    .insert(1, Message::assistant(COMPACT_TURNS_ACK));
             }
         } else if drop_end > summary_end {
             self.messages.drain(summary_end..drop_end);
             if summary_end == 1
-                && self.messages.first().is_some_and(is_rolling_summary_message)
+                && self
+                    .messages
+                    .first()
+                    .is_some_and(is_rolling_summary_message)
                 && self.messages.get(1).is_some_and(|m| m.role == Role::User)
             {
                 // Ensure leading summary stays User and alternates before next User turn.
                 self.messages[0].role = Role::User;
-                self.messages.insert(1, Message::assistant(COMPACT_TURNS_ACK));
+                self.messages
+                    .insert(1, Message::assistant(COMPACT_TURNS_ACK));
             }
         } else {
             return 0;
@@ -1592,8 +1599,8 @@ impl ContextEngine {
         min_keep_recent: usize,
     ) -> usize {
         use crate::compressor::{
-            COMPACT_STEPS_ACK, find_rolling_summary, is_real_user_message,
-            partition_atomic_groups, summary_prefix_end,
+            COMPACT_STEPS_ACK, find_rolling_summary, is_real_user_message, partition_atomic_groups,
+            summary_prefix_end,
         };
         use crate::types::Role;
 
@@ -1621,9 +1628,8 @@ impl ContextEngine {
                         && (index > summary_end || (summary_end == 3 && index >= 3))
                 })
                 .min_by_key(|&index| {
-                    let resulting_tokens = non_conversation_tokens
-                        + preserved_summary_tokens
-                        + suffix_tokens[index];
+                    let resulting_tokens =
+                        non_conversation_tokens + preserved_summary_tokens + suffix_tokens[index];
                     resulting_tokens.abs_diff(target_tokens)
                 });
 
@@ -1730,7 +1736,7 @@ impl ContextEngine {
             parts.push(format!("Working Directory: {}", cwd));
         }
 
-        let os = os_info.unwrap_or_else(|| {
+        let os = os_info.unwrap_or({
             if cfg!(target_os = "windows") {
                 "Windows"
             } else if cfg!(target_os = "linux") {
@@ -1748,10 +1754,7 @@ impl ContextEngine {
         }
 
         let now = chrono::Local::now();
-        parts.push(format!(
-            "Current Date: {}",
-            now.format("%Y-%m-%d (%Z)")
-        ));
+        parts.push(format!("Current Date: {}", now.format("%Y-%m-%d (%Z)")));
 
         parts.join(" | ")
     }
@@ -1820,7 +1823,7 @@ pub fn fast_token_count(text: &str) -> usize {
             non_ascii_chars += 1;
         }
     }
-    ((ascii * 2) + 6) / 7 + non_ascii_chars
+    (ascii * 2).div_ceil(7) + non_ascii_chars
 }
 
 fn fast_message_token_count(msg: &Message) -> usize {
@@ -2963,7 +2966,11 @@ mod tests {
                     },
                 }],
             );
-            let t = Message::tool(id, format!("step-{i} {}", "output ".repeat(80)), Some("exec".into()));
+            let t = Message::tool(
+                id,
+                format!("step-{i} {}", "output ".repeat(80)),
+                Some("exec".into()),
+            );
             full_transcript.push(a.clone());
             full_transcript.push(t.clone());
             engine.add(a);
@@ -2973,7 +2980,10 @@ mod tests {
         let full_len = full_transcript.len();
         let before = engine.current_token_count();
         let removed = engine.chunked_drop_to_target(before / 4, 6);
-        assert!(removed > 0, "chunked_drop_to_target must drop older tool groups in single-turn ReAct");
+        assert!(
+            removed > 0,
+            "chunked_drop_to_target must drop older tool groups in single-turn ReAct"
+        );
         assert!(engine.current_token_count() < before);
         assert_eq!(engine.raw_messages()[0].role, Role::User);
         assert_eq!(

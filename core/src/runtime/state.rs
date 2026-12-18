@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 /// Lifecycle state of a single Run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum RunState {
     /// Constructed but not yet started. Context is initialized, waiting for `Start`.
+    #[default]
     Created,
     /// The turn loop is actively executing (Refresh → Compact → Model → Execute → Observe).
     Running,
@@ -60,12 +62,6 @@ impl std::fmt::Display for RunState {
             Self::Cancelled => write!(f, "cancelled"),
             Self::Failed => write!(f, "failed"),
         }
-    }
-}
-
-impl Default for RunState {
-    fn default() -> Self {
-        Self::Created
     }
 }
 

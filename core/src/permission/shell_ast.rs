@@ -156,9 +156,35 @@ const READONLY_PROGRAMS: &[&str] = &[
 /// Multi-word commands whose first 2 tokens form a natural permission prefix
 /// (e.g. `cargo test`, `git status`, `npm run`, `docker ps`).
 const TWO_TOKEN_PREFIX_PROGRAMS: &[&str] = &[
-    "cargo", "git", "npm", "pnpm", "yarn", "bun", "uv", "pip", "pip3", "poetry", "docker",
-    "kubectl", "helm", "gh", "go", "rustup", "brew", "apt", "systemctl", "make", "cmake",
-    "pytest", "python", "python3", "node", "npx", "deno", "mise", "terraform",
+    "cargo",
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "uv",
+    "pip",
+    "pip3",
+    "poetry",
+    "docker",
+    "kubectl",
+    "helm",
+    "gh",
+    "go",
+    "rustup",
+    "brew",
+    "apt",
+    "systemctl",
+    "make",
+    "cmake",
+    "pytest",
+    "python",
+    "python3",
+    "node",
+    "npx",
+    "deno",
+    "mise",
+    "terraform",
 ];
 
 /// Normalize `$IFS` / `${IFS}` and exotic Unicode whitespace ONLY when present.
@@ -720,7 +746,10 @@ fn is_git_destructive(args: &[&str]) -> bool {
     };
     let rest = &args[i + 1..];
     match subcmd.to_ascii_lowercase().as_str() {
-        "reset" => rest.iter().copied().any(|a| a == "--hard" || a == "--merge"),
+        "reset" => rest
+            .iter()
+            .copied()
+            .any(|a| a == "--hard" || a == "--merge"),
         "clean" => rest.iter().copied().any(|a| {
             a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('f'))
         }),
@@ -741,7 +770,9 @@ fn is_git_destructive(args: &[&str]) -> bool {
             .copied()
             .any(|a| a == "." || a == "--worktree" || a == "-W"),
         "filter-branch" => true,
-        "reflog" => rest.first().is_some_and(|a| a.eq_ignore_ascii_case("expire")),
+        "reflog" => rest
+            .first()
+            .is_some_and(|a| a.eq_ignore_ascii_case("expire")),
         _ => false,
     }
 }
@@ -757,7 +788,12 @@ fn is_destructive_tokens(prog: &str, args: &[&str]) -> bool {
                 args.first().is_some_and(|sub| {
                     matches!(
                         sub.to_ascii_lowercase().as_str(),
-                        "erase" | "erasedisk" | "erasevolume" | "partitiondisk" | "zeroDisk" | "zerodisk"
+                        "erase"
+                            | "erasedisk"
+                            | "erasevolume"
+                            | "partitiondisk"
+                            | "zeroDisk"
+                            | "zerodisk"
                     )
                 })
             } else {
@@ -818,17 +854,14 @@ fn is_destructive_tokens(prog: &str, args: &[&str]) -> bool {
         "mv" => args.iter().copied().any(|a| a == "/dev/null"),
         "python" | "python3" | "node" | "perl" | "ruby" => {
             // Flag inline one-liners invoking destructive FS deletions directly.
-            let joined_payload = args
-                .iter()
-                .copied()
-                .find(|a| {
-                    a.contains("rmtree")
-                        || a.contains("rmSync")
-                        || a.contains("os.remove")
-                        || a.contains("os.unlink")
-                        || a.contains("unlinkSync")
-                        || a.contains("rm -rf")
-                });
+            let joined_payload = args.iter().copied().find(|a| {
+                a.contains("rmtree")
+                    || a.contains("rmSync")
+                    || a.contains("os.remove")
+                    || a.contains("os.unlink")
+                    || a.contains("unlinkSync")
+                    || a.contains("rm -rf")
+            });
             joined_payload.is_some()
         }
         _ => false,
@@ -1197,7 +1230,8 @@ fn analyze_shell_command_depth(
     }
 
     let primary_program = parsed_subcommands.first().map(|s| s.program.clone());
-    let suggested_prefix = compute_suggested_prefix(&parsed_subcommands, !has_metachars && !has_dynamic_eval);
+    let suggested_prefix =
+        compute_suggested_prefix(&parsed_subcommands, !has_metachars && !has_dynamic_eval);
 
     CommandAnalysis {
         is_destructive,
@@ -1224,7 +1258,8 @@ fn is_git_readonly(args: &[String]) -> bool {
     while i < args.len() {
         let a = args[i].as_str();
         // Do not auto-allow `-c` (can set arbitrary `core.fsmonitor` / `core.sshCommand` RCE!)
-        if a == "-c" || a.starts_with("-c") || a == "--config-env" || a.starts_with("--config-env=") {
+        if a == "-c" || a.starts_with("-c") || a == "--config-env" || a.starts_with("--config-env=")
+        {
             return false;
         }
         if a == "-C" || a == "--git-dir" || a == "--work-tree" {
@@ -1252,9 +1287,12 @@ fn is_git_readonly(args: &[String]) -> bool {
         subcmd,
         "status" | "diff" | "log" | "show" | "rev-parse" | "describe" | "shortlog" | "blame"
     ) || (subcmd == "branch"
-        && rest
-            .iter()
-            .all(|a| matches!(a.as_str(), "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current")))
+        && rest.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-a" | "-r" | "-v" | "-vv" | "--list" | "--show-current"
+            )
+        }))
 }
 
 fn compute_suggested_prefix(subcommands: &[ParsedSubcommand], is_simple: bool) -> Option<String> {

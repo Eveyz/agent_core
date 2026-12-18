@@ -240,10 +240,7 @@ pub fn build_sandboxed_shell_command(
         ],
     );
     #[cfg(not(windows))]
-    let (program, args) = (
-        "/bin/sh",
-        vec!["-c".to_string(), shell_cmd.to_string()],
-    );
+    let (program, args) = ("/bin/sh", vec!["-c".to_string(), shell_cmd.to_string()]);
 
     build_sandboxed_command(program, &args, Some(working_dir), spec)
 }
@@ -357,7 +354,16 @@ fn build_linux_bwrap_command(
     spec: &OsSandboxSpec,
 ) -> Command {
     let mut cmd = Command::new("bwrap");
-    cmd.args(["--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    cmd.args([
+        "--die-with-parent",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+    ]);
 
     if spec.mode == OsSandboxMode::WorkspaceWrite {
         cmd.args(["--tmpfs", "/tmp"]);
@@ -456,7 +462,10 @@ mod tests {
             "write inside workspace should succeed: stderr={}",
             String::from_utf8_lossy(&status.stderr)
         );
-        assert_eq!(std::fs::read_to_string(&inside_target).unwrap().trim(), "hello");
+        assert_eq!(
+            std::fs::read_to_string(&inside_target).unwrap().trim(),
+            "hello"
+        );
 
         // 2. Writing outside workspace is blocked by the kernel (EPERM) even via obfuscated shell.
         let mut block_write = build_sandboxed_shell_command(
@@ -482,9 +491,7 @@ mod tests {
             !out_read.status.success(),
             "reading protected path must be kernel-denied"
         );
-        assert!(
-            !String::from_utf8_lossy(&out_read.stdout).contains("TOP-SECRET-KEY-12345")
-        );
+        assert!(!String::from_utf8_lossy(&out_read.stdout).contains("TOP-SECRET-KEY-12345"));
     }
 
     #[cfg(target_os = "macos")]

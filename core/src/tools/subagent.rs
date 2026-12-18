@@ -697,7 +697,7 @@ Args: tasks (array of {id, task, tools?, max_iterations?})"
             .cancel_token
             .as_ref()
             .map(tokio_util::sync::CancellationToken::child_token)
-            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+            .unwrap_or_default();
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BATCH_SUBAGENTS));
         let task_count = task_infos.len();
         let task_ids: Vec<String> = task_infos.iter().map(|(_, id, ..)| id.clone()).collect();
@@ -1389,9 +1389,10 @@ async fn spawn_single(
     // Arm guard for any caller-supplied batch pre-allocation immediately so
     // an early cancel/error never leaves a SQLite prompt stuck in 'running'.
     let mut session_guard = match (&session_mgr, &pre_allocated) {
-        (Some(mgr), Some((_, child_pid))) => {
-            Some(SubagentSessionGuard::new(Arc::clone(mgr), child_pid.clone()))
-        }
+        (Some(mgr), Some((_, child_pid))) => Some(SubagentSessionGuard::new(
+            Arc::clone(mgr),
+            child_pid.clone(),
+        )),
         _ => None,
     };
 
@@ -1489,7 +1490,10 @@ Do NOT attempt to bypass a missing capability through another tool.";
     if session_guard.is_none()
         && let (Some(mgr), Some((_, child_pid))) = (&session_mgr, &allocated)
     {
-        session_guard = Some(SubagentSessionGuard::new(Arc::clone(mgr), child_pid.clone()));
+        session_guard = Some(SubagentSessionGuard::new(
+            Arc::clone(mgr),
+            child_pid.clone(),
+        ));
     }
 
     let mut base_prompt = args["system_prompt"]
@@ -1876,10 +1880,16 @@ mod capability_tests {
         });
 
         let dir = tempfile::tempdir().unwrap();
-        let storage = Storage::new(dir.path().join("subagents_clean.db").to_str().unwrap()).unwrap();
+        let storage =
+            Storage::new(dir.path().join("subagents_clean.db").to_str().unwrap()).unwrap();
         let session_mgr = Arc::new(SessionManager::new(storage.clone()));
         let parent_sid = session_mgr
-            .save(None, &[Message::user("parent")], dir.path().to_str().unwrap(), "mock")
+            .save(
+                None,
+                &[Message::user("parent")],
+                dir.path().to_str().unwrap(),
+                "mock",
+            )
             .unwrap();
 
         let supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
@@ -1893,15 +1903,10 @@ mod capability_tests {
         let mut perm = PermissionConfig::default();
         perm.mode = PermissionMode::Yolo;
 
-        let tool = SubagentSpawnAllTool::new(
-            model,
-            vec!["read_file".into()],
-            Some(session_mgr),
-            perm,
-            5,
-        )
-        .with_supervisor(supervisor.clone())
-        .with_cancel_token(cancel_token.clone());
+        let tool =
+            SubagentSpawnAllTool::new(model, vec!["read_file".into()], Some(session_mgr), perm, 5)
+                .with_supervisor(supervisor.clone())
+                .with_cancel_token(cancel_token.clone());
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel_fire = cancel_token.clone();
@@ -1946,11 +1951,16 @@ mod capability_tests {
         // Zero SQLite prompts should remain stuck in 'running'.
         let running_count: i64 = storage
             .read_conn()
-            .query_row("SELECT COUNT(*) FROM prompts WHERE status = 'running'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM prompts WHERE status = 'running'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(running_count, 0, "no subagent prompt may remain stuck in 'running'");
+        assert_eq!(
+            running_count, 0,
+            "no subagent prompt may remain stuck in 'running'"
+        );
 
         let mut starts = 0usize;
         let mut ends = 0usize;
@@ -1961,7 +1971,10 @@ mod capability_tests {
                 _ => {}
             }
         }
-        assert_eq!(starts, ends, "every SubagentStart must have a matching SubagentEnd");
+        assert_eq!(
+            starts, ends,
+            "every SubagentStart must have a matching SubagentEnd"
+        );
 
         server_cancel.cancel();
         let _ = server.await;
@@ -2000,7 +2013,12 @@ mod capability_tests {
         let storage = Storage::new(dir.path().join("orch_clean.db").to_str().unwrap()).unwrap();
         let session_mgr = Arc::new(SessionManager::new(storage.clone()));
         let parent_sid = session_mgr
-            .save(None, &[Message::user("parent")], dir.path().to_str().unwrap(), "mock")
+            .save(
+                None,
+                &[Message::user("parent")],
+                dir.path().to_str().unwrap(),
+                "mock",
+            )
             .unwrap();
 
         let supervisor = Arc::new(Mutex::new(ProcessSupervisor::new()));
@@ -2089,9 +2107,11 @@ mod capability_tests {
         );
         let running_count: i64 = storage
             .read_conn()
-            .query_row("SELECT COUNT(*) FROM prompts WHERE status = 'running'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM prompts WHERE status = 'running'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(running_count, 0, "no prompt may remain stuck in 'running'");
         let status: String = storage
@@ -2103,7 +2123,10 @@ mod capability_tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(status, "cancelled", "SQLite child prompt should be marked cancelled");
+        assert_eq!(
+            status, "cancelled",
+            "SQLite child prompt should be marked cancelled"
+        );
 
         server_cancel.cancel();
         let _ = server.await;

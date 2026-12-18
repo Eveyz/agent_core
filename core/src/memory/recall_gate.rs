@@ -81,10 +81,8 @@ pub fn route_recall_intent(message: Option<&str>) -> RecallIntent {
     }
 
     // Questions with enough substance may need past context.
-    if trimmed.contains('?') || trimmed.contains('？') {
-        if word_count >= 8 || char_count >= 12 {
-            return RecallIntent::Hint;
-        }
+    if (trimmed.contains('?') || trimmed.contains('？')) && (word_count >= 8 || char_count >= 12) {
+        return RecallIntent::Hint;
     }
 
     RecallIntent::None

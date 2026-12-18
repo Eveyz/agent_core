@@ -244,10 +244,11 @@ impl HNSWIndex {
 
         scored.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let tombstones_guard = self
-            .has_tombstones
-            .load(Ordering::Acquire)
-            .then(|| self.tombstones.read().expect("HNSW tombstone lock poisoned"));
+        let tombstones_guard = self.has_tombstones.load(Ordering::Acquire).then(|| {
+            self.tombstones
+                .read()
+                .expect("HNSW tombstone lock poisoned")
+        });
 
         let mut seen = HashSet::with_capacity(scored.len());
         let mut ids = Vec::with_capacity(top_k.min(scored.len()));
@@ -312,7 +313,10 @@ mod tests {
             ("b".into(), vec![0.0, 1.0, 0.0, 0.0]),
         ];
         let index = HNSWIndex::from_records(records).unwrap();
-        assert_eq!(index.search(&[1.0, 0.0, 0.0, 0.0], 1), vec!["a".to_string()]);
+        assert_eq!(
+            index.search(&[1.0, 0.0, 0.0, 0.0], 1),
+            vec!["a".to_string()]
+        );
 
         index.remove_ids(&["a".to_string()]);
         let results = index.search(&[1.0, 0.0, 0.0, 0.0], 2);

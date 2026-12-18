@@ -362,9 +362,10 @@ impl SalienceScorer {
 
 // ── Memory Category ──────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum MemoryCategory {
     /// General conversation turns.
+    #[default]
     Conversation,
     /// Decisions, commitments, rules.
     Decision,
@@ -374,12 +375,6 @@ pub enum MemoryCategory {
     Preference,
     /// Casual chat, unimportant filler.
     Trivia,
-}
-
-impl Default for MemoryCategory {
-    fn default() -> Self {
-        Self::Conversation
-    }
 }
 
 impl MemoryCategory {

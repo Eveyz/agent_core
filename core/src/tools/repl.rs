@@ -714,10 +714,10 @@ async fn eval_in_session(
             .context("failed to read repl body")?;
     }
     let output = String::from_utf8_lossy(&buf).to_string();
-    if let Some(cb) = on_update {
-        if !output.is_empty() {
-            cb(&output);
-        }
+    if let Some(cb) = on_update
+        && !output.is_empty()
+    {
+        cb(&output);
     }
     Ok((ok, output))
 }

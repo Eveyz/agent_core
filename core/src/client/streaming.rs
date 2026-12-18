@@ -490,17 +490,17 @@ impl ToolCallAccumulator {
         let entry = self.calls.entry(index).or_default();
         let mut changed = !entry.notified_once;
 
-        if let Some(id) = id {
-            if entry.id.as_ref() != Some(&id) {
-                entry.id = Some(id);
-                changed = true;
-            }
+        if let Some(id) = id
+            && entry.id.as_ref() != Some(&id)
+        {
+            entry.id = Some(id);
+            changed = true;
         }
-        if let Some(name) = function_name {
-            if entry.function_name.as_ref() != Some(&name) {
-                entry.function_name = Some(name);
-                changed = true;
-            }
+        if let Some(name) = function_name
+            && entry.function_name.as_ref() != Some(&name)
+        {
+            entry.function_name = Some(name);
+            changed = true;
         }
         if let Some(delta) = arguments_delta {
             entry.arguments.push_str(&delta);
@@ -523,8 +523,7 @@ impl ToolCallAccumulator {
                 PathHintScan::NotFound => {
                     // Keep 16 bytes of overlap in case `"file_path"` spans a delta boundary.
                     let next = entry.arguments.len().saturating_sub(16);
-                    entry.hint_scan_from =
-                        crate::util::floor_char_boundary(&entry.arguments, next);
+                    entry.hint_scan_from = crate::util::floor_char_boundary(&entry.arguments, next);
                 }
             }
         }
@@ -891,8 +890,12 @@ mod parse_sse_tests {
         let chunk = r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"c0","function":{"name":"a","arguments":"{}"}},{"id":"c1","function":{"name":"b","arguments":"{}"}}]}}]}"#;
         let events = parse_sse_data(chunk).unwrap();
         assert_eq!(events.len(), 2);
-        assert!(matches!(&events[0], StreamEvent::ToolCallDelta { index: 0, id: Some(id), .. } if id == "c0"));
-        assert!(matches!(&events[1], StreamEvent::ToolCallDelta { index: 1, id: Some(id), .. } if id == "c1"));
+        assert!(
+            matches!(&events[0], StreamEvent::ToolCallDelta { index: 0, id: Some(id), .. } if id == "c0")
+        );
+        assert!(
+            matches!(&events[1], StreamEvent::ToolCallDelta { index: 1, id: Some(id), .. } if id == "c1")
+        );
     }
 
     #[test]
@@ -927,18 +930,42 @@ mod parse_sse_tests {
     fn output_tokens_are_parsed_across_openai_chat_responses_and_anthropic() {
         let chat_usage_only = r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":42,"prompt_tokens_details":{"cached_tokens":75}}}"#;
         let chat_events = parse_sse_data(chat_usage_only).unwrap();
-        assert!(chat_events.iter().any(|ev| matches!(ev, StreamEvent::OutputTokens(42))));
-        assert!(chat_events.iter().any(|ev| matches!(ev, StreamEvent::CompleteWithUsage { .. })));
+        assert!(
+            chat_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::OutputTokens(42)))
+        );
+        assert!(
+            chat_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::CompleteWithUsage { .. }))
+        );
 
         let responses_completed = r#"{"type":"response.completed","response":{"usage":{"input_tokens":100,"output_tokens":88,"input_tokens_details":{"cached_tokens":60}}}}"#;
         let resp_events = parse_sse_data(responses_completed).unwrap();
-        assert!(resp_events.iter().any(|ev| matches!(ev, StreamEvent::OutputTokens(88))));
-        assert!(resp_events.iter().any(|ev| matches!(ev, StreamEvent::CompleteWithUsage { .. })));
+        assert!(
+            resp_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::OutputTokens(88)))
+        );
+        assert!(
+            resp_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::CompleteWithUsage { .. }))
+        );
 
         let anthropic_delta = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":137}}"#;
         let anth_events = parse_sse_data(anthropic_delta).unwrap();
-        assert!(anth_events.iter().any(|ev| matches!(ev, StreamEvent::OutputTokens(137))));
-        assert!(anth_events.iter().any(|ev| matches!(ev, StreamEvent::FinishReason)));
+        assert!(
+            anth_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::OutputTokens(137)))
+        );
+        assert!(
+            anth_events
+                .iter()
+                .any(|ev| matches!(ev, StreamEvent::FinishReason))
+        );
     }
 
     #[tokio::test]
@@ -959,7 +986,8 @@ mod parse_sse_tests {
         let sse_prefix = r#"{"choices":[{"index":0,"delta":{"content":""#;
         let sse_pad = "x".repeat(199 - sse_prefix.len());
         let sse_tail = "y".repeat(150);
-        let sse_payload = format!(r#"{sse_prefix}{sse_pad}金{sse_tail}"}},"finish_reason":null}}]}}"#);
+        let sse_payload =
+            format!(r#"{sse_prefix}{sse_pad}金{sse_tail}"}},"finish_reason":null}}]}}"#);
         assert!(!sse_payload.is_char_boundary(200));
         let sse_wire = format!("data: {sse_payload}\n\ndata: [DONE]\n\n");
 
@@ -986,7 +1014,11 @@ mod parse_sse_tests {
         });
 
         let client = reqwest::Client::new();
-        let resp1 = client.get(format!("http://{addr}/err")).send().await.unwrap();
+        let resp1 = client
+            .get(format!("http://{addr}/err"))
+            .send()
+            .await
+            .unwrap();
         let mut stream1 = Box::pin(SseParser::parse_stream(resp1));
         let err = stream1
             .next()
@@ -995,7 +1027,11 @@ mod parse_sse_tests {
             .expect_err("non-SSE JSON should produce an error without panicking");
         assert!(err.to_string().contains("API returned non-SSE response:"));
 
-        let resp2 = client.get(format!("http://{addr}/sse")).send().await.unwrap();
+        let resp2 = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
         let mut stream2 = Box::pin(SseParser::parse_stream(resp2));
         let first = stream2.next().await.unwrap().unwrap();
         assert!(matches!(first, StreamEvent::TextDelta(ref t) if t.contains('金')));

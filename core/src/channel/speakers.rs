@@ -205,11 +205,7 @@ fn last_nonempty_line(text: &str) -> &str {
 
 fn normalize_outcome_token(line: &str) -> String {
     line.trim_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '.' | '!' | '*' | '`' | '_' | ':' | '#' | '(' | ')' | '~'
-            )
+        c.is_whitespace() || matches!(c, '.' | '!' | '*' | '`' | '_' | ':' | '#' | '(' | ')' | '~')
     })
     .trim()
     .to_ascii_uppercase()
@@ -270,10 +266,10 @@ pub fn mentioned_member_ids(text: &str, members: &[MemberProfile]) -> Vec<String
             }
             continue;
         }
-        if let Some(member) = members.iter().find(|member| mention_matches(token, member)) {
-            if !ids.iter().any(|id| id == &member.agent_id) {
-                ids.push(member.agent_id.clone());
-            }
+        if let Some(member) = members.iter().find(|member| mention_matches(token, member))
+            && !ids.iter().any(|id| id == &member.agent_id)
+        {
+            ids.push(member.agent_id.clone());
         }
     }
     ids

@@ -43,10 +43,10 @@ fn absolutize_url(base: &str, href: &str) -> String {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_string();
     }
-    if let Ok(base_url) = reqwest::Url::parse(base) {
-        if let Ok(joined) = base_url.join(trimmed) {
-            return joined.to_string();
-        }
+    if let Ok(base_url) = reqwest::Url::parse(base)
+        && let Ok(joined) = base_url.join(trimmed)
+    {
+        return joined.to_string();
     }
     trimmed.to_string()
 }
@@ -247,11 +247,7 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
             let segs = v6.segments();
             let is_ula = (segs[0] & 0xfe00) == 0xfc00;
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
         }
     }
 }
@@ -259,7 +255,9 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
 fn validate_url_host_static(parsed: &url::Url) -> Result<(String, u16)> {
     match parsed.scheme() {
         "http" | "https" => {}
-        other => anyhow::bail!("Blocked URL scheme '{other}': only http:// and https:// are allowed"),
+        other => {
+            anyhow::bail!("Blocked URL scheme '{other}': only http:// and https:// are allowed")
+        }
     }
     let host = parsed
         .host_str()
@@ -281,7 +279,9 @@ fn validate_url_host_static(parsed: &url::Url) -> Result<(String, u16)> {
     if let Ok(ip) = unbracketed.parse::<IpAddr>()
         && is_disallowed_ip(ip)
     {
-        anyhow::bail!("SSRF blocked: access to private/loopback/link-local IP '{ip}' is not allowed");
+        anyhow::bail!(
+            "SSRF blocked: access to private/loopback/link-local IP '{ip}' is not allowed"
+        );
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
     Ok((unbracketed.to_string(), port))
@@ -354,11 +354,7 @@ fn shared_webfetch_state() -> &'static (reqwest::Client, RobotsCache, DomainRate
             .redirect(redirect_policy)
             .build()
             .expect("failed to build shared webfetch HTTP client");
-        (
-            client,
-            RobotsCache::new(),
-            DomainRateLimiter::new(2.0, 5.0),
-        )
+        (client, RobotsCache::new(), DomainRateLimiter::new(2.0, 5.0))
     })
 }
 
@@ -577,7 +573,7 @@ Use when you need to retrieve and analyze web content."
         // ── Meta info header ────────────────────────────────────────
         if !meta.is_empty() {
             output.push_str(&meta);
-            output.push_str("\n");
+            output.push('\n');
         }
 
         // ── Redirect info ───────────────────────────────────────────

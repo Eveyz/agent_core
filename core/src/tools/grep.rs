@@ -70,7 +70,8 @@ impl WorkspaceFilter {
             search_root
         };
         let walk_root = start_dir.to_path_buf();
-        let abs_start = std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
+        let abs_start =
+            std::fs::canonicalize(start_dir).unwrap_or_else(|_| start_dir.to_path_buf());
 
         let mut gitignore_root = abs_start.clone();
         let mut rules = Vec::new();
@@ -95,7 +96,7 @@ impl WorkspaceFilter {
         let walk_root_prefix = abs_start
             .strip_prefix(&gitignore_root)
             .ok()
-            .map(|p| normalize_rel_path(p))
+            .map(normalize_rel_path)
             .unwrap_or_default();
         let has_slash_rules = rules.iter().any(|r| r.has_slash);
 
@@ -301,19 +302,17 @@ impl Tool for GrepTool {
         // files and jumps directly to matching byte offsets instead of running the
         // regex engine on every line. Bypassed only for `\A`/`\z`/`\Z` anchors whose
         // per-line meaning differs from whole-buffer anchors.
-        let prefilter_regex = if !pattern.contains("\\A")
-            && !pattern.contains("\\z")
-            && !pattern.contains("\\Z")
-        {
-            regex::RegexBuilder::new(&pattern)
-                .case_insensitive(case_insensitive)
-                .multi_line(true)
-                .crlf(true)
-                .build()
-                .ok()
-        } else {
-            None
-        };
+        let prefilter_regex =
+            if !pattern.contains("\\A") && !pattern.contains("\\z") && !pattern.contains("\\Z") {
+                regex::RegexBuilder::new(&pattern)
+                    .case_insensitive(case_insensitive)
+                    .multi_line(true)
+                    .crlf(true)
+                    .build()
+                    .ok()
+            } else {
+                None
+            };
 
         let include_pattern = match include {
             Some(ref ext_filter) => Some(
@@ -518,18 +517,18 @@ fn search_dir_parallel(
                         &mut local_hits,
                         &mut local_trunc,
                     );
-                    if !local_hits.is_empty() || local_trunc {
-                        if merge_hits(
+                    if (!local_hits.is_empty() || local_trunc)
+                        && merge_hits(
                             &shared_results,
                             &mut local_hits,
                             local_trunc,
                             max_results,
                             &stop,
-                        ) {
-                            let _g = queue.lock().unwrap();
-                            cvar.notify_all();
-                            return;
-                        }
+                        )
+                    {
+                        let _g = queue.lock().unwrap();
+                        cvar.notify_all();
+                        return;
                     }
                 }
 
@@ -619,18 +618,18 @@ fn search_dir_parallel(
                             &mut local_hits,
                             &mut local_trunc,
                         );
-                        if !local_hits.is_empty() || local_trunc {
-                            if merge_hits(
+                        if (!local_hits.is_empty() || local_trunc)
+                            && merge_hits(
                                 &shared_results,
                                 &mut local_hits,
                                 local_trunc,
                                 max_results,
                                 &stop,
-                            ) {
-                                let _g = queue.lock().unwrap();
-                                cvar.notify_all();
-                                break;
-                            }
+                            )
+                        {
+                            let _g = queue.lock().unwrap();
+                            cvar.notify_all();
+                            break;
                         }
                     }
 
@@ -929,7 +928,11 @@ mod tests {
             .await
             .unwrap();
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 2, "expected 1 match + 1 truncation line: {out}");
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected 1 match + 1 truncation line: {out}"
+        );
         assert!(lines[1].contains("truncated at 1 matches"), "out={out}");
     }
 
@@ -940,7 +943,17 @@ mod tests {
         std::fs::create_dir_all(&gh).unwrap();
         std::fs::write(gh.join("ci.yml"), "name: ci-needle\n").unwrap();
 
-        for skipped in [".git", "node_modules", "target", ".venv", "venv", "dist", "build", "__pycache__", ".next"] {
+        for skipped in [
+            ".git",
+            "node_modules",
+            "target",
+            ".venv",
+            "venv",
+            "dist",
+            "build",
+            "__pycache__",
+            ".next",
+        ] {
             let d = dir.join(skipped);
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("hit.txt"), "ci-needle\n").unwrap();
@@ -954,8 +967,21 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("ci.yml"), "must not skip .github: {out}");
-        for skipped in [".git", "node_modules", "target", ".venv", "venv", "dist", "build", "__pycache__", ".next"] {
-            assert!(!out.contains(&format!("{skipped}/hit.txt")), "{skipped} should be skipped: {out}");
+        for skipped in [
+            ".git",
+            "node_modules",
+            "target",
+            ".venv",
+            "venv",
+            "dist",
+            "build",
+            "__pycache__",
+            ".next",
+        ] {
+            assert!(
+                !out.contains(&format!("{skipped}/hit.txt")),
+                "{skipped} should be skipped: {out}"
+            );
         }
     }
 
@@ -976,9 +1002,15 @@ mod tests {
             }))
             .await
             .unwrap();
-        assert!(out.contains("keep.log"), "negated pattern should match: {out}");
+        assert!(
+            out.contains("keep.log"),
+            "negated pattern should match: {out}"
+        );
         assert!(!out.contains("app.log"), "*.log should be ignored: {out}");
-        assert!(!out.contains("ignored_dir"), "ignored_dir should be ignored: {out}");
+        assert!(
+            !out.contains("ignored_dir"),
+            "ignored_dir should be ignored: {out}"
+        );
     }
 
     #[tokio::test]
@@ -1014,8 +1046,14 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("long.txt:1: NeedleStart_"), "out={out}");
-        assert!(!out.contains("NeedleEnd"), "line should be capped at 500 chars: {out}");
-        assert!(out.contains("..."), "truncated line should have ellipsis: {out}");
+        assert!(
+            !out.contains("NeedleEnd"),
+            "line should be capped at 500 chars: {out}"
+        );
+        assert!(
+            out.contains("..."),
+            "truncated line should have ellipsis: {out}"
+        );
     }
 
     #[tokio::test]
@@ -1052,8 +1090,15 @@ mod tests {
             .await
             .unwrap();
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 8, "expected 8 matching files across 8 packages: {out}");
-        assert!(!out.contains("generated/auto.rs"), "slash gitignore must skip generated/*.rs: {out}");
+        assert_eq!(
+            lines.len(),
+            8,
+            "expected 8 matching files across 8 packages: {out}"
+        );
+        assert!(
+            !out.contains("generated/auto.rs"),
+            "slash gitignore must skip generated/*.rs: {out}"
+        );
         assert!(!out.contains("skip.bak"));
         // Deterministic sorted order
         let mut sorted = lines.clone();

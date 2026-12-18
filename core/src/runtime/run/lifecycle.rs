@@ -139,36 +139,36 @@ impl Run {
         // The live model already has this message in its ContextEngine, and the
         // memory write is best-effort, so local embedding/SQLite work must not
         // delay the first provider request.
-        if let Some(ref mem) = self.brain.memory {
-            if self.brain.memory_mode() != crate::config::MemoryMode::Stateless {
-                let mem = mem.clone();
-                let user_input = trigger_text.clone();
-                let session_id = self.session_id.clone();
-                let reflection_daemon = self.brain.reflection_daemon.clone();
-                let _memory_write = tokio::task::spawn_blocking(move || {
-                    // Clone the model under the lock, then run inference without
-                    // holding the shared MemoryManager lock.
-                    let model = { mem.lock().embedding_model().cloned() };
-                    let embedding =
-                        model.map(|model| model.embed_single(&user_input).unwrap_or_default());
-                    let m = mem.lock();
-                    let memory_session_id = session_id.as_deref().unwrap_or_else(|| m.session_id());
-                    let stored = m.store_conversation_for_session_precomputed(
-                        memory_session_id,
-                        "user",
-                        &user_input,
-                        embedding.as_deref(),
-                    );
-                    let reflected_session_id = memory_session_id.to_string();
-                    drop(m);
+        if let Some(ref mem) = self.brain.memory
+            && self.brain.memory_mode() != crate::config::MemoryMode::Stateless
+        {
+            let mem = mem.clone();
+            let user_input = trigger_text.clone();
+            let session_id = self.session_id.clone();
+            let reflection_daemon = self.brain.reflection_daemon.clone();
+            let _memory_write = tokio::task::spawn_blocking(move || {
+                // Clone the model under the lock, then run inference without
+                // holding the shared MemoryManager lock.
+                let model = { mem.lock().embedding_model().cloned() };
+                let embedding =
+                    model.map(|model| model.embed_single(&user_input).unwrap_or_default());
+                let m = mem.lock();
+                let memory_session_id = session_id.as_deref().unwrap_or_else(|| m.session_id());
+                let stored = m.store_conversation_for_session_precomputed(
+                    memory_session_id,
+                    "user",
+                    &user_input,
+                    embedding.as_deref(),
+                );
+                let reflected_session_id = memory_session_id.to_string();
+                drop(m);
 
-                    if stored.is_ok() {
-                        if let Some(daemon) = reflection_daemon {
-                            daemon.notify_session(&reflected_session_id);
-                        }
-                    }
-                });
-            }
+                if stored.is_ok()
+                    && let Some(daemon) = reflection_daemon
+                {
+                    daemon.notify_session(&reflected_session_id);
+                }
+            });
         }
 
         // Skill auto-trigger: check user message against skill triggers and @skill: tags
@@ -264,7 +264,7 @@ impl Run {
             let needs_rebuild = self
                 .tool_catalog_cache
                 .as_ref()
-                .map_or(true, |(k, _)| k != &cache_key);
+                .is_none_or(|(k, _)| k != &cache_key);
             if needs_rebuild {
                 let tool_defs = self.registry.tool_definitions_arc();
                 let danger_map = super::build_danger_map(&tool_defs, &self.permission_policy);
@@ -375,22 +375,22 @@ impl Run {
                 Err(RunError::Failed(e)) => return Err(RunError::Failed(e)),
             }
             // /goal: emit GoalCompleted once all todos are done
-            if let Some(ref goal) = self.goal {
-                if !self.goal_completed {
-                    let all_done = {
-                        let todos = self.session_todos();
-                        let list = todos.lock();
-                        !list.items.is_empty()
-                            && list
-                                .items
-                                .iter()
-                                .all(|i| i.status == crate::todo::TodoStatus::Completed)
-                    };
-                    if all_done {
-                        let goal_text = goal.clone();
-                        self.goal_completed = true;
-                        self.emit(RunEvent::GoalCompleted { goal: goal_text });
-                    }
+            if let Some(ref goal) = self.goal
+                && !self.goal_completed
+            {
+                let all_done = {
+                    let todos = self.session_todos();
+                    let list = todos.lock();
+                    !list.items.is_empty()
+                        && list
+                            .items
+                            .iter()
+                            .all(|i| i.status == crate::todo::TodoStatus::Completed)
+                };
+                if all_done {
+                    let goal_text = goal.clone();
+                    self.goal_completed = true;
+                    self.emit(RunEvent::GoalCompleted { goal: goal_text });
                 }
             }
 
@@ -699,12 +699,11 @@ impl Run {
                 self.emit_plans_updated();
             }
             other => {
-                if !matches!(other, UserIntent::GoalClear) {
-                    if let Some(g) = self.goal.clone() {
-                        if !self.goal_completed {
-                            self.emit(RunEvent::GoalSet { goal: g });
-                        }
-                    }
+                if !matches!(other, UserIntent::GoalClear)
+                    && let Some(g) = self.goal.clone()
+                    && !self.goal_completed
+                {
+                    self.emit(RunEvent::GoalSet { goal: g });
                 }
                 if intent.should_park_other_prompt_plan()
                     && self.brain.todo_lists.park_active_if_other_prompt(

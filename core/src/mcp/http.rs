@@ -36,9 +36,7 @@ pub(crate) fn client_with_headers(headers: &HashMap<String, String>) -> Result<r
         }
         builder = builder.default_headers(map);
     }
-    builder
-        .build()
-        .context("Failed to build MCP HTTP client")
+    builder.build().context("Failed to build MCP HTTP client")
 }
 
 /// Streamable HTTP transport for remote MCP servers.
@@ -82,10 +80,10 @@ impl StreamableHttpTransport {
 
     /// Capture `Mcp-Session-Id` from a response so subsequent calls reuse it.
     async fn capture_session(&self, resp: &reqwest::Response) {
-        if let Some(sid) = resp.headers().get("mcp-session-id") {
-            if let Ok(s) = sid.to_str() {
-                *self.session_id.lock().await = Some(s.to_string());
-            }
+        if let Some(sid) = resp.headers().get("mcp-session-id")
+            && let Ok(s) = sid.to_str()
+        {
+            *self.session_id.lock().await = Some(s.to_string());
         }
     }
 
@@ -146,10 +144,9 @@ impl StreamableHttpTransport {
                             }
                         } else if let Ok(batch) =
                             serde_json::from_str::<Vec<JsonRpcResponse>>(&data)
+                            && let Some(jr) = batch.into_iter().find(|r| r.id == Some(id))
                         {
-                            if let Some(jr) = batch.into_iter().find(|r| r.id == Some(id)) {
-                                return Ok(jr);
-                            }
+                            return Ok(jr);
                         }
                     }
                 }

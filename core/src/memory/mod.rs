@@ -231,9 +231,8 @@ impl MemoryManager {
         }
         let mut order = self.insertion_order.borrow_mut();
         let existing: std::collections::HashSet<String> = order.iter().cloned().collect();
-        let mut seeded = std::collections::VecDeque::with_capacity(
-            oldest_first_ids.len() + order.len(),
-        );
+        let mut seeded =
+            std::collections::VecDeque::with_capacity(oldest_first_ids.len() + order.len());
         for id in oldest_first_ids {
             if !existing.contains(&id) {
                 seeded.push_back(id);
@@ -283,9 +282,8 @@ impl MemoryManager {
     /// for seeding [`MemoryManager::seed_insertion_order`].
     pub fn build_bm25_with_ids_from(storage: &Storage) -> Result<(BM25Index, Vec<String>)> {
         let db = storage.conn();
-        let mut stmt = db.prepare(
-            "SELECT id, content FROM recall_memory ORDER BY created_at DESC LIMIT ?1",
-        )?;
+        let mut stmt =
+            db.prepare("SELECT id, content FROM recall_memory ORDER BY created_at DESC LIMIT ?1")?;
         let records: Vec<(String, String)> = stmt
             .query_map(rusqlite::params![DEFAULT_MAX_INDEX_ENTRIES as i64], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -294,7 +292,8 @@ impl MemoryManager {
             .collect();
         drop(stmt);
         drop(db);
-        let oldest_first_ids: Vec<String> = records.iter().rev().map(|(id, _)| id.clone()).collect();
+        let oldest_first_ids: Vec<String> =
+            records.iter().rev().map(|(id, _)| id.clone()).collect();
         let index = BM25Index::from_records(&records)?;
         Ok((index, oldest_first_ids))
     }
@@ -343,7 +342,8 @@ impl MemoryManager {
     /// Build HNSW index from `storage` and return loaded record IDs (oldest first).
     pub fn build_hnsw_with_ids_from(storage: &Storage) -> Result<(HNSWIndex, Vec<String>)> {
         let records = Self::load_recall_embeddings(storage, DEFAULT_MAX_INDEX_ENTRIES)?;
-        let oldest_first_ids: Vec<String> = records.iter().rev().map(|(id, _)| id.clone()).collect();
+        let oldest_first_ids: Vec<String> =
+            records.iter().rev().map(|(id, _)| id.clone()).collect();
         let index = HNSWIndex::from_records(records)?;
         Ok((index, oldest_first_ids))
     }
@@ -695,7 +695,7 @@ impl MemoryManager {
         // Phase 1: Dual recall
         let bm25_ids = bm25.search(query, 150).unwrap_or_default();
 
-        let hnsw_ids = if let Some(ref model) = self.recall.embedding_model() {
+        let hnsw_ids = if let Some(model) = self.recall.embedding_model() {
             let query_emb = model.embed_single(query).unwrap_or_default();
             let normalized = hnsw::normalize_embedding(&query_emb);
             hnsw.search(&normalized, 150)
@@ -1138,12 +1138,17 @@ mod tests {
     }
 
     #[test]
-    fn test_store_conversation_for_session_precomputed_uses_supplied_embedding_without_recomputing() {
+    fn test_store_conversation_for_session_precomputed_uses_supplied_embedding_without_recomputing()
+    {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("precomp.db");
-        let mut memory =
-            MemoryManager::new(db_path.to_str().unwrap(), "BAAI/bge-small-en-v1.5", 2000, None)
-                .unwrap();
+        let mut memory = MemoryManager::new(
+            db_path.to_str().unwrap(),
+            "BAAI/bge-small-en-v1.5",
+            2000,
+            None,
+        )
+        .unwrap();
         memory.set_hnsw(HNSWIndex::new());
 
         let sentinel = [0.6_f32, 0.8_f32, 0.0_f32, 0.0_f32];
@@ -1187,9 +1192,13 @@ mod tests {
     fn test_hnsw_auto_rebuilds_when_fallback_reaches_threshold() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("hnsw_autorebuild.db");
-        let mut memory =
-            MemoryManager::new(db_path.to_str().unwrap(), "BAAI/bge-small-en-v1.5", 2000, None)
-                .unwrap();
+        let mut memory = MemoryManager::new(
+            db_path.to_str().unwrap(),
+            "BAAI/bge-small-en-v1.5",
+            2000,
+            None,
+        )
+        .unwrap();
         memory.set_hnsw(HNSWIndex::new());
 
         let mut last_id = String::new();
@@ -1233,7 +1242,12 @@ mod tests {
         // Insert a high-importance recall row directly (importance = 0.95 >= 0.85).
         let id = memory
             .recall()
-            .store_raw("sess-life", "user", "critical architectural invariant", 0.95)
+            .store_raw(
+                "sess-life",
+                "user",
+                "critical architectural invariant",
+                0.95,
+            )
             .unwrap();
         memory
             .bm25()
@@ -1246,13 +1260,28 @@ mod tests {
             .add_fallback(id.clone(), vec![1.0, 0.0, 0.0, 0.0]);
 
         // Previously deadlocked inside RecallMemory::promote_to_archival -> ArchivalMemory::insert_with_embedding!
-        let report = memory.run_lifecycle().expect("run_lifecycle must not deadlock");
+        let report = memory
+            .run_lifecycle()
+            .expect("run_lifecycle must not deadlock");
         assert_eq!(report.promoted, 1);
 
         // Promoted row moved to archival and evicted from BM25 + HNSW.
         assert!(memory.search_archival("architectural", 5).unwrap().len() == 1);
-        assert!(memory.bm25().unwrap().search("architectural", 5).unwrap().is_empty());
-        assert!(!memory.hnsw().unwrap().search(&[1.0, 0.0, 0.0, 0.0], 5).contains(&id));
+        assert!(
+            memory
+                .bm25()
+                .unwrap()
+                .search("architectural", 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !memory
+                .hnsw()
+                .unwrap()
+                .search(&[1.0, 0.0, 0.0, 0.0], 5)
+                .contains(&id)
+        );
     }
 
     #[test]
@@ -1270,7 +1299,8 @@ mod tests {
                     .unwrap(),
             );
         }
-        let (bm25, loaded_ids) = MemoryManager::build_bm25_with_ids_from(&memory.storage()).unwrap();
+        let (bm25, loaded_ids) =
+            MemoryManager::build_bm25_with_ids_from(&memory.storage()).unwrap();
         memory.set_max_index_entries(Some(5));
         memory.set_bm25(bm25);
         memory.seed_insertion_order(loaded_ids);

@@ -95,7 +95,11 @@ impl WhitelistManager {
             self.push_dedup(e);
         }
         if expired > 0 {
-            tracing::warn!(expired_count = expired, total, "pruned expired whitelist entries");
+            tracing::warn!(
+                expired_count = expired,
+                total,
+                "pruned expired whitelist entries"
+            );
         }
         self.recompute_earliest_expiry();
     }
@@ -142,14 +146,8 @@ impl WhitelistManager {
         path: Option<&str>,
         host: Option<&str>,
     ) -> Option<WhitelistEntry> {
-        let path_slice: &[&str] = path.as_ref().map_or(&[][..], std::slice::from_ref);
-        self.query_scoped(
-            tool_name,
-            command,
-            path_slice,
-            host,
-            DangerLevel::ReadOnly,
-        )
+        let path_slice: &[&str] = path.as_slice();
+        self.query_scoped(tool_name, command, path_slice, host, DangerLevel::ReadOnly)
     }
 
     pub fn query_scoped(
@@ -165,7 +163,8 @@ impl WhitelistManager {
         } else {
             None
         };
-        let idx = self.find_match_index(tool_name, command, paths, host, danger, analysis.as_ref())?;
+        let idx =
+            self.find_match_index(tool_name, command, paths, host, danger, analysis.as_ref())?;
         self.entries[idx].entry.touch();
         if matches!(self.entries[idx].entry.scope, ApprovalScope::Once) {
             let ce = self.entries.remove(idx);
@@ -242,29 +241,27 @@ impl WhitelistManager {
             {
                 return false;
             }
-            if is_shell {
-                if let Some(ref cmds) = ce.entry.pattern.commands {
-                    let Some(raw_cmd) = command else {
-                        return false;
-                    };
-                    if let Some(analysis) = shell_analysis {
-                        return shell_pattern_allows_safely_with_analysis(
-                            cmds,
-                            ce.entry.pattern.max_danger,
-                            raw_cmd,
-                            danger,
-                            analysis,
-                        );
-                    }
-                    let fallback = super::shell_ast::analyze_shell_command(raw_cmd, &[], &[]);
+            if is_shell && let Some(ref cmds) = ce.entry.pattern.commands {
+                let Some(raw_cmd) = command else {
+                    return false;
+                };
+                if let Some(analysis) = shell_analysis {
                     return shell_pattern_allows_safely_with_analysis(
                         cmds,
                         ce.entry.pattern.max_danger,
                         raw_cmd,
                         danger,
-                        &fallback,
+                        analysis,
                     );
                 }
+                let fallback = super::shell_ast::analyze_shell_command(raw_cmd, &[], &[]);
+                return shell_pattern_allows_safely_with_analysis(
+                    cmds,
+                    ce.entry.pattern.max_danger,
+                    raw_cmd,
+                    danger,
+                    &fallback,
+                );
             }
             true
         })
@@ -300,9 +297,8 @@ impl WhitelistManager {
     /// Remove a specific whitelist entry by exact pattern + scope.
     pub fn remove_exact(&mut self, pattern: &ToolPermissionPattern, scope: &ApprovalScope) -> bool {
         let before = self.entries.len();
-        self.entries.retain(|ce| {
-            !(patterns_equal(&ce.entry.pattern, pattern) && &ce.entry.scope == scope)
-        });
+        self.entries
+            .retain(|ce| !(patterns_equal(&ce.entry.pattern, pattern) && &ce.entry.scope == scope));
         self.recompute_earliest_expiry();
         self.entries.len() < before
     }
@@ -425,7 +421,10 @@ fn whitelist_entry_to_toml_table(entry: &WhitelistEntry) -> toml_edit::Table {
     if let Some(expires) = entry.expires {
         tbl.insert("expires", value(expires.to_rfc3339()));
     }
-    tbl.insert("pattern", Item::Table(pattern_to_toml_table(&entry.pattern)));
+    tbl.insert(
+        "pattern",
+        Item::Table(pattern_to_toml_table(&entry.pattern)),
+    );
     tbl
 }
 
@@ -677,14 +676,22 @@ mod tests {
         for _ in 0..50 {
             wl.load_persistent(persistent.clone());
         }
-        assert_eq!(wl.len(), 2, "repeated load_persistent must not duplicate entries");
+        assert_eq!(
+            wl.len(),
+            2,
+            "repeated load_persistent must not duplicate entries"
+        );
     }
 
     #[test]
     fn persist_to_config_round_trips_valid_toml_with_special_chars() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
-        std::fs::write(&cfg_path, "# keep comment\n[permissions]\nmode = \"developer\"\n").unwrap();
+        std::fs::write(
+            &cfg_path,
+            "# keep comment\n[permissions]\nmode = \"developer\"\n",
+        )
+        .unwrap();
 
         let mut wl = WhitelistManager::new().with_config_path(cfg_path.to_str().unwrap());
         wl.add(WhitelistEntry::new(
@@ -704,7 +711,10 @@ mod tests {
         }
         let parsed: Wrapper = toml::from_str(&raw).expect("persisted TOML must parse cleanly");
         assert_eq!(parsed.permissions.whitelist.len(), 1);
-        assert_eq!(parsed.permissions.whitelist[0].scope, ApprovalScope::Persistent);
+        assert_eq!(
+            parsed.permissions.whitelist[0].scope,
+            ApprovalScope::Persistent
+        );
         assert_eq!(
             parsed.permissions.whitelist[0].pattern.max_danger,
             Some(DangerLevel::System)

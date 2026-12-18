@@ -140,10 +140,7 @@ impl Brain {
             );
         }
 
-        let live_permissions = Arc::new(LivePermissionStore::new(
-            config.permissions.clone(),
-            None,
-        ));
+        let live_permissions = Arc::new(LivePermissionStore::new(config.permissions.clone(), None));
 
         Ok(Self {
             config,
@@ -177,14 +174,11 @@ impl Brain {
     /// Record the completion timestamp of a model turn for `session_id`.
     pub(crate) fn record_turn_at(&self, session_id: &str, at: std::time::Instant) {
         let mut map = self.session_last_turn_at.lock();
-        if map.len() >= 512 && !map.contains_key(session_id) {
-            if let Some(oldest_key) = map
-                .iter()
-                .min_by_key(|(_, ts)| *ts)
-                .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest_key);
-            }
+        if map.len() >= 512
+            && !map.contains_key(session_id)
+            && let Some(oldest_key) = map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
         }
         map.insert(session_id.to_string(), at);
     }
@@ -412,7 +406,11 @@ impl Brain {
     fn build_reflection_daemon(
         config: &Config,
         memory: &Option<Arc<Mutex<MemoryManager>>>,
-    ) -> (Option<Arc<ReflectionDaemon>>, Option<String>, Option<String>) {
+    ) -> (
+        Option<Arc<ReflectionDaemon>>,
+        Option<String>,
+        Option<String>,
+    ) {
         let Some(mem_config) = config.memory.as_ref() else {
             return (None, None, None);
         };
@@ -428,31 +426,30 @@ impl Brain {
             );
         };
 
-        let (effective_key, model_config) =
-            if let Some(model_key) = mem_config.configured_reflection_model() {
-                match config.get_model(model_key) {
-                    Some(mc) => (model_key.to_string(), mc.clone()),
-                    None => {
-                        let msg = format!(
-                            "Configured reflection model '{}' was not found in providers. Pick an active model or switch to Default Model.",
-                            model_key
-                        );
-                        tracing::warn!("{msg}");
-                        return (None, Some(model_key.to_string()), Some(msg));
-                    }
+        let (effective_key, model_config) = if let Some(model_key) =
+            mem_config.configured_reflection_model()
+        {
+            match config.get_model(model_key) {
+                Some(mc) => (model_key.to_string(), mc.clone()),
+                None => {
+                    let msg = format!(
+                        "Configured reflection model '{}' was not found in providers. Pick an active model or switch to Default Model.",
+                        model_key
+                    );
+                    tracing::warn!("{msg}");
+                    return (None, Some(model_key.to_string()), Some(msg));
                 }
-            } else {
-                match config.default_model() {
-                    Ok(mc) => (config.default_model.clone(), mc.clone()),
-                    Err(e) => {
-                        let msg = format!(
-                            "Reflection fallback to default_model failed: {e}"
-                        );
-                        tracing::warn!("{msg}");
-                        return (None, None, Some(msg));
-                    }
+            }
+        } else {
+            match config.default_model() {
+                Ok(mc) => (config.default_model.clone(), mc.clone()),
+                Err(e) => {
+                    let msg = format!("Reflection fallback to default_model failed: {e}");
+                    tracing::warn!("{msg}");
+                    return (None, None, Some(msg));
                 }
-            };
+            }
+        };
 
         let client = OpenAIClient::new(model_config.clone());
         let trigger_count = mem_config
@@ -516,10 +513,10 @@ impl Brain {
         if cache.len() >= MAX_WORKSPACE_SKILL_MANAGERS {
             // First drop deleted worktrees / temporary workspaces.
             cache.retain(|path, _| path.exists());
-            if cache.len() >= MAX_WORKSPACE_SKILL_MANAGERS {
-                if let Some(evict_key) = cache.keys().next().cloned() {
-                    cache.remove(&evict_key);
-                }
+            if cache.len() >= MAX_WORKSPACE_SKILL_MANAGERS
+                && let Some(evict_key) = cache.keys().next().cloned()
+            {
+                cache.remove(&evict_key);
             }
         }
         cache.insert(key, manager.clone());
@@ -767,10 +764,10 @@ impl Brain {
 
         // Register memory tools only in Standard and Deep modes
         let mem_mode = self.memory_mode();
-        if mem_mode != crate::config::MemoryMode::Stateless {
-            if let Some(ref mem) = self.memory {
-                crate::tools::register_memory_tools(&mut registry, mem.clone());
-            }
+        if mem_mode != crate::config::MemoryMode::Stateless
+            && let Some(ref mem) = self.memory
+        {
+            crate::tools::register_memory_tools(&mut registry, mem.clone());
         }
 
         crate::tools::todo::register_todo_tools(
@@ -845,20 +842,20 @@ impl Brain {
     /// recovery can use it when the primary model fails repeatedly.
     pub fn build_recovery(&self) -> RecoveryEngine {
         let mut engine = RecoveryEngine::default();
-        if let Ok(mc) = self.current_model_config() {
-            if let Some(ref fb) = mc.fallback_model {
-                engine = engine.with_fallback_model(fb);
-            }
+        if let Ok(mc) = self.current_model_config()
+            && let Some(ref fb) = mc.fallback_model
+        {
+            engine = engine.with_fallback_model(fb);
         }
         engine
     }
 
     /// The identity text for the system prompt.
     pub fn identity_text(&self) -> String {
-        if let Ok(model_config) = self.current_model_config() {
-            if let Some(ref custom) = model_config.system_prompt {
-                return custom.clone();
-            }
+        if let Ok(model_config) = self.current_model_config()
+            && let Some(ref custom) = model_config.system_prompt
+        {
+            return custom.clone();
         }
         prompt::DEFAULT_IDENTITY.to_string()
     }
@@ -1290,7 +1287,10 @@ default = { model_id = "mock" }
             ..crate::config::MemoryConfig::default()
         });
         brain.update_config(cfg.clone());
-        assert!(brain.memory().is_some(), "hot reload from Stateless must initialize memory");
+        assert!(
+            brain.memory().is_some(),
+            "hot reload from Stateless must initialize memory"
+        );
         assert!(!brain.proactive_recall_enabled());
         assert!(brain.reflection_configured_enabled());
         assert!(!brain.has_reflection_daemon());
@@ -1302,7 +1302,13 @@ default = { model_id = "mock" }
         );
 
         // 3. Clear reflection_model -> falls back to default_model and starts live!
-        cfg.memory.as_mut().unwrap().reflection.as_mut().unwrap().reflection_model = None;
+        cfg.memory
+            .as_mut()
+            .unwrap()
+            .reflection
+            .as_mut()
+            .unwrap()
+            .reflection_model = None;
         brain.update_config(cfg);
         assert!(brain.has_reflection_daemon());
         assert!(brain.reflection_config_error().is_none());
@@ -1332,7 +1338,11 @@ default = { model_id = "mock" }
         );
         assert!(
             brain
-                .clone_with_permission_override(Some("nonexistent/model"), AgentMode::Ask, PermissionConfig::default())
+                .clone_with_permission_override(
+                    Some("nonexistent/model"),
+                    AgentMode::Ask,
+                    PermissionConfig::default()
+                )
                 .is_err()
         );
     }

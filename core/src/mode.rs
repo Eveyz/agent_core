@@ -14,19 +14,15 @@ use serde::{Deserialize, Serialize};
 /// - **Build**: Full access. All tools available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum AgentMode {
     /// Read-only Q&A — answer by reading files, searching web.
     Ask,
     /// Research & plan — write `plan.md` for user review.
     Plan,
     /// Full access — read, write, edit, execute.
+    #[default]
     Build,
-}
-
-impl Default for AgentMode {
-    fn default() -> Self {
-        Self::Build
-    }
 }
 
 impl AgentMode {

@@ -4,6 +4,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+pub(crate) use crate::workspace_isolation::resolve_workspace_child;
 use crate::{
     agent_registry,
     memory::storage::Storage,
@@ -12,7 +13,6 @@ use crate::{
         git_worktree_changed_files, has_git_entry,
     },
 };
-pub(crate) use crate::workspace_isolation::resolve_workspace_child;
 
 use super::{
     CHANNEL_RUN_MAX_HOPS, CHANNEL_RUN_MAX_MESSAGES, CHANNEL_RUN_MAX_TURNS, Channel,
@@ -599,10 +599,7 @@ impl ChannelStore {
 
     /// Fetch `(author, text, created_at)` of the latest entry via index seek + SQLite
     /// `json_extract`, avoiding deserializing historical entries or embedded tool transcripts.
-    pub fn last_entry_summary(
-        &self,
-        channel_id: &str,
-    ) -> Result<Option<(String, String, String)>> {
+    pub fn last_entry_summary(&self, channel_id: &str) -> Result<Option<(String, String, String)>> {
         let db = self.storage.read_conn();
         db.query_row(
             "SELECT author, COALESCE(json_extract(payload, '$.text'), ''), created_at
@@ -656,13 +653,12 @@ impl ChannelStore {
     /// extracted directly in SQLite without parsing embedded `messages` arrays.
     pub fn texts_since_last_user(&self, channel_id: &str) -> Result<Vec<String>> {
         let db = self.storage.read_conn();
-        let start_seq: i64 = db
-            .query_row(
-                "SELECT COALESCE(MAX(sequence), 0) FROM channel_entries
+        let start_seq: i64 = db.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM channel_entries
                  WHERE channel_id = ?1 AND entry_type = 'user_post'",
-                params![channel_id],
-                |row| row.get(0),
-            )?;
+            params![channel_id],
+            |row| row.get(0),
+        )?;
         let mut statement = db.prepare(
             "SELECT COALESCE(json_extract(payload, '$.text'), '')
              FROM channel_entries
@@ -672,7 +668,9 @@ impl ChannelStore {
              ORDER BY sequence ASC",
         )?;
         let texts = statement
-            .query_map(params![channel_id, start_seq], |row| row.get::<_, String>(0))?
+            .query_map(params![channel_id, start_seq], |row| {
+                row.get::<_, String>(0)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .filter(|text| !text.trim().is_empty())
@@ -979,7 +977,11 @@ impl ChannelStore {
     }
 }
 
-fn prepare_channel_workspace(storage: &Storage, channel: &Channel, channel_dir: &Path) -> Result<()> {
+fn prepare_channel_workspace(
+    storage: &Storage,
+    channel: &Channel,
+    channel_dir: &Path,
+) -> Result<()> {
     let workspace = channel_dir.join("workspace");
     std::fs::create_dir_all(channel_dir).with_context(|| {
         format!(
@@ -1052,13 +1054,11 @@ fn prepare_channel_workspace(storage: &Storage, channel: &Channel, channel_dir: 
     if rev.status.success() {
         let base_commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
         if !base_commit.is_empty() {
-            std::fs::write(channel_dir.join(BASE_COMMIT_FILE), format!("{base_commit}\n"))
-                .with_context(|| {
-                    format!(
-                        "failed to write base commit for channel {}",
-                        channel.id
-                    )
-                })?;
+            std::fs::write(
+                channel_dir.join(BASE_COMMIT_FILE),
+                format!("{base_commit}\n"),
+            )
+            .with_context(|| format!("failed to write base commit for channel {}", channel.id))?;
         }
     }
     Ok(())
@@ -1087,7 +1087,13 @@ fn cleanup_channel_git_worktree(
         return;
     }
     let branch = format!("channel/{}", channel_short_id(channel_id));
-    cleanup_git_worktree(project_path, workspace, channel_dir, Some(&branch), channel_id);
+    cleanup_git_worktree(
+        project_path,
+        workspace,
+        channel_dir,
+        Some(&branch),
+        channel_id,
+    );
 }
 
 pub(crate) fn insert_channel_tx(
@@ -1452,7 +1458,10 @@ fn collect_artifacts(
             }
         }
         if meta.file_type().is_dir() {
-            if IGNORED_ARTIFACT_DIRS.iter().any(|ignored| *ignored == name.as_ref()) {
+            if IGNORED_ARTIFACT_DIRS
+                .iter()
+                .any(|ignored| *ignored == name.as_ref())
+            {
                 continue;
             }
             collect_artifacts(root, canonical_root, &path, out, remaining)?;

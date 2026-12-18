@@ -122,17 +122,16 @@ impl StdioTransport {
             }
         }
 
-        if let Ok(mut guard) = self.child.try_lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.start_kill();
-                if !matches!(child.try_wait(), Ok(Some(_))) {
-                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                        handle.spawn(async move {
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                        });
-                    }
-                }
+        if let Ok(mut guard) = self.child.try_lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.start_kill();
+            if !matches!(child.try_wait(), Ok(Some(_)))
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                });
             }
         }
     }
@@ -224,9 +223,10 @@ impl StdioTransport {
                     }
                 };
 
-                let response: JsonRpcResponse = serde_json::from_str(line.trim()).with_context(
-                    || format!("Failed to parse JSON-RPC response: {}", line.trim()),
-                )?;
+                let response: JsonRpcResponse =
+                    serde_json::from_str(line.trim()).with_context(|| {
+                        format!("Failed to parse JSON-RPC response: {}", line.trim())
+                    })?;
 
                 // Notifications (id=None) are skipped; match by id.
                 if response.id == Some(id) {
@@ -360,17 +360,11 @@ mod tests {
 
         // Spawn a shell simulating a hung MCP launcher (like `npx`) that spawns a
         // grandchild process and never writes a JSON-RPC reply.
-        let script = format!(
-            "sleep 300 & echo $! > {}; wait",
-            pid_file.display()
-        );
-        let transport = StdioTransport::spawn(
-            "/bin/sh",
-            &["-c".to_string(), script],
-            &HashMap::new(),
-        )
-        .await
-        .expect("spawn stdio transport");
+        let script = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+        let transport =
+            StdioTransport::spawn("/bin/sh", &["-c".to_string(), script], &HashMap::new())
+                .await
+                .expect("spawn stdio transport");
 
         let grandchild_pid: i32 = wait_for_file(&pid_file).await.parse().unwrap();
         assert!(pid_alive(grandchild_pid), "grandchild should be running");
@@ -382,7 +376,10 @@ mod tests {
             transport.request("tools/call", serde_json::json!({})),
         )
         .await;
-        assert!(timed.is_err(), "request should be cancelled by outer timeout");
+        assert!(
+            timed.is_err(),
+            "request should be cancelled by outer timeout"
+        );
 
         // Wait briefly for OS signal delivery & reaping.
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -401,17 +398,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("timeout_grandchild.pid");
 
-        let script = format!(
-            "sleep 300 & echo $! > {}; wait",
-            pid_file.display()
-        );
-        let transport = StdioTransport::spawn(
-            "/bin/sh",
-            &["-c".to_string(), script],
-            &HashMap::new(),
-        )
-        .await
-        .expect("spawn stdio transport");
+        let script = format!("sleep 300 & echo $! > {}; wait", pid_file.display());
+        let transport =
+            StdioTransport::spawn("/bin/sh", &["-c".to_string(), script], &HashMap::new())
+                .await
+                .expect("spawn stdio transport");
 
         let grandchild_pid: i32 = wait_for_file(&pid_file).await.parse().unwrap();
         assert!(pid_alive(grandchild_pid));

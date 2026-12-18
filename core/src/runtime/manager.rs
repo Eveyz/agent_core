@@ -90,12 +90,8 @@ fn maybe_schedule_run_log_prune() {
             if removed > 0 {
                 tracing::info!(removed, path = %dir.display(), "pruned old run logs");
             }
-            let spills_removed = EventLog::prune_old_files_by_suffix(
-                &spills_dir,
-                &[".txt"],
-                200,
-                100 * 1024 * 1024,
-            );
+            let spills_removed =
+                EventLog::prune_old_files_by_suffix(&spills_dir, &[".txt"], 200, 100 * 1024 * 1024);
             if spills_removed > 0 {
                 tracing::info!(
                     removed = spills_removed,
@@ -894,7 +890,8 @@ impl RunManager {
                             writer_prompt_id.as_ref(),
                         ) {
                             let snapshot = writer_snapshot.read().clone();
-                            let dirty_window = writer_model_window_dirty.swap(false, Ordering::AcqRel);
+                            let dirty_window =
+                                writer_model_window_dirty.swap(false, Ordering::AcqRel);
                             if !snapshot.messages.is_empty() {
                                 let persist_res = if dirty_window {
                                     let model_window = writer_model_window.read().clone();
@@ -1413,11 +1410,7 @@ impl RunManager {
     /// Try to satisfy `replay_since` directly from the live Run's hot in-memory
     /// serialized ring buffer (zero disk I/O, zero JSON parsing). Returns `None`
     /// when the Run is evicted or `from_seq` falls before the ring's oldest entry.
-    pub async fn try_replay_recent_raw(
-        &self,
-        run_id: &str,
-        from_seq: u64,
-    ) -> Option<Vec<String>> {
+    pub async fn try_replay_recent_raw(&self, run_id: &str, from_seq: u64) -> Option<Vec<String>> {
         let ring_arc = {
             let runs = self.runs.lock().await;
             runs.get(run_id)?.recent_events.clone()
@@ -2252,11 +2245,10 @@ default = {{ model_id = "mock", max_context_tokens = 100000 }}
         while tokio::time::Instant::now() < deadline {
             if let Ok(Ok(env)) =
                 tokio::time::timeout(std::time::Duration::from_millis(200), rx1.recv()).await
+                && matches!(env.event, RunEvent::RunCancelled { .. })
             {
-                if matches!(env.event, RunEvent::RunCancelled { .. }) {
-                    saw_cancelled = true;
-                    break;
-                }
+                saw_cancelled = true;
+                break;
             }
         }
         assert!(saw_cancelled, "sess-a run should emit RunCancelled");
@@ -2446,8 +2438,12 @@ default = {{ model_id = "mock", max_context_tokens = 100000 }}
             .run_id;
 
         let now = std::time::Instant::now();
-        let ten_mins_ago = now.checked_sub(std::time::Duration::from_secs(600)).unwrap();
-        let nine_mins_ago = now.checked_sub(std::time::Duration::from_secs(540)).unwrap();
+        let ten_mins_ago = now
+            .checked_sub(std::time::Duration::from_secs(600))
+            .unwrap();
+        let nine_mins_ago = now
+            .checked_sub(std::time::Duration::from_secs(540))
+            .unwrap();
 
         let mut runs = manager.runs.lock().await;
         for (id, ts) in [

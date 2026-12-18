@@ -406,7 +406,7 @@ impl Tool for TaskPlanTool {
         out.push_str("\nExecution order (topological):\n");
         let order = topological_sort(&tasks);
         for (i, task_id) in order.iter().enumerate() {
-            if let Some(task) = tasks.iter().find(|t| &t.id() == task_id) {
+            if let Some(task) = tasks.iter().find(|t| t.id() == task_id) {
                 out.push_str(&format!(
                     "  {}. {} [{}] — {}\n",
                     i + 1,
@@ -720,7 +720,7 @@ impl Tool for TaskExecuteTool {
             .cancel_token
             .as_ref()
             .map(tokio_util::sync::CancellationToken::child_token)
-            .unwrap_or_else(tokio_util::sync::CancellationToken::new);
+            .unwrap_or_default();
 
         let working_dir = args
             .get("_working_dir")
@@ -933,7 +933,7 @@ fn topological_sort(tasks: &[&TaskRecord]) -> Vec<String> {
 
     for task in tasks {
         visit(
-            &task.id(),
+            task.id(),
             &task_map,
             &mut visited,
             &mut visiting,
@@ -942,6 +942,117 @@ fn topological_sort(tasks: &[&TaskRecord]) -> Vec<String> {
     }
 
     result
+}
+
+struct TaskBatchCreateTool {
+    board: Arc<Mutex<TaskBoard>>,
+}
+
+impl TaskBatchCreateTool {
+    fn new(board: Arc<Mutex<TaskBoard>>) -> Self {
+        Self { board }
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for TaskBatchCreateTool {
+    fn name(&self) -> &str {
+        "task_batch_create"
+    }
+
+    fn description(&self) -> &str {
+        "Create multiple tasks at once. Useful for defining an entire plan. Args: tasks (array of objects with local_id, title, description, depends_on)."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "tasks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "local_id": {"type": "string", "description": "Temporary ID (e.g., 'task-1') to reference dependencies within this batch"},
+                            "title": {"type": "string"},
+                            "description": {"type": "string"},
+                            "depends_on": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Array of local_ids or existing UUIDs that this task depends on"
+                            }
+                        },
+                        "required": ["local_id", "title", "description"]
+                    }
+                }
+            },
+            "required": ["tasks"]
+        })
+    }
+
+    async fn execute(&self, args: Value) -> anyhow::Result<String> {
+        let tasks_arr = args["tasks"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing or invalid 'tasks' array"))?;
+
+        let mut board = self.board.lock();
+
+        let mut local_to_uuid: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut results = Vec::new();
+
+        for task_val in tasks_arr {
+            let local_id = task_val["local_id"].as_str().unwrap_or("").to_string();
+            let title = task_val["title"].as_str().unwrap_or("").to_string();
+            let description = task_val["description"].as_str().unwrap_or("").to_string();
+
+            if local_id.is_empty() || title.is_empty() || description.is_empty() {
+                anyhow::bail!("Each task must have local_id, title, and description");
+            }
+
+            let depends_on_raw: Vec<String> = task_val["depends_on"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Resolve dependencies: could be an existing UUID or a local_id created in this batch
+            let mut resolved_deps = Vec::new();
+            for dep in depends_on_raw {
+                if let Some(uuid) = local_to_uuid.get(&dep) {
+                    resolved_deps.push(uuid.clone());
+                } else if board.get(&dep).is_some() {
+                    resolved_deps.push(dep);
+                } else {
+                    anyhow::bail!(
+                        "Dependency '{}' for task '{}' not found in this batch or existing tasks",
+                        dep,
+                        local_id
+                    );
+                }
+            }
+
+            let uuid = board.create(&title, &description, resolved_deps);
+            local_to_uuid.insert(local_id.clone(), uuid.clone());
+            results.push(format!("{} -> {} ({})", local_id, uuid, title));
+        }
+
+        let mut out = String::from(
+            "Batch creation successful:
+",
+        );
+        for r in results {
+            out.push_str(&format!(
+                "  {}
+",
+                r
+            ));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -1129,116 +1240,5 @@ mod tests {
             &b,
             &id1
         ));
-    }
-}
-
-struct TaskBatchCreateTool {
-    board: Arc<Mutex<TaskBoard>>,
-}
-
-impl TaskBatchCreateTool {
-    fn new(board: Arc<Mutex<TaskBoard>>) -> Self {
-        Self { board }
-    }
-}
-
-#[async_trait::async_trait]
-impl Tool for TaskBatchCreateTool {
-    fn name(&self) -> &str {
-        "task_batch_create"
-    }
-
-    fn description(&self) -> &str {
-        "Create multiple tasks at once. Useful for defining an entire plan. Args: tasks (array of objects with local_id, title, description, depends_on)."
-    }
-
-    fn parameters_schema(&self) -> Value {
-        serde_json::json!({
-            "type": "object",
-            "properties": {
-                "tasks": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "local_id": {"type": "string", "description": "Temporary ID (e.g., 'task-1') to reference dependencies within this batch"},
-                            "title": {"type": "string"},
-                            "description": {"type": "string"},
-                            "depends_on": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "description": "Array of local_ids or existing UUIDs that this task depends on"
-                            }
-                        },
-                        "required": ["local_id", "title", "description"]
-                    }
-                }
-            },
-            "required": ["tasks"]
-        })
-    }
-
-    async fn execute(&self, args: Value) -> anyhow::Result<String> {
-        let tasks_arr = args["tasks"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("missing or invalid 'tasks' array"))?;
-
-        let mut board = self.board.lock();
-
-        let mut local_to_uuid: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut results = Vec::new();
-
-        for task_val in tasks_arr {
-            let local_id = task_val["local_id"].as_str().unwrap_or("").to_string();
-            let title = task_val["title"].as_str().unwrap_or("").to_string();
-            let description = task_val["description"].as_str().unwrap_or("").to_string();
-
-            if local_id.is_empty() || title.is_empty() || description.is_empty() {
-                anyhow::bail!("Each task must have local_id, title, and description");
-            }
-
-            let depends_on_raw: Vec<String> = task_val["depends_on"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            // Resolve dependencies: could be an existing UUID or a local_id created in this batch
-            let mut resolved_deps = Vec::new();
-            for dep in depends_on_raw {
-                if let Some(uuid) = local_to_uuid.get(&dep) {
-                    resolved_deps.push(uuid.clone());
-                } else if board.get(&dep).is_some() {
-                    resolved_deps.push(dep);
-                } else {
-                    anyhow::bail!(
-                        "Dependency '{}' for task '{}' not found in this batch or existing tasks",
-                        dep,
-                        local_id
-                    );
-                }
-            }
-
-            let uuid = board.create(&title, &description, resolved_deps);
-            local_to_uuid.insert(local_id.clone(), uuid.clone());
-            results.push(format!("{} -> {} ({})", local_id, uuid, title));
-        }
-
-        let mut out = String::from(
-            "Batch creation successful:
-",
-        );
-        for r in results {
-            out.push_str(&format!(
-                "  {}
-",
-                r
-            ));
-        }
-        Ok(out)
     }
 }

@@ -558,10 +558,7 @@ pub fn is_real_user_message(msg: &Message) -> bool {
 
 /// Locate an existing summary message in the leading prefix of the model window.
 pub fn find_rolling_summary_index(messages: &[Message]) -> Option<usize> {
-    messages
-        .iter()
-        .take(4)
-        .position(is_rolling_summary_message)
+    messages.iter().take(4).position(is_rolling_summary_message)
 }
 
 /// Find an existing RollingSummary message at the front of the model window
@@ -644,8 +641,7 @@ pub fn is_valid_message_topology(messages: &[Message]) -> bool {
         match msg.role {
             crate::types::Role::Assistant => {
                 if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
-                    let mut remaining: Vec<&str> =
-                        calls.iter().map(|tc| tc.id.as_str()).collect();
+                    let mut remaining: Vec<&str> = calls.iter().map(|tc| tc.id.as_str()).collect();
                     let mut j = i + 1;
                     while j < messages.len() && messages[j].role == crate::types::Role::Tool {
                         let Some(id) = messages[j].tool_call_id.as_deref() else {
@@ -823,7 +819,9 @@ impl Compressor {
             };
 
             let key = (digest, content_len);
-            if latest_seen.contains_key(&key) {
+            if let std::collections::hash_map::Entry::Vacant(e) = latest_seen.entry(key) {
+                e.insert(i);
+            } else {
                 let label = if tool_name.is_empty() {
                     "tool"
                 } else {
@@ -833,8 +831,6 @@ impl Compressor {
                     "[Earlier identical {label} output superseded by a later turn — {preview} ({content_len} chars)]"
                 ));
                 deduped += 1;
-            } else {
-                latest_seen.insert(key, i);
             }
         }
 
@@ -883,9 +879,7 @@ impl Compressor {
             {
                 let count = imgs.len();
                 messages[first].images = None;
-                let note = format!(
-                    "[{count} earlier image attachment(s) omitted from aged turn]"
-                );
+                let note = format!("[{count} earlier image attachment(s) omitted from aged turn]");
                 match messages[first].content.as_mut() {
                     Some(c) if !c.trim().is_empty() => {
                         c.push_str("\n\n");
@@ -910,7 +904,8 @@ impl Compressor {
                     if msg.role == crate::types::Role::Tool
                         && let Some(id) = msg.tool_call_id.as_deref()
                     {
-                        let ok = !tool_output_looks_like_error(msg.content.as_deref().unwrap_or(""));
+                        let ok =
+                            !tool_output_looks_like_error(msg.content.as_deref().unwrap_or(""));
                         call_succeeded.insert(id.to_string(), ok);
                     }
                 }
@@ -918,10 +913,8 @@ impl Compressor {
                 // Compact oversized content-bearing tool_calls.arguments once succeeded.
                 if let Some(calls) = messages[first].tool_calls.as_mut() {
                     for call in calls.iter_mut() {
-                        if matches!(
-                            call.function.name.as_str(),
-                            "write_file" | "edit" | "repl"
-                        ) && call.function.arguments.len() > AGED_CONTENT_ARG_MAX_CHARS
+                        if matches!(call.function.name.as_str(), "write_file" | "edit" | "repl")
+                            && call.function.arguments.len() > AGED_CONTENT_ARG_MAX_CHARS
                             && call_succeeded.get(&call.id).copied().unwrap_or(false)
                             && let Some(compacted) =
                                 compact_aged_content_args(&call.function.arguments)
@@ -1089,8 +1082,9 @@ impl Compressor {
             .collect();
 
         let total_tokens: usize = messages.iter().map(&msg_tokens).sum();
-        let target_tokens =
-            ((total_tokens as f64) * target_fraction.clamp(0.1, 0.8)).ceil().max(1.0) as usize;
+        let target_tokens = ((total_tokens as f64) * target_fraction.clamp(0.1, 0.8))
+            .ceil()
+            .max(1.0) as usize;
 
         if real_user_indices.len() >= 2 {
             // Multi-turn mode: summarize oldest real user turns covering target_tokens,
@@ -1153,7 +1147,8 @@ impl Compressor {
             let mut cumulative = 0usize;
             let mut chosen_groups = max_end_group;
             for (idx, group) in groups.iter().enumerate().take(max_end_group) {
-                let group_tokens: usize = messages[(body_start + group.start)..(body_start + group.end)]
+                let group_tokens: usize = messages
+                    [(body_start + group.start)..(body_start + group.end)]
                     .iter()
                     .map(&msg_tokens)
                     .sum();
@@ -1424,7 +1419,10 @@ fn format_messages_for_summary(messages: &[Message]) -> String {
                 turn_num += 1;
                 let preview =
                     truncate_preview(msg.content.as_deref().unwrap_or(""), SUMMARY_USER_MAX_CHARS);
-                turns_text.push_str(&format!("\n--- Turn {} (User) ---\n{}\n", turn_num, preview));
+                turns_text.push_str(&format!(
+                    "\n--- Turn {} (User) ---\n{}\n",
+                    turn_num, preview
+                ));
             }
             crate::types::Role::Assistant => {
                 if let Some(ref content) = msg.content {
@@ -1466,7 +1464,15 @@ fn format_messages_for_summary(messages: &[Message]) -> String {
 fn summarize_key_tool_arg(raw_args: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(raw_args).ok()?;
     let obj = val.as_object()?;
-    for key in ["path", "file_path", "command", "pattern", "query", "url", "name"] {
+    for key in [
+        "path",
+        "file_path",
+        "command",
+        "pattern",
+        "query",
+        "url",
+        "name",
+    ] {
         if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
@@ -2159,7 +2165,13 @@ mod tests {
         assert_eq!(single[1].role, Role::Assistant);
         assert_eq!(single[1].content.as_deref(), Some(COMPACT_STEPS_ACK));
         assert_eq!(single[2].role, Role::User);
-        assert!(single[2].content.as_deref().unwrap().contains(ROLLING_SUMMARY_PREFIX));
+        assert!(
+            single[2]
+                .content
+                .as_deref()
+                .unwrap()
+                .contains(ROLLING_SUMMARY_PREFIX)
+        );
         assert!(is_valid_message_topology(&single));
 
         // Second compaction on the already-compacted single-turn window still preserves [0]!
@@ -2179,8 +2191,18 @@ mod tests {
         };
         Compressor::apply_summary_with_ledger(&mut single, second_req.split_index, &delta2, None);
         assert_eq!(single[0].content.as_deref(), Some("original single task"));
-        assert!(find_rolling_summary(&single).unwrap().decisions.contains(&"use atomic groups".to_string()));
-        assert!(find_rolling_summary(&single).unwrap().facts.contains(&"second wave".to_string()));
+        assert!(
+            find_rolling_summary(&single)
+                .unwrap()
+                .decisions
+                .contains(&"use atomic groups".to_string())
+        );
+        assert!(
+            find_rolling_summary(&single)
+                .unwrap()
+                .facts
+                .contains(&"second wave".to_string())
+        );
         assert!(is_valid_message_topology(&single));
     }
 
@@ -2205,7 +2227,8 @@ mod tests {
             url: None,
         }]);
 
-        let mut parallel_calls = make_tool_call_msg("c_read", "read_file", r#"{"path":"src/lib.rs"}"#);
+        let mut parallel_calls =
+            make_tool_call_msg("c_read", "read_file", r#"{"path":"src/lib.rs"}"#);
         parallel_calls.tool_calls.as_mut().unwrap().push(ToolCall {
             id: "c_write".into(),
             call_type: "function".into(),
@@ -2229,9 +2252,9 @@ mod tests {
             .iter()
             .map(|m| {
                 m.content.as_deref().map_or(0, str::len)
-                    + m.tool_calls.as_ref().map_or(0, |tc| {
-                        tc.iter().map(|c| c.function.arguments.len()).sum()
-                    })
+                    + m.tool_calls
+                        .as_ref()
+                        .map_or(0, |tc| tc.iter().map(|c| c.function.arguments.len()).sum())
             })
             .sum();
 
@@ -2266,9 +2289,9 @@ mod tests {
             .iter()
             .map(|m| {
                 m.content.as_deref().map_or(0, str::len)
-                    + m.tool_calls.as_ref().map_or(0, |tc| {
-                        tc.iter().map(|c| c.function.arguments.len()).sum()
-                    })
+                    + m.tool_calls
+                        .as_ref()
+                        .map_or(0, |tc| tc.iter().map(|c| c.function.arguments.len()).sum())
             })
             .sum();
         assert!(
@@ -2302,16 +2325,21 @@ mod tests {
             Message::user(&old.to_message_content()),
             Message::assistant(COMPACT_TURNS_ACK),
             Message::user("fix session.rs"),
-            make_tool_call_msg("c1", "edit", r#"{"path":"core/src/session.rs","old":"a","new":"b"}"#),
+            make_tool_call_msg(
+                "c1",
+                "edit",
+                r#"{"path":"core/src/session.rs","old":"a","new":"b"}"#,
+            ),
             make_tool_result("c1", "edit", "ok"),
             Message::user("next task"),
         ];
         let req = Compressor::default()
-            .prepare_summary_by_budget(&msgs, 0.5, |m| {
-                m.content.as_deref().map_or(10, str::len)
-            })
+            .prepare_summary_by_budget(&msgs, 0.5, |m| m.content.as_deref().map_or(10, str::len))
             .expect("summary request");
-        assert!(req.turns_text.contains("edit(path=\"core/src/session.rs\")"));
+        assert!(
+            req.turns_text
+                .contains("edit(path=\"core/src/session.rs\")")
+        );
         assert!(req.prompt.contains("Existing rolling summary"));
         assert!(req.prompt.contains("errors_resolved"));
     }

@@ -94,17 +94,17 @@ pub fn strip_historical_thinking(messages: &mut [Message]) -> usize {
             continue;
         }
         let mut changed = false;
-        if let Some(content) = msg.content.as_ref() {
-            if content.contains(THINKING_OPEN) {
-                let stripped = strip_thinking_in_content(content);
-                if stripped != *content {
-                    msg.content = if stripped.is_empty() {
-                        None
-                    } else {
-                        Some(stripped)
-                    };
-                    changed = true;
-                }
+        if let Some(content) = msg.content.as_ref()
+            && content.contains(THINKING_OPEN)
+        {
+            let stripped = strip_thinking_in_content(content);
+            if stripped != *content {
+                msg.content = if stripped.is_empty() {
+                    None
+                } else {
+                    Some(stripped)
+                };
+                changed = true;
             }
         }
         if let Some(ref mut reasoning) = msg.reasoning {
@@ -141,17 +141,17 @@ pub fn strip_all_thinking(messages: &mut [Message]) -> usize {
             continue;
         }
         let mut changed = false;
-        if let Some(content) = msg.content.as_ref() {
-            if content.contains(THINKING_OPEN) {
-                let stripped = strip_thinking_in_content(content);
-                if stripped != *content {
-                    msg.content = if stripped.is_empty() {
-                        None
-                    } else {
-                        Some(stripped)
-                    };
-                    changed = true;
-                }
+        if let Some(content) = msg.content.as_ref()
+            && content.contains(THINKING_OPEN)
+        {
+            let stripped = strip_thinking_in_content(content);
+            if stripped != *content {
+                msg.content = if stripped.is_empty() {
+                    None
+                } else {
+                    Some(stripped)
+                };
+                changed = true;
             }
         }
         if msg.reasoning.take().is_some() {
@@ -306,27 +306,24 @@ fn truncate_assistant_thinking(msg: &mut Message) -> bool {
         .reasoning
         .as_ref()
         .is_some_and(crate::types::ReasoningState::has_opaque_blob);
-    if !has_opaque {
-        if let Some(truncated) = msg
+    if !has_opaque
+        && let Some(truncated) = msg
             .content
             .as_deref()
             .and_then(truncate_thinking_in_content)
-        {
-            msg.content = Some(truncated);
-            changed = true;
-        }
+    {
+        msg.content = Some(truncated);
+        changed = true;
     }
     // Truncate unsigned plaintext reasoning.text only; never touch opaque blobs
     // or signed reasoning.text (preserving Anthropic thinking signature validity).
-    if let Some(ref mut reasoning) = msg.reasoning {
-        if !reasoning.has_opaque_blob() {
-            if let Some(ref text) = reasoning.text {
-                if text.len() > THINKING_BODY_MAX_CHARS {
-                    reasoning.text = Some(truncate_thinking_body(text));
-                    changed = true;
-                }
-            }
-        }
+    if let Some(ref mut reasoning) = msg.reasoning
+        && !reasoning.has_opaque_blob()
+        && let Some(ref text) = reasoning.text
+        && text.len() > THINKING_BODY_MAX_CHARS
+    {
+        reasoning.text = Some(truncate_thinking_body(text));
+        changed = true;
     }
     changed
 }

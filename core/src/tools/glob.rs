@@ -116,7 +116,11 @@ fn split_absolute_glob(pattern: &str) -> (PathBuf, String) {
     let first_meta = norm.find(['*', '?', '[']).unwrap_or(norm.len());
     let prefix = &norm[..first_meta];
     let split_at = prefix.rfind('/').map(|i| i + 1).unwrap_or(0);
-    let root_str = if split_at == 0 { "/" } else { &norm[..split_at] };
+    let root_str = if split_at == 0 {
+        "/"
+    } else {
+        &norm[..split_at]
+    };
     let root = PathBuf::from(root_str);
     let rel = norm[split_at..].to_string();
     (root, rel)
@@ -283,7 +287,7 @@ fn walk_matching_parallel(
 
                     let mut q = queue.lock().unwrap();
                     if !local_dirs.is_empty() {
-                        q.dirs.extend(local_dirs.drain(..));
+                        q.dirs.append(&mut local_dirs);
                         cvar.notify_all();
                     }
                     q.in_flight -= 1;
@@ -332,7 +336,10 @@ fn scan_single_dir(
         if is_dir {
             out_dirs.push(path);
         } else if file_type.is_file() {
-            let rel_cow = path.strip_prefix(walk_root).unwrap_or(&path).to_string_lossy();
+            let rel_cow = path
+                .strip_prefix(walk_root)
+                .unwrap_or(&path)
+                .to_string_lossy();
             let matched = if cfg!(windows) && rel_cow.contains('\\') {
                 matcher.is_match(&rel_cow.replace('\\', "/"))
             } else {
@@ -415,7 +422,14 @@ mod tests {
         std::fs::create_dir_all(&gh).unwrap();
         std::fs::write(gh.join("test.yml"), "").unwrap();
 
-        for d in ["node_modules", "target", ".git", ".venv", "__pycache__", ".next"] {
+        for d in [
+            "node_modules",
+            "target",
+            ".git",
+            ".venv",
+            "__pycache__",
+            ".next",
+        ] {
             let sub = root.join(d);
             std::fs::create_dir_all(&sub).unwrap();
             std::fs::write(sub.join("junk.rs"), "").unwrap();
@@ -457,11 +471,21 @@ mod tests {
             .await
             .unwrap();
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 3, "expected 2 matches + truncation notice: {out}");
+        assert_eq!(
+            lines.len(),
+            3,
+            "expected 2 matches + truncation notice: {out}"
+        );
         // On filesystems with sub-second mtime granularity, newest comes first;
         // verify at least new.txt is first or in top 2 and truncation notice exists.
-        assert!(lines[0] == "new.txt" || lines[1] == "new.txt", "lines={lines:?}");
-        assert!(lines[2].contains("truncated at 2 of 3 matches"), "out={out}");
+        assert!(
+            lines[0] == "new.txt" || lines[1] == "new.txt",
+            "lines={lines:?}"
+        );
+        assert!(
+            lines[2].contains("truncated at 2 of 3 matches"),
+            "out={out}"
+        );
     }
 
     #[tokio::test]

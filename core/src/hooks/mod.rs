@@ -208,10 +208,10 @@ impl HookRegistry {
             messages: messages.to_vec(),
         };
         for hook in &self.hooks {
-            if let Some(action) = hook.handle(&event) {
-                if let HookAction::SkipModel { preset_text } = action {
-                    return Some(preset_text);
-                }
+            if let Some(action) = hook.handle(&event)
+                && let HookAction::SkipModel { preset_text } = action
+            {
+                return Some(preset_text);
             }
         }
         None
