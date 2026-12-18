@@ -675,6 +675,16 @@
   --prose-heading-weight: 600;
   --prose-heading-tracking: -0.015em;
   --prose-blockquote-style: normal;
+  /* @fontsource/geist-mono ships subsetted GSUB `liga` glyphs with 1ch advance and
+     negative left side-bearings (-291..-1738) that pull ===, ###, ..., --- over
+     preceding text; disable ligatures whenever Geist Mono is active. */
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+}
+
+[data-font-preset="terminal-mono"] .assistant-msg {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
 }
 
 /* ── Font Size Scale (user-adjustable in Settings -> General) ──── */
@@ -790,8 +800,45 @@ body {
   text-autospace: ideograph-alpha ideograph-numeric;
 }
 
+/* Keep all monospace code and terminal surfaces strictly column-aligned:
+   disable Geist Mono's broken GSUB `liga` glyphs (===, ###, ..., ---, ->)
+   and stop inherited CJK autospace/kerning from distorting monospace grids. */
+pre,
+code,
+kbd,
+samp {
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
+}
+
+/* Disable CJK↔Latin autospace inside editable inputs so WebKit caret positioning
+   and mirror highlight overlays stay pixel-aligned with rendered glyphs. */
+input,
+textarea {
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
+}
+
 #root {
   width: 100vw;
   height: 100vh;
   display: flex;
+}
+
+/* ── Shared Keyframes & Motion Utilities (compositor-only) ──────── */
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.animate-spin {
+  animation: spin 1s linear infinite;
 }

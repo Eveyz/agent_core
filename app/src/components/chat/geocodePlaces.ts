@@ -4,6 +4,7 @@ export type LatLng = { lat: number; lng: number };
 
 const MAX_GEOCODE_CACHE = 200;
 const cache = new Map<string, LatLng | null>();
+const inFlight = new Map<string, Promise<LatLng | null>>();
 
 function setGeocodeCache(key: string, value: LatLng | null): void {
   if (cache.has(key)) {
@@ -33,7 +34,7 @@ function parsePhoton(data: unknown): LatLng | null {
 }
 
 /** Resolve a place name/address to coordinates for map display (no Google display key). */
-export async function geocodeQuery(query: string): Promise<LatLng | null> {
+export async function geocodeQuery(query: string, signal?: AbortSignal): Promise<LatLng | null> {
   const key = cacheKey(query);
   if (!key) return null;
   if (cache.has(key)) {
@@ -43,20 +44,36 @@ export async function geocodeQuery(query: string): Promise<LatLng | null> {
     return hit;
   }
 
-  let result: LatLng | null = null;
-  try {
-    const photonUrl = `https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(query.trim())}`;
-    const photonRes = await fetch(photonUrl, { headers: { Accept: 'application/json' } });
-    if (photonRes.ok) {
-      result = parsePhoton(await photonRes.json());
-      setGeocodeCache(key, result);
-    }
-  } catch {
-    // Do not permanently cache transient network errors.
-    return null;
+  // Deduplicate concurrent identical queries when no custom AbortSignal is attached.
+  if (!signal) {
+    const existing = inFlight.get(key);
+    if (existing) return existing;
   }
 
-  return result;
+  const run = (async (): Promise<LatLng | null> => {
+    try {
+      const photonUrl = `https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(query.trim())}`;
+      const photonRes = await fetch(photonUrl, {
+        headers: { Accept: 'application/json' },
+        signal,
+      });
+      if (photonRes.ok) {
+        const result = parsePhoton(await photonRes.json());
+        setGeocodeCache(key, result);
+        return result;
+      }
+      return null;
+    } catch {
+      // Do not permanently cache transient network/abort errors.
+      return null;
+    }
+  })();
+
+  if (!signal) {
+    inFlight.set(key, run);
+    run.finally(() => inFlight.delete(key));
+  }
+  return run;
 }
 
 function placeNeedsGeocode(place: MapPlace): boolean {
@@ -73,29 +90,40 @@ function geocodeTextForPlace(place: MapPlace): string | undefined {
 
 /**
  * Fill missing lat/lng on places so Leaflet can draw pins.
- * Uses OSM Photon (+ Nominatim fallback). Display-only; Place ID deep links stay Google.
+ * Geocodes distinct queries in parallel (eliminating sequential waterfall latency).
  */
 export async function enrichMapFeaturesWithGeocode(
   features: MapFeature[],
+  signal?: AbortSignal,
 ): Promise<MapFeature[]> {
   const pending = features.filter(
     (f): f is MapPlace => f.kind === 'place' && placeNeedsGeocode(f) && !!geocodeTextForPlace(f),
   );
   if (pending.length === 0) return features;
 
-  const coordsById = new Map<string, LatLng>();
+  const uniqueQueries = new Map<string, string>();
   for (const place of pending) {
     const query = geocodeTextForPlace(place);
     if (!query) continue;
-    const coords = await geocodeQuery(query);
-    if (coords) coordsById.set(place.id, coords);
+    const key = cacheKey(query);
+    if (!uniqueQueries.has(key)) uniqueQueries.set(key, query);
   }
 
-  if (coordsById.size === 0) return features;
+  const resolvedByQueryKey = new Map<string, LatLng>();
+  await Promise.all(
+    Array.from(uniqueQueries.entries()).map(async ([key, query]) => {
+      const coords = await geocodeQuery(query, signal);
+      if (coords) resolvedByQueryKey.set(key, coords);
+    }),
+  );
+
+  if (resolvedByQueryKey.size === 0) return features;
 
   return features.map((f) => {
-    if (f.kind !== 'place') return f;
-    const coords = coordsById.get(f.id);
+    if (f.kind !== 'place' || !placeNeedsGeocode(f)) return f;
+    const query = geocodeTextForPlace(f);
+    if (!query) return f;
+    const coords = resolvedByQueryKey.get(cacheKey(query));
     if (!coords) return f;
     return {
       ...f,
@@ -109,4 +137,5 @@ export async function enrichMapFeaturesWithGeocode(
 /** Test helper — clear geocode cache between cases. */
 export function clearGeocodeCache(): void {
   cache.clear();
+  inFlight.clear();
 }

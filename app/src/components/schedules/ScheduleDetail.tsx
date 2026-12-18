@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import PlayIcon from 'lucide-react/dist/esm/icons/play.mjs';
 import SquareIcon from 'lucide-react/dist/esm/icons/square.mjs';
 import PauseIcon from 'lucide-react/dist/esm/icons/pause.mjs';
@@ -21,19 +21,17 @@ import type { Project } from '../../features/project/projectSlice';
 import {
   formatDurationMs,
   formatLocalDateTime,
-  formatRelativeFuture,
-  formatRelativePast,
   normalizeTargetType,
   permissionProfileLabel,
   targetTypeLabel,
 } from './scheduleUtils';
+import { RelativeTime } from './RelativeTime';
 
 interface ScheduleDetailProps {
   job: CronJobView;
   runs: CronJobRun[];
   runsLoading: boolean;
   projects: Project[];
-  nowMs: number;
   onRunNow: (jobId: string) => void;
   onCancelRun: (jobId: string, runId: string) => void;
   onToggle: (jobId: string, enabled: boolean) => void;
@@ -45,12 +43,11 @@ interface ScheduleDetailProps {
   onOpenSession?: (sessionId: string, projectId: string | null) => void;
 }
 
-export function ScheduleDetail({
+export const ScheduleDetail = memo(function ScheduleDetail({
   job,
   runs,
   runsLoading,
   projects,
-  nowMs,
   onRunNow,
   onCancelRun,
   onToggle,
@@ -83,9 +80,11 @@ export function ScheduleDetail({
             <span>{job.human_schedule}</span>
             <span>·</span>
             <span>
-              {job.enabled
-                ? `Next: ${formatRelativeFuture(job.next_run_at, nowMs)}`
-                : 'Schedule paused'}
+              {job.enabled ? (
+                <RelativeTime iso={job.next_run_at} direction="future" prefix="Next: " />
+              ) : (
+                'Schedule paused'
+              )}
             </span>
           </div>
         </div>
@@ -270,7 +269,7 @@ export function ScheduleDetail({
                 <span>{formatLocalDateTime(iso)}</span>
                 {idx === 0 && (
                   <span style={{ color: 'var(--accent)', fontWeight: 600 }}>
-                    ({formatRelativeFuture(iso, nowMs)})
+                    (<RelativeTime iso={iso} direction="future" />)
                   </span>
                 )}
               </li>
@@ -326,7 +325,7 @@ export function ScheduleDetail({
                       )}
 
                       <span className="sched-run-time" title={run.started_at}>
-                        {formatLocalDateTime(run.started_at)} ({formatRelativePast(run.started_at, nowMs)})
+                        {formatLocalDateTime(run.started_at)} (<RelativeTime iso={run.started_at} direction="past" />)
                       </span>
 
                       <span className="sched-run-time">
@@ -373,4 +372,4 @@ export function ScheduleDetail({
       </section>
     </div>
   );
-}
+});

@@ -38,9 +38,11 @@ const NOTEBOOK_PLACEHOLDER = `## Role Standards & Rules
 ## Working Style
 - Output structure and communication preferences for this role.`;
 
+const EMPTY_MEMORIES: import("../../../features/agents/types").AgentMemoryRecord[] = [];
+
 export function AgentMemoryTab({ agent }: AgentMemoryTabProps) {
   const dispatch = useAppDispatch();
-  const memories = useAppSelector((s) => s.agents.memories);
+  const memories = useAppSelector((s) => s.agents.memoriesByAgent[agent.id] ?? EMPTY_MEMORIES);
   const [searchQuery, setSearchQuery] = useState("");
 
   const [view, setView] = useState<AgentPersonaMemoryView | null>(null);

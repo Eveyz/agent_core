@@ -153,6 +153,12 @@ function formToServer(form: McpFormData): McpServerConfig {
   return server;
 }
 
+const SENSITIVE_KEY_RE = /(?:auth|token|secret|key|pass|pwd|cookie|cred|bearer)/i;
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY_RE.test(key);
+}
+
 function McpServerForm({
   editName,
   initial,
@@ -191,8 +197,9 @@ function McpServerForm({
       return;
     }
     setForm(EMPTY_FORM);
+    // Only re-initialize when switching target server/preset; never wipe unsaved edits on background config reloads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editName, initial, config]);
+  }, [editName, initial]);
 
   const updateField = <K extends keyof McpFormData>(field: K, value: McpFormData[K]) => {
     setForm((prev) => ({ ...prev, [field]: value }));
@@ -575,7 +582,10 @@ export default function McpTab() {
                     <div className="mcp-env-list">
                       {Object.entries(server.env).map(([k, v]) => (
                         <div key={k} className="mcp-env-item">
-                          <code>{k}</code> = <code className="mcp-env-value">{v}</code>
+                          <code>{k}</code> ={' '}
+                          <code className="mcp-env-value">
+                            {isSensitiveKey(k) ? maskSecret(v) : v}
+                          </code>
                         </div>
                       ))}
                     </div>
@@ -589,7 +599,7 @@ export default function McpTab() {
                         <div key={k} className="mcp-env-item">
                           <code>{k}</code>:{' '}
                           <code className="mcp-env-value">
-                            {k.toLowerCase() === 'authorization' ? maskSecret(v) : v}
+                            {isSensitiveKey(k) ? maskSecret(v) : v}
                           </code>
                         </div>
                       ))}

@@ -1,10 +1,17 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import { Provider } from 'react-redux';
+import { configureStore } from '@reduxjs/toolkit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { UserRow } from './UserRow';
 import TurnFooter from './TurnFooter';
+import uiReducer from '../../features/ui/uiSlice';
 import type { ChatEntry } from '../../features/chat/types';
+
+function makeStore() {
+  return configureStore({ reducer: { ui: uiReducer } });
+}
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -35,8 +42,13 @@ describe('Model attribution placement', () => {
       text: 'Hello there',
       model: 'nividia/nvidia/nemotron-3-ultra-550b-a55b',
     };
+    const store = makeStore();
     act(() => {
-      root.render(<UserRow entry={userEntry} />);
+      root.render(
+        <Provider store={store}>
+          <UserRow entry={userEntry} />
+        </Provider>,
+      );
     });
     expect(container.textContent).toContain('Hello there');
     expect(container.textContent).not.toContain('nemotron');
@@ -52,8 +64,13 @@ describe('Model attribution placement', () => {
       text: 'Just sent!',
       createdAt: Date.now(),
     };
+    const store = makeStore();
     act(() => {
-      root.render(<UserRow entry={freshUserEntry} />);
+      root.render(
+        <Provider store={store}>
+          <UserRow entry={freshUserEntry} />
+        </Provider>,
+      );
     });
     expect(container.querySelector('.user-row.message-enter')).not.toBeNull();
   });
@@ -67,8 +84,13 @@ describe('Model attribution placement', () => {
       endTime: 2000,
       blocks: [{ type: 'assistant', text: 'Answer text', isStreaming: false }],
     };
+    const store = makeStore();
     act(() => {
-      root.render(<TurnFooter entry={turnEntry} model={turnEntry.model} />);
+      root.render(
+        <Provider store={store}>
+          <TurnFooter entry={turnEntry} model={turnEntry.model} />
+        </Provider>,
+      );
     });
 
     const copyBtn = container.querySelector('.turn-copy-btn');
@@ -89,8 +111,13 @@ describe('Model attribution placement', () => {
       startTime: 1000,
       blocks: [{ type: 'assistant', text: 'Streaming…', isStreaming: true }],
     };
+    const store = makeStore();
     act(() => {
-      root.render(<TurnFooter entry={streamingEntry} model={streamingEntry.model} />);
+      root.render(
+        <Provider store={store}>
+          <TurnFooter entry={streamingEntry} model={streamingEntry.model} />
+        </Provider>,
+      );
     });
     expect(container.querySelector('.turn-footer-processing')).not.toBeNull();
 
@@ -100,7 +127,11 @@ describe('Model attribution placement', () => {
       blocks: [{ type: 'assistant', text: 'Done!', isStreaming: false }],
     };
     act(() => {
-      root.render(<TurnFooter entry={completedEntry} model={completedEntry.model} />);
+      root.render(
+        <Provider store={store}>
+          <TurnFooter entry={completedEntry} model={completedEntry.model} />
+        </Provider>,
+      );
     });
     expect(container.querySelector('.turn-model-label')?.textContent).toBe('nemotron-3-ultra-550b-a55b');
   });
@@ -117,8 +148,13 @@ describe('Model attribution placement', () => {
       generationMs: 2000,
       blocks: [{ type: 'assistant', text: 'Answer text', isStreaming: false }],
     };
+    const store = makeStore();
     act(() => {
-      root.render(<TurnFooter entry={turnEntry} model={turnEntry.model} />);
+      root.render(
+        <Provider store={store}>
+          <TurnFooter entry={turnEntry} model={turnEntry.model} />
+        </Provider>,
+      );
     });
 
     const speedLabel = container.querySelector('.turn-speed-label');

@@ -5,13 +5,6 @@ export interface PendingImage {
   dataBase64: string;
 }
 
-export interface ChatImageRef {
-  id: string;
-  previewUrl: string;
-  mimeType: string;
-  path?: string;
-}
-
 export interface SendPayload {
   text: string;
   images?: PendingImage[];

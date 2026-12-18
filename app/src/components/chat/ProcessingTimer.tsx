@@ -14,7 +14,10 @@ export const ElapsedTime = memo(function ElapsedTime({
     if (!startTime || endTime) return;
     // PERF-7: 1s granularity is sufficient for "Processed 3s" display.
     // Previously 250ms caused 4 unnecessary re-renders/sec during streaming.
-    const interval = setInterval(() => setNow(Date.now()), 1000);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      setNow(Date.now());
+    }, 1000);
     return () => clearInterval(interval);
   }, [startTime, endTime]);
 

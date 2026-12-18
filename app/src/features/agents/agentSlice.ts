@@ -8,27 +8,6 @@ export const fetchAgents = createAsyncThunk<AgentDef[]>('agents/fetchAll', async
   return invoke<AgentDef[]>('list_agents');
 });
 
-export interface CreateAgentParams {
-  name: string;
-  description?: string;
-  system_prompt?: string;
-  model?: string;
-  skills?: string[];
-  tools?: string[];
-  permission_mode?: string;
-  max_iterations?: number;
-  max_context_tokens?: number;
-  memory_enabled?: number;
-  memory_group?: string;
-  icon?: string;
-  color?: string;
-}
-
-export const createAgent = createAsyncThunk<AgentDef, CreateAgentParams>(
-  'agents/create',
-  async (params) => invoke<AgentDef>('create_agent', params as unknown as Record<string, unknown>),
-);
-
 export interface UpdateAgentParams {
   id: string;
   name?: string;
@@ -86,9 +65,8 @@ interface AgentState {
   error: string | null;
   selectedAgentId: string | null;
   selectedChannelId: string | null;
-  history: AgentHistoryEntry[];
-  memories: AgentMemoryRecord[];
-  skillsLoading: boolean;
+  historyByAgent: Record<string, AgentHistoryEntry[]>;
+  memoriesByAgent: Record<string, AgentMemoryRecord[]>;
 }
 
 const initialState: AgentState = {
@@ -97,9 +75,8 @@ const initialState: AgentState = {
   error: null,
   selectedAgentId: null,
   selectedChannelId: null,
-  history: [],
-  memories: [],
-  skillsLoading: false,
+  historyByAgent: {},
+  memoriesByAgent: {},
 };
 
 const agentSlice = createSlice({
@@ -111,9 +88,6 @@ const agentSlice = createSlice({
     },
     setSelectedChannel(state, action: PayloadAction<string | null>) {
       state.selectedChannelId = action.payload;
-    },
-    clearAgentError(state) {
-      state.error = null;
     },
   },
   extraReducers: (builder) => {
@@ -130,28 +104,27 @@ const agentSlice = createSlice({
         state.loading = false;
         state.error = action.error.message ?? 'Failed to fetch agents';
       })
-      .addCase(createAgent.fulfilled, (state, action) => {
-        state.agents.unshift(action.payload);
-      })
       .addCase(updateAgent.fulfilled, (state, action) => {
         const idx = state.agents.findIndex((a) => a.id === action.payload.id);
         if (idx >= 0) state.agents[idx] = action.payload;
       })
       .addCase(deleteAgent.fulfilled, (state, action) => {
         state.agents = state.agents.filter((a) => a.id !== action.payload);
+        delete state.historyByAgent[action.payload];
+        delete state.memoriesByAgent[action.payload];
         if (state.selectedAgentId === action.payload) {
           state.selectedAgentId = null;
           state.selectedChannelId = null;
         }
       })
       .addCase(fetchAgentHistory.fulfilled, (state, action) => {
-        state.history = action.payload;
+        state.historyByAgent[action.meta.arg.agentId] = action.payload;
       })
       .addCase(searchAgentMemory.fulfilled, (state, action) => {
-        state.memories = action.payload;
+        state.memoriesByAgent[action.meta.arg.agentId] = action.payload;
       });
   },
 });
 
-export const { setSelectedAgent, setSelectedChannel, clearAgentError } = agentSlice.actions;
+export const { setSelectedAgent, setSelectedChannel } = agentSlice.actions;
 export default agentSlice.reducer;

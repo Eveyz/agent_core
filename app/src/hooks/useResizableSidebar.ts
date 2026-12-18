@@ -62,6 +62,8 @@ export function useResizableSidebar(
     const cleanup = () => {
       document.removeEventListener('mousemove', handleMouseMove);
       document.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('blur', cleanup);
       isDragging.current = false;
       document.body.classList.remove('is-resizing');
       if (overlayRef.current) {
@@ -77,6 +79,8 @@ export function useResizableSidebar(
     // Attach global mouse listeners ONLY while actively dragging.
     document.addEventListener('mousemove', handleMouseMove);
     document.addEventListener('mouseup', cleanup);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('blur', cleanup);
   }, [direction, initialWidth, maxWidth, minWidth]);
 
   useEffect(() => {

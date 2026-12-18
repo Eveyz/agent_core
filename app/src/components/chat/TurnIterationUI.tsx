@@ -68,7 +68,7 @@ const TurnIterationUI = memo(function TurnIterationUI({
     return generateSmartToolsLabel(iteration.toolBlocks, isStreaming, t);
   }, [iteration.toolBlocks, isStreaming, t]);
 
-  const singleTopLevelTool = useMemo(() => regularToolCount === 1, [regularToolCount]);
+  const singleTopLevelTool = regularToolCount === 1;
 
   const renderRegularTools = () => (
     <>

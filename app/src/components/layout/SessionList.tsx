@@ -1,7 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSelector } from "react-redux";
 import { useTranslation } from "react-i18next";
+import type { RootState } from "../../store";
 import { SessionMeta } from "../../features/project/projectSlice";
 import { formatTimeAgo } from "../../utils/time";
+import {
+  SidebarContextMenu,
+  type ContextMenuAnchor,
+  type SidebarContextMenuItem,
+} from "./SidebarContextMenu";
 import TrashIcon from "lucide-react/dist/esm/icons/trash.mjs";
 import MoreHorizontalIcon from "lucide-react/dist/esm/icons/more-horizontal.mjs";
 import PinIcon from "lucide-react/dist/esm/icons/pin.mjs";
@@ -20,16 +27,25 @@ const EMPTY_LIST_STYLE = {
 } as const;
 
 // Single shared minute-quantized clock across all SessionList instances so
-// `nowMs` stays referentially identical between clicks (preventing `memo` busts)
-// while relative ages ("3m", "2h") stay fresh without per-list intervals.
+// `nowMs` stays referentially identical between clicks while relative ages
+// stay fresh without per-list intervals.
 let sharedMinuteNow = Date.now();
 let sharedMinuteTimer: ReturnType<typeof setInterval> | null = null;
 const minuteListeners = new Set<(now: number) => void>();
 
-function useSharedMinuteNow(): number {
-  const [nowMs, setNowMs] = useState(() => sharedMinuteNow);
+export function useSharedMinuteNow(): number {
+  const [nowMs, setNowMs] = useState(() => {
+    if (minuteListeners.size === 0) {
+      sharedMinuteNow = Date.now();
+    }
+    return sharedMinuteNow;
+  });
   useEffect(() => {
     const listener = (next: number) => setNowMs(next);
+    if (minuteListeners.size === 0) {
+      sharedMinuteNow = Date.now();
+      setNowMs(sharedMinuteNow);
+    }
     minuteListeners.add(listener);
     if (sharedMinuteTimer === null && typeof window !== "undefined") {
       sharedMinuteTimer = window.setInterval(() => {
@@ -49,88 +65,65 @@ function useSharedMinuteNow(): number {
   return nowMs;
 }
 
-interface SessionRowLabels {
+/**
+ * Isolated leaf for relative session timestamps so the 60s shared clock tick
+ * ONLY updates timestamp text nodes — never Sidebar, SessionList, or SessionRow.
+ */
+const SessionTimeAgo = memo(function SessionTimeAgo({ updatedAt }: { updatedAt: string }) {
+  const nowMs = useSharedMinuteNow();
+  return <>{formatTimeAgo(updatedAt, nowMs)}</>;
+});
+
+export interface SessionRowLabels {
   untitled: string;
   pin: string;
   unpin: string;
-  deleteSession: string;
+  moreActions: string;
 }
 
-// ── Session row (memoized leaf: 3 DOM nodes / 0 SVGs when idle) ──────
+// ── Session row (memoized leaf: subscribes directly to its own processing & unread) ──
 
 interface SessionRowProps {
   session: SessionMeta;
   projectId: string;
   isActive: boolean;
-  isProcessing: boolean;
-  unreadCount: number;
   isMenuOpen: boolean;
-  nowMs: number;
   labels: SessionRowLabels;
   hasPinAction: boolean;
   onSelect: (sessionId: string, projectId: string) => void;
-  onDelete: (sessionId: string, projectId: string) => void;
   onTogglePin?: (sessionId: string, projectId: string, currentlyPinned: boolean) => void;
-  onOpenMenu: (sessionId: string, x: number, y: number) => void;
+  onOpenMenu: (sessionId: string, projectId: string, anchor: ContextMenuAnchor) => void;
+  onCloseMenu?: () => void;
 }
 
 export const SessionRow = memo(function SessionRow({
   session,
   projectId,
   isActive,
-  isProcessing,
-  unreadCount,
   isMenuOpen,
-  nowMs,
   labels,
   hasPinAction,
   onSelect,
-  onDelete,
   onTogglePin,
   onOpenMenu,
+  onCloseMenu,
 }: SessionRowProps) {
   const [hovered, setHovered] = useState(false);
+  const suppressNextClickRef = useRef(false);
+
+  // Leaf selectors: starting/stopping a turn or receiving a cron update ONLY
+  // re-renders the single affected SessionRow — never Sidebar, ProjectGroup, or sibling rows.
+  const isProcessing = useSelector((state: RootState) =>
+    Boolean(state.chat?.processing?.[session.id]),
+  );
+  const unreadCount = useSelector(
+    (state: RootState) => state.schedules?.unreadSessions?.[session.id] ?? 0,
+  );
 
   const isPinned = Boolean(session.pinned);
   const isCron = session.session_type === "cron" || session.id.startsWith("cron-");
   const isIsolated = session.workspace_mode === "isolated";
   const showActions = hovered || isMenuOpen;
-
-  const handleRowClick = useCallback(() => {
-    onSelect(session.id, projectId);
-  }, [onSelect, session.id, projectId]);
-
-  const handleMouseEnter = useCallback(() => {
-    setHovered(true);
-  }, []);
-
-  const handleMouseLeave = useCallback(() => {
-    setHovered(false);
-  }, []);
-
-  const handlePinClick = useCallback(
-    (e: MouseEvent<HTMLButtonElement>) => {
-      e.stopPropagation();
-      onTogglePin?.(session.id, projectId, isPinned);
-    },
-    [onTogglePin, session.id, projectId, isPinned],
-  );
-
-  const handleMenuClick = useCallback(
-    (e: MouseEvent<HTMLButtonElement>) => {
-      e.stopPropagation();
-      onOpenMenu(session.id, e.clientX, e.clientY);
-    },
-    [onOpenMenu, session.id],
-  );
-
-  const handleDeleteClick = useCallback(
-    (e: MouseEvent<HTMLButtonElement>) => {
-      e.stopPropagation();
-      onDelete(session.id, projectId);
-    },
-    [onDelete, session.id, projectId],
-  );
 
   const isolationLabel = isIsolated
     ? session.isolation_kind === "git_worktree"
@@ -140,12 +133,14 @@ export const SessionRow = memo(function SessionRow({
       : "Isolated Snapshot (CoW)"
     : "";
 
+  const sessionTitle = session.title || labels.untitled;
+
   return (
     <div
-      className={`session-row ${isActive ? "session-row-active" : ""} ${unreadCount > 0 ? "session-row-unread" : ""}`}
-      onClick={handleRowClick}
-      onMouseEnter={handleMouseEnter}
-      onMouseLeave={handleMouseLeave}
+      className={`session-row ${isActive ? "session-row-active" : ""} ${unreadCount > 0 ? "session-row-unread" : ""} ${isMenuOpen ? "session-row-menu-open" : ""}`}
+      onClick={() => onSelect(session.id, projectId)}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
     >
       {isCron && (
         <span
@@ -170,7 +165,7 @@ export const SessionRow = memo(function SessionRow({
         </span>
       )}
       <span className="session-row-text">
-        {session.title || labels.untitled}
+        {sessionTitle}
       </span>
       {unreadCount > 0 && (
         <span
@@ -187,8 +182,12 @@ export const SessionRow = memo(function SessionRow({
             <button
               type="button"
               className="sidebar-context-trigger sidebar-pin-btn"
-              onClick={handlePinClick}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePin?.(session.id, projectId, isPinned);
+              }}
               title={isPinned ? labels.unpin : labels.pin}
+              aria-label={isPinned ? labels.unpin : labels.pin}
             >
               {isPinned ? <PinOffIcon size={12} /> : <PinIcon size={12} />}
             </button>
@@ -196,17 +195,41 @@ export const SessionRow = memo(function SessionRow({
           <button
             type="button"
             className="sidebar-context-trigger"
-            onClick={handleMenuClick}
+            aria-haspopup="menu"
+            aria-expanded={isMenuOpen}
+            aria-label={`${labels.moreActions}: ${sessionTitle}`}
+            title={labels.moreActions}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              if (isMenuOpen) {
+                suppressNextClickRef.current = true;
+              }
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (suppressNextClickRef.current) {
+                suppressNextClickRef.current = false;
+                onCloseMenu?.();
+                return;
+              }
+              const rect = e.currentTarget.getBoundingClientRect();
+              onOpenMenu(session.id, projectId, {
+                rect: {
+                  left: rect.left,
+                  right: rect.right,
+                  top: rect.top,
+                  bottom: rect.bottom,
+                  width: rect.width,
+                  height: rect.height,
+                },
+                x: e.clientX,
+                y: e.clientY,
+                triggerEl: e.currentTarget,
+                openedByKeyboard: e.detail === 0,
+              });
+            }}
           >
             <MoreHorizontalIcon size={12} />
-          </button>
-          <button
-            type="button"
-            className="sidebar-context-trigger session-delete-btn"
-            onClick={handleDeleteClick}
-            title={labels.deleteSession}
-          >
-            <TrashIcon size={12} />
           </button>
         </span>
       ) : (
@@ -214,7 +237,7 @@ export const SessionRow = memo(function SessionRow({
           {isProcessing ? (
             <span className="session-processing-spinner" />
           ) : (
-            formatTimeAgo(session.updated_at, nowMs)
+            <SessionTimeAgo updatedAt={session.updated_at} />
           )}
         </span>
       )}
@@ -229,10 +252,7 @@ interface SessionListProps {
   sessions: SessionMeta[];
   activeSessionId: string | null;
   onSelectSession: (sessionId: string, projectId: string) => void;
-  title?: string;
   emptyMessage: string;
-  processingBySession: Record<string, boolean>;
-  unreadBySession?: Record<string, number>;
   onDeleteSession: (sessionId: string, projectId: string) => void;
   onTogglePinSession?: (sessionId: string, projectId: string, currentlyPinned: boolean) => void;
   paddingLeft?: string;
@@ -245,8 +265,6 @@ export const SessionList = memo(function SessionList({
   activeSessionId,
   onSelectSession,
   emptyMessage,
-  processingBySession,
-  unreadBySession,
   onDeleteSession,
   onTogglePinSession,
   paddingLeft,
@@ -256,12 +274,9 @@ export const SessionList = memo(function SessionList({
   const [visibleLimit, setVisibleLimit] = useState(initialLimit);
   const [menuState, setMenuState] = useState<{
     sessionId: string;
-    x: number;
-    y: number;
+    anchor: ContextMenuAnchor;
   } | null>(null);
 
-  // If the restored/active session lies past the initial slice, expand just
-  // enough batches so the user always sees their active session highlighted.
   useEffect(() => {
     if (!activeSessionId) return;
     const idx = sessions.findIndex((s) => s.id === activeSessionId);
@@ -277,37 +292,42 @@ export const SessionList = memo(function SessionList({
       untitled: t("sidebar.projectsSection.untitledSession"),
       pin: t("sidebar.actions.pin"),
       unpin: t("sidebar.actions.unpin"),
-      deleteSession: t("sidebar.projectsSection.deleteSession"),
+      moreActions: t("sidebar.actions.moreActions"),
     }),
     [t],
   );
 
-  const handleOpenMenu = useCallback((sessionId: string, x: number, y: number) => {
-    setMenuState({ sessionId, x, y });
-  }, []);
+  const handleOpenMenu = useCallback(
+    (sessionId: string, _pid: string, anchor: ContextMenuAnchor) => {
+      setMenuState((prev) =>
+        prev?.sessionId === sessionId ? null : { sessionId, anchor },
+      );
+    },
+    [],
+  );
 
   const handleCloseMenu = useCallback(() => {
     setMenuState(null);
   }, []);
 
-  const handleMenuDelete = useCallback(
-    (e: MouseEvent<HTMLDivElement>) => {
-      e.stopPropagation();
-      const targetId = menuState?.sessionId;
-      setMenuState(null);
-      if (targetId) {
-        onDeleteSession(targetId, projectId);
-      }
-    },
-    [menuState, onDeleteSession, projectId],
-  );
+  const menuItems = useMemo<SidebarContextMenuItem[]>(() => {
+    if (!menuState) return [];
+    const targetId = menuState.sessionId;
+    return [
+      {
+        id: "delete",
+        label: t("sidebar.actions.delete"),
+        icon: <TrashIcon size={13} aria-hidden="true" />,
+        danger: true,
+        onSelect: () => onDeleteSession(targetId, projectId),
+      },
+    ];
+  }, [menuState, onDeleteSession, projectId, t]);
 
   const toggleStyle = useMemo(
     () => (paddingLeft ? { paddingLeft } : undefined),
     [paddingLeft],
   );
-
-  const nowMs = useSharedMinuteNow();
 
   if (sessions.length === 0) {
     return emptyMessage ? (
@@ -330,16 +350,13 @@ export const SessionList = memo(function SessionList({
           session={session}
           projectId={projectId}
           isActive={activeSessionId === session.id}
-          isProcessing={Boolean(processingBySession[session.id])}
-          unreadCount={unreadBySession?.[session.id] ?? 0}
           isMenuOpen={menuState?.sessionId === session.id}
-          nowMs={nowMs}
           labels={labels}
           hasPinAction={hasPinAction}
           onSelect={onSelectSession}
-          onDelete={onDeleteSession}
           onTogglePin={onTogglePinSession}
           onOpenMenu={handleOpenMenu}
+          onCloseMenu={handleCloseMenu}
         />
       ))}
       {remainingCount > 0 && (
@@ -361,21 +378,13 @@ export const SessionList = memo(function SessionList({
         </div>
       )}
       {menuState && (
-        <>
-          <div className="context-menu-backdrop" onClick={handleCloseMenu} />
-          <div
-            className="context-menu"
-            style={{ left: menuState.x, top: menuState.y }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              className="context-menu-item context-menu-danger"
-              onClick={handleMenuDelete}
-            >
-              <TrashIcon size={13} /> {t("sidebar.actions.delete")}
-            </div>
-          </div>
-        </>
+        <SidebarContextMenu
+          key={menuState.sessionId}
+          anchor={menuState.anchor}
+          items={menuItems}
+          ariaLabel={labels.moreActions}
+          onClose={handleCloseMenu}
+        />
       )}
     </>
   );

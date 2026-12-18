@@ -20,8 +20,8 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("../../hooks/useAppDispatch", () => ({
   useAppSelector: (selector: (state: unknown) => unknown) => selector(mocks.state),
 }));
-vi.mock("../chat/AssistantMarkdownContent", () => ({
-  AssistantMarkdownContent: ({
+vi.mock("../chat/MarkdownContent", () => ({
+  MarkdownContent: ({
     content,
     className,
   }: {
@@ -150,23 +150,6 @@ function conversationView(): AgentConversationView {
           created_at: "2026-08-25T00:00:01Z",
         },
       ],
-    },
-    swarm: {
-      run: {
-        id: "swarm-1",
-        goal: "Fix the crash",
-        status: "running",
-        max_messages: 8,
-        messages_used: 2,
-        max_turns: 8,
-        turns_used: 2,
-        max_hops: 4,
-        hops_used: 2,
-        summary: "",
-        error: "",
-      },
-      participant_agent_ids: ["coder", "debugger"],
-      messages: [{ id: "reply-1" }],
     },
     channel: {
       id: "conversation-coder",
@@ -436,9 +419,11 @@ describe("AgentConversationChat contact experience", () => {
     await act(async () => {
       (container.querySelector('[title="Channel settings"]') as HTMLButtonElement).click();
     });
-    expect(container.textContent).toContain("Channel settings");
-    expect(container.textContent).toContain("Members");
-    expect(container.textContent).toContain("Artifacts");
+    const dialog = document.body.querySelector("dialog[open]");
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain("Channel settings");
+    expect(dialog?.textContent).toContain("Members");
+    expect(dialog?.textContent).toContain("Artifacts");
     expect(container.querySelector('[title="Configure Coder"]')).toBeNull();
     expect(onOpenAgentSettings).not.toHaveBeenCalled();
   });
@@ -763,8 +748,8 @@ describe("AgentConversationChat contact experience", () => {
       turn_id: string;
       event: unknown;
     }) => {
-      mocks.listeners.get("agent-conversation-event")?.({
-        payload: { conversation_id: "conversation-coder", ...payload },
+      mocks.listeners.get("agent-conversation-event-batch")?.({
+        payload: [{ conversation_id: "conversation-coder", ...payload }],
       });
     };
 
@@ -881,8 +866,8 @@ describe("AgentConversationChat contact experience", () => {
       root.render(<AgentConversationChat agent={coder} />);
     });
     await act(async () => {
-      mocks.listeners.get("agent-conversation-event")?.({
-        payload: {
+      mocks.listeners.get("agent-conversation-event-batch")?.({
+        payload: [{
           conversation_id: "conversation-coder",
           agent_id: "coder",
           turn_id: "turn-1",
@@ -893,7 +878,7 @@ describe("AgentConversationChat contact experience", () => {
               delta: { Thinking: "planning the script" },
             },
           },
-        },
+        }],
       });
     });
 
@@ -929,8 +914,8 @@ describe("AgentConversationChat contact experience", () => {
       (container.querySelector('[aria-label="Send message"]') as HTMLButtonElement).click();
     });
     await act(async () => {
-      mocks.listeners.get("agent-conversation-event")?.({
-        payload: {
+      mocks.listeners.get("agent-conversation-event-batch")?.({
+        payload: [{
           conversation_id: "conversation-coder",
           agent_id: "coder",
           turn_id: "turn-1",
@@ -941,7 +926,7 @@ describe("AgentConversationChat contact experience", () => {
               delta: { Thinking: "planning the script" },
             },
           },
-        },
+        }],
       });
     });
     expect(container.textContent).toContain("planning the script");
@@ -1009,8 +994,8 @@ describe("AgentConversationChat contact experience", () => {
 
     // Streaming in 1:1 direct chat shows inline working dot without avatar or repeated name.
     await act(async () => {
-      mocks.listeners.get("agent-conversation-event")?.({
-        payload: {
+      mocks.listeners.get("agent-conversation-event-batch")?.({
+        payload: [{
           conversation_id: "conversation-direct-coder",
           agent_id: "coder",
           turn_id: "turn-direct-live",
@@ -1021,7 +1006,7 @@ describe("AgentConversationChat contact experience", () => {
               delta: { Thinking: "checking logs" },
             },
           },
-        },
+        }],
       });
     });
     expect(container.querySelector(".agent-turn-avatar")).toBeNull();
@@ -1280,13 +1265,13 @@ describe("AgentConversationChat contact experience", () => {
 
     completed = true;
     await act(async () => {
-      mocks.listeners.get("agent-conversation-event")?.({
-        payload: {
+      mocks.listeners.get("agent-conversation-event-batch")?.({
+        payload: [{
           conversation_id: "conversation-coder",
           channel_id: "conversation-coder",
           run_id: "run-1",
           run_updated: true,
-        },
+        }],
       });
     });
 
@@ -1295,17 +1280,19 @@ describe("AgentConversationChat contact experience", () => {
 
   it("renders the shared Room Board bar when populated", async () => {
     mocks.invoke.mockImplementation((command: string) => {
-      if (command === "open_agent_conversation") return Promise.resolve(conversationView());
-      if (command === "get_channel_room_board") {
+      if (command === "open_agent_conversation") {
         return Promise.resolve({
-          goal: "Ship Grok-Bots channel",
-          status: "verifying",
-          decisions: ["Use native handoff_to tool"],
-          open_questions: [],
-          notes: [],
-          artifacts: ["core/src/channel/driver.rs"],
-          updated_by: "Coder",
-          updated_at: "2026-12-07T00:00:00Z",
+          ...conversationView(),
+          room_board: {
+            goal: "Ship Grok-Bots channel",
+            status: "verifying",
+            decisions: ["Use native handoff_to tool"],
+            open_questions: [],
+            notes: [],
+            artifacts: ["core/src/channel/driver.rs"],
+            updated_by: "Coder",
+            updated_at: "2026-12-07T00:00:00Z",
+          },
         });
       }
       return Promise.resolve(undefined);
@@ -1515,8 +1502,8 @@ describe("AgentConversationChat contact experience", () => {
     });
 
     await act(async () => {
-      mocks.listeners.get("agent-conversation-event")?.({
-        payload: {
+      mocks.listeners.get("agent-conversation-event-batch")?.({
+        payload: [{
           conversation_id: "conversation-coder",
           agent_id: "coder",
           turn_id: "turn-todo",
@@ -1530,7 +1517,7 @@ describe("AgentConversationChat contact experience", () => {
               is_error: false,
             },
           },
-        },
+        }],
       });
     });
 
@@ -1674,8 +1661,8 @@ describe("AgentConversationChat contact experience", () => {
 
     // Streaming a brand-new live turn must also never pull old receipts to the bottom.
     await act(async () => {
-      mocks.listeners.get("agent-conversation-event")?.({
-        payload: {
+      mocks.listeners.get("agent-conversation-event-batch")?.({
+        payload: [{
           conversation_id: "conv-debugger",
           agent_id: "debugger",
           turn_id: "turn-live-new",
@@ -1686,7 +1673,7 @@ describe("AgentConversationChat contact experience", () => {
               delta: { Text: "正在查看最新活动记录" },
             },
           },
-        },
+        }],
       });
     });
 

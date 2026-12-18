@@ -1,7 +1,6 @@
 import { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useSelector, useStore } from 'react-redux';
 import { useTranslation } from 'react-i18next';
-import MoreVerticalIcon from 'lucide-react/dist/esm/icons/more-vertical.mjs';
 import FileSearchIcon from 'lucide-react/dist/esm/icons/file-search.mjs';
 import SearchIcon from 'lucide-react/dist/esm/icons/search.mjs';
 import FoldVerticalIcon from 'lucide-react/dist/esm/icons/fold-vertical.mjs';
@@ -15,274 +14,26 @@ import { invoke } from '@tauri-apps/api/core';
 import { RootState } from '../../store';
 import { selectStructureRevision } from '../../features/chat/selectors';
 import type { ChatEntry } from '../../features/chat/types';
-
-const EMPTY_ENTRIES: ChatEntry[] = [];
 import {
   selectActiveSessionMeta,
   type ApplyBackReport,
   type WorkspaceDiffEntry,
 } from '../../features/project/projectSlice';
-import { basename, parseUnifiedDiff, parseEditSummary } from '../chat/turnHelpers';
-import { getFileIcon } from '../layout/FileTree';
+import { getFileIcon } from '../../utils/fileIcons';
+import { FileDiffViewer } from './FileDiffViewer';
+import { extractModifiedFiles } from './sessionFileActivity';
 
-interface FileDiffViewerProps {
-  filePath: string;
-  diffRows: any[];
-  fileContent?: string;
-  onFetchContent: (path: string) => void;
-}
+const EMPTY_ENTRIES: ChatEntry[] = [];
 
-const FileDiffViewer = memo(function FileDiffViewer({ filePath, diffRows, fileContent, onFetchContent }: FileDiffViewerProps) {
-  const [items, setItems] = useState<any[]>([]);
-
-  // Calculate gaps
-  const getDiffItems = useCallback((rows: any[], content?: string) => {
-    if (rows.length === 0) return [];
-    
-    const res: any[] = [];
-    let firstNewLine = 1;
-    
-    for (const r of rows) {
-      if (r.newLineNo !== null) { firstNewLine = r.newLineNo; }
-      if (r.oldLineNo !== null || r.newLineNo !== null) break;
-    }
-    
-    if (firstNewLine > 1) {
-      res.push({
-        type: 'gap',
-        gapSize: firstNewLine - 1,
-        gapStartOld: 1,
-        gapStartNew: 1,
-      });
-    }
-    
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      const newLine = row.newLineNo;
-      
-      if (i > 0) {
-        let prevNewLine = 0;
-        let prevOldLine = 0;
-        for (let j = i - 1; j >= 0; j--) {
-          if (rows[j].newLineNo !== null && prevNewLine === 0) {
-            prevNewLine = rows[j].newLineNo;
-          }
-          if (rows[j].oldLineNo !== null && prevOldLine === 0) {
-            prevOldLine = rows[j].oldLineNo;
-          }
-          if (prevNewLine !== 0 && prevOldLine !== 0) break;
-        }
-        
-        if (newLine !== null && prevNewLine !== 0 && newLine > prevNewLine + 1) {
-          const gapSize = newLine - prevNewLine - 1;
-          res.push({
-            type: 'gap',
-            gapSize,
-            gapStartOld: prevOldLine + 1,
-            gapStartNew: prevNewLine + 1,
-          });
-        }
-      }
-      
-      res.push(row);
-    }
-    
-    if (content) {
-      const totalLines = content.split('\n').length;
-      let finalNewLine = 0;
-      let finalOldLine = 0;
-      for (let j = rows.length - 1; j >= 0; j--) {
-        if (rows[j].newLineNo !== null && finalNewLine === 0) {
-          finalNewLine = rows[j].newLineNo;
-        }
-        if (rows[j].oldLineNo !== null && finalOldLine === 0) {
-          finalOldLine = rows[j].oldLineNo;
-        }
-        if (finalNewLine !== 0 && finalOldLine !== 0) break;
-      }
-      
-      if (finalNewLine !== 0 && totalLines > finalNewLine) {
-        res.push({
-          type: 'gap',
-          gapSize: totalLines - finalNewLine,
-          gapStartOld: finalOldLine + 1,
-          gapStartNew: finalNewLine + 1,
-        });
-      }
-    }
-    
-    return res;
-  }, []);
-
-  useEffect(() => {
-    let activeRows = diffRows;
-    if (diffRows.length === 0 && fileContent) {
-      const lines = fileContent.split('\n');
-      activeRows = lines.map((line, idx) => ({
-        oldLineNo: null,
-        newLineNo: idx + 1,
-        oldText: '',
-        newText: line,
-        type: 'add'
-      }));
-    }
-    setItems(getDiffItems(activeRows, fileContent));
-  }, [diffRows, fileContent, getDiffItems]);
-
-  useEffect(() => {
-    if (!fileContent) {
-      onFetchContent(filePath);
-    }
-  }, [fileContent, filePath, onFetchContent]);
-
-  const expandGap = (gapIndex: number, direction: 'top' | 'bottom' | 'all') => {
-    if (!fileContent) return;
-    const fileLines = fileContent.split('\n');
-    
-    setItems(prev => {
-      const next = [...prev];
-      const gap = next[gapIndex];
-      if (gap.type !== 'gap') return prev;
-      
-      const { gapSize, gapStartOld, gapStartNew } = gap;
-      
-      let linesToExpand = gapSize;
-      let startOffset = 0;
-      
-      if (direction === 'top') {
-        linesToExpand = Math.min(10, gapSize);
-        startOffset = gapSize - linesToExpand;
-      } else if (direction === 'bottom') {
-        linesToExpand = Math.min(10, gapSize);
-        startOffset = 0;
-      }
-      
-      const expandedRows = [];
-      for (let i = 0; i < linesToExpand; i++) {
-        const currentOffset = startOffset + i;
-        const newNo = gapStartNew + currentOffset;
-        const oldNo = gapStartOld + currentOffset;
-        
-        const lineText = fileLines[newNo - 1] || '';
-        expandedRows.push({
-          oldLineNo: oldNo,
-          newLineNo: newNo,
-          oldText: lineText,
-          newText: lineText,
-          type: 'context'
-        });
-      }
-      
-      const newItems = [];
-      
-      if (direction === 'top' && startOffset > 0) {
-        newItems.push({
-          type: 'gap',
-          gapSize: startOffset,
-          gapStartOld,
-          gapStartNew
-        });
-      }
-      
-      newItems.push(...expandedRows);
-      
-      if (direction === 'bottom' && gapSize > linesToExpand) {
-        newItems.push({
-          type: 'gap',
-          gapSize: gapSize - linesToExpand,
-          gapStartOld: gapStartOld + linesToExpand,
-          gapStartNew: gapStartNew + linesToExpand
-        });
-      }
-      
-      next.splice(gapIndex, 1, ...newItems);
-      return next;
-    });
-  };
-
-  return (
-    <div className="unified-diff-table">
-      {items.map((row, idx) => {
-        if (row.type === 'gap') {
-          return (
-            <div key={`gap-${idx}`} className="unified-diff-row diff-gap" style={{ display: 'grid', gridTemplateColumns: '7em 1fr', height: '36px', borderTop: '1px solid var(--border-color)', borderBottom: '1px solid var(--border-color)', backgroundColor: 'var(--bg-2, #f3f4f6)' }}>
-              <div style={{ display: 'flex', borderRight: '1px solid var(--border-color)', justifyContent: 'space-around', alignItems: 'center', padding: '0 4px' }}>
-                <button 
-                  onClick={() => expandGap(idx, 'bottom')}
-                  style={{
-                    fontSize: '9px',
-                    padding: '2px 4px',
-                    borderRadius: '3px',
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--bg-1, #ffffff)',
-                    color: 'var(--text-muted)',
-                    cursor: 'pointer',
-                    lineHeight: 1,
-                    fontWeight: 600
-                  }}
-                  title="Expand 10 lines down"
-                >
-                  +10
-                </button>
-                <button 
-                  onClick={() => expandGap(idx, 'top')}
-                  style={{
-                    fontSize: '9px',
-                    padding: '2px 4px',
-                    borderRadius: '3px',
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--bg-1, #ffffff)',
-                    color: 'var(--text-muted)',
-                    cursor: 'pointer',
-                    lineHeight: 1,
-                    fontWeight: 600
-                  }}
-                  title="Expand 10 lines up"
-                >
-                  +10
-                </button>
-              </div>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative', height: '100%' }}>
-                <div style={{ position: 'absolute', left: 0, right: 0, top: '50%', borderTop: '1px solid var(--border-color)', zIndex: 1 }} />
-                <button
-                  onClick={() => expandGap(idx, 'all')}
-                  style={{
-                    position: 'relative',
-                    zIndex: 2,
-                    fontSize: '11px',
-                    padding: '3px 10px',
-                    borderRadius: '12px',
-                    border: '1px solid var(--border-color)',
-                    background: 'var(--bg-1, #ffffff)',
-                    color: 'var(--text-muted)',
-                    cursor: 'pointer',
-                    fontWeight: 500,
-                  }}
-                >
-                  +{row.gapSize} more lines
-                </button>
-              </div>
-            </div>
-          );
-        }
-
-        return (
-          <div key={idx} className={`unified-diff-row diff-${row.type}`}>
-            <span className="unified-diff-lineno">{row.oldLineNo ?? ''}</span>
-            <span className="unified-diff-lineno">{row.newLineNo ?? ''}</span>
-            <span className="unified-diff-content">
-              {row.type === 'add' ? row.newText : row.oldText}
-            </span>
-          </div>
-        );
-      })}
-    </div>
-  );
-});
-
-export function ReviewTab() {
+export const ReviewTab = memo(function ReviewTab({
+  focusFileRequest = null,
+}: {
+  focusFileRequest?: { filePath: string; seq: number } | null;
+}) {
   const { t } = useTranslation();
-  const [expandedFiles, setExpandedFiles] = useState<Set<string>>(new Set());
+  const [expandedFiles, setExpandedFiles] = useState<Set<string>>(() => new Set());
+  const expandedFilesRef = useRef(expandedFiles);
+  expandedFilesRef.current = expandedFiles;
   const [fileContents, setFileContents] = useState<Record<string, string>>({});
   const [jumpOpen, setJumpOpen] = useState(false);
   const [jumpQuery, setJumpQuery] = useState('');
@@ -292,14 +43,18 @@ export function ReviewTab() {
   fileContentsRef.current = fileContents;
 
   const store = useStore<RootState>();
-  const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
   const activeSession = useSelector(selectActiveSessionMeta);
-  const projects = useSelector((state: RootState) => state.project.projects);
-  const activeProject = projects.find((p) => p.id === activeProjectId);
+  const activeProjectPath = useSelector((state: RootState) => {
+    const id = state.project.activeProjectId;
+    return id ? state.project.projects.find((p) => p.id === id)?.path : undefined;
+  });
   const structureRevision = useSelector(selectStructureRevision);
   const entries = useMemo(
-    () => (activeSessionId ? store.getState().chat.entries[activeSessionId] ?? EMPTY_ENTRIES : EMPTY_ENTRIES),
+    () =>
+      activeSessionId
+        ? store.getState().chat.entries[activeSessionId] ?? EMPTY_ENTRIES
+        : EMPTY_ENTRIES,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [store, activeSessionId, structureRevision],
   );
@@ -312,19 +67,24 @@ export function ReviewTab() {
   const [applyError, setApplyError] = useState<string | null>(null);
 
   const attemptedPathsRef = useRef<Set<string>>(new Set());
+  const lastResultByPathRef = useRef<Map<string, string>>(new Map());
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isolatedReqSeqRef = useRef(0);
 
   // Reset cached contents when switching sessions so relative paths resolve cleanly.
   useEffect(() => {
     attemptedPathsRef.current.clear();
+    lastResultByPathRef.current.clear();
     setFileContents({});
     setApplyStatus(null);
     setApplyError(null);
   }, [activeSessionId]);
 
   const refreshIsolatedChanges = useCallback(async () => {
+    const seq = ++isolatedReqSeqRef.current;
     if (!activeSessionId || !isIsolatedSession) {
       setIsolatedChanges([]);
+      setLoadingIsolated(false);
       return;
     }
     setLoadingIsolated(true);
@@ -332,17 +92,21 @@ export function ReviewTab() {
       const diffs = await invoke<WorkspaceDiffEntry[]>('get_session_workspace_changes', {
         sessionId: activeSessionId,
       });
+      if (isolatedReqSeqRef.current !== seq) return;
       setIsolatedChanges(Array.isArray(diffs) ? diffs : []);
     } catch {
+      if (isolatedReqSeqRef.current !== seq) return;
       setIsolatedChanges([]);
     } finally {
-      setLoadingIsolated(false);
+      if (isolatedReqSeqRef.current === seq) {
+        setLoadingIsolated(false);
+      }
     }
   }, [activeSessionId, isIsolatedSession]);
 
   useEffect(() => {
     void refreshIsolatedChanges();
-  }, [refreshIsolatedChanges, entries.length]);
+  }, [refreshIsolatedChanges, structureRevision]);
 
   const handleApplyBack = useCallback(async () => {
     if (!activeSessionId || applyingBack) return;
@@ -362,20 +126,23 @@ export function ReviewTab() {
     }
   }, [activeSessionId, applyingBack, refreshIsolatedChanges]);
 
-  const fetchFileContent = useCallback(async (path: string) => {
-    if (fileContentsRef.current[path] !== undefined || attemptedPathsRef.current.has(path)) {
-      return;
-    }
-    attemptedPathsRef.current.add(path);
-    try {
-      const content = activeSessionId
-        ? await invoke<string>('read_session_file', { sessionId: activeSessionId, path })
-        : await invoke<string>('read_file', { path });
-      setFileContents(prev => ({ ...prev, [path]: content }));
-    } catch (err) {
-      console.error("Failed to read file for diff context:", err);
-    }
-  }, [activeSessionId]);
+  const fetchFileContent = useCallback(
+    async (path: string) => {
+      if (fileContentsRef.current[path] !== undefined || attemptedPathsRef.current.has(path)) {
+        return;
+      }
+      attemptedPathsRef.current.add(path);
+      try {
+        const content = activeSessionId
+          ? await invoke<string>('read_session_file', { sessionId: activeSessionId, path })
+          : await invoke<string>('read_file', { path });
+        setFileContents((prev) => ({ ...prev, [path]: content }));
+      } catch (err) {
+        console.error('Failed to read file for diff context:', err);
+      }
+    },
+    [activeSessionId],
+  );
 
   useEffect(() => {
     return () => {
@@ -383,49 +150,49 @@ export function ReviewTab() {
     };
   }, []);
 
-  const toggleFileExpanded = useCallback((path: string) => {
-    setExpandedFiles(prev => {
-      const next = new Set(prev);
-      if (next.has(path)) {
-        next.delete(path);
-      } else {
-        next.add(path);
-        if (!fileContentsRef.current[path]) {
-          void fetchFileContent(path);
-        }
+  const toggleFileExpanded = useCallback(
+    (path: string) => {
+      const willExpand = !expandedFilesRef.current.has(path);
+      setExpandedFiles((prev) => {
+        const next = new Set(prev);
+        if (next.has(path)) next.delete(path);
+        else next.add(path);
+        return next;
+      });
+      if (willExpand && fileContentsRef.current[path] === undefined) {
+        void fetchFileContent(path);
       }
-      return next;
-    });
-  }, [fetchFileContent]);
+    },
+    [fetchFileContent],
+  );
 
-  const expandFileAndScroll = useCallback((filePath: string) => {
-    setExpandedFiles(prev => {
-      const next = new Set(prev);
-      next.add(filePath);
-      return next;
-    });
-    if (!fileContentsRef.current[filePath]) {
-      void fetchFileContent(filePath);
-    }
-    if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
-    scrollTimerRef.current = setTimeout(() => {
-      const element = document.getElementById(`review-file-${filePath}`);
-      if (element) {
-        element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const expandFileAndScroll = useCallback(
+    (filePath: string) => {
+      setExpandedFiles((prev) => {
+        if (prev.has(filePath)) return prev;
+        const next = new Set(prev);
+        next.add(filePath);
+        return next;
+      });
+      if (fileContentsRef.current[filePath] === undefined) {
+        void fetchFileContent(filePath);
       }
-    }, 150);
-  }, [fetchFileContent]);
+      if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
+      scrollTimerRef.current = setTimeout(() => {
+        const element = document.getElementById(`review-file-${filePath}`);
+        if (element) {
+          element.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }, 150);
+    },
+    [fetchFileContent],
+  );
 
   useEffect(() => {
-    const handleOpen = (e: Event) => {
-      const customEvent = e as CustomEvent;
-      if (customEvent.detail?.filePath) {
-        expandFileAndScroll(customEvent.detail.filePath);
-      }
-    };
-    window.addEventListener('open-right-sidebar', handleOpen);
-    return () => window.removeEventListener('open-right-sidebar', handleOpen);
-  }, [expandFileAndScroll]);
+    if (focusFileRequest?.filePath) {
+      expandFileAndScroll(focusFileRequest.filePath);
+    }
+  }, [focusFileRequest, expandFileAndScroll]);
 
   useEffect(() => {
     if (!jumpOpen) return;
@@ -438,6 +205,8 @@ export function ReviewTab() {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         setJumpOpen(false);
         setJumpQuery('');
       }
@@ -450,80 +219,35 @@ export function ReviewTab() {
     };
   }, [jumpOpen]);
 
-  // Extract modified files from the current session's chat entries
-  const modifiedFiles = useMemo(() => {
-    const files = new Map<string, { result: string; timestamp: number; args?: any }>();
-    const getParsedArgs = (rawArgs: any) => {
-      if (typeof rawArgs === 'string') {
-        try {
-          return JSON.parse(rawArgs);
-        } catch {
-          return {};
-        }
-      }
-      return rawArgs || {};
-    };
-    
-    for (const entry of entries) {
-      if (entry.type !== 'turn' || !entry.blocks) continue;
-      
-      for (const block of entry.blocks) {
-        if (block.type === 'tool' && !block.is_error && block.result) {
-          const name = block.name;
-          if (
-            name === 'edit_file' || 
-            name === 'replace_file_content' || 
-            name === 'multi_replace_file_content' || 
-            name === 'write_to_file' ||
-            name === 'edit' ||
-            name === 'write_file'
-          ) {
-            const args = getParsedArgs(block.args);
-            const path = args?.file_path || args?.TargetFile || args?.path;
-            if (path) {
-              files.set(path, { result: block.result, timestamp: entry.endTime || 0, args });
-            }
-          }
-        }
-      }
-    }
-    
-    return Array.from(files.entries()).map(([path, data]) => {
-      let diffRows: any[] = [];
-      const diffStart = data.result.indexOf('--- ');
-      if (diffStart !== -1) {
-        diffRows = parseUnifiedDiff(data.result.slice(diffStart));
-      } else {
-        diffRows = parseUnifiedDiff(data.result);
-      }
-      
-      let additions = diffRows.filter(r => r.type === 'add').length;
-      let deletions = diffRows.filter(r => r.type === 'del').length;
-      
-      if (additions === 0 && deletions === 0) {
-        const summary = parseEditSummary(data.result);
-        if (summary) {
-          additions = summary.additions;
-          deletions = summary.deletions;
-        } else if (data.args?.content) {
-          additions = data.args.content.split('\n').length;
-          deletions = 0;
-        } else if (data.result.includes("Successfully wrote")) {
-          additions = 1;
-          deletions = 0;
-        }
-      }
+  const modifiedFiles = useMemo(() => extractModifiedFiles(entries), [entries]);
 
-      return {
-        path,
-        name: basename(path),
-        result: data.result,
-        additions,
-        deletions,
-        diffRows
-      };
+  // Invalidate cached full-file text whenever a file receives a newer edit so
+  // expanded context gaps always reflect the latest file lines on disk.
+  useEffect(() => {
+    const stalePaths: string[] = [];
+    for (const file of modifiedFiles) {
+      const prev = lastResultByPathRef.current.get(file.path);
+      if (prev !== undefined && prev !== file.result) {
+        stalePaths.push(file.path);
+      }
+      lastResultByPathRef.current.set(file.path, file.result);
+    }
+    if (stalePaths.length === 0) return;
+    for (const p of stalePaths) {
+      attemptedPathsRef.current.delete(p);
+    }
+    setFileContents((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const p of stalePaths) {
+        if (p in next) {
+          delete next[p];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
     });
-  }, [entries]);
+  }, [modifiedFiles]);
 
   const filteredJumpFiles = useMemo(() => {
     const q = jumpQuery.trim().toLowerCase();
@@ -540,8 +264,8 @@ export function ReviewTab() {
     const paths = modifiedFiles.map((f) => f.path);
     setExpandedFiles(new Set(paths));
     for (const path of paths) {
-      if (!fileContentsRef.current[path]) {
-        fetchFileContent(path);
+      if (fileContentsRef.current[path] === undefined) {
+        void fetchFileContent(path);
       }
     }
   };
@@ -557,17 +281,17 @@ export function ReviewTab() {
   };
 
   const getPathHint = (path: string) => {
-    if (!activeProject?.path) return '';
+    if (!activeProjectPath) return '';
     const normalizedPath = path.replace(/\\/g, '/');
-    const normalizedRoot = activeProject.path.replace(/\\/g, '/');
-    
+    const normalizedRoot = activeProjectPath.replace(/\\/g, '/');
+
     if (normalizedPath.startsWith(normalizedRoot)) {
       const rel = normalizedPath.slice(normalizedRoot.length).replace(/^\//, '');
       const parts = rel.split('/');
-      parts.pop(); // remove file name
+      parts.pop();
       return parts.join('/');
     }
-    
+
     const parts = normalizedPath.split('/');
     parts.pop();
     const parent = parts.pop();
@@ -579,9 +303,6 @@ export function ReviewTab() {
       <div className="review-header">
         <span className="review-title">{t('chat.review.title')}</span>
         <div className="review-actions" ref={jumpWrapRef}>
-          <button type="button" className="icon-btn">
-            <MoreVerticalIcon size={14} />
-          </button>
           <button
             type="button"
             className={`icon-btn ${jumpOpen ? 'active' : ''}`}
@@ -637,9 +358,7 @@ export function ReviewTab() {
                         onClick={() => handleJumpSelect(file.path)}
                       >
                         <span className="review-jump-item-name">{file.name}</span>
-                        {pathHint && (
-                          <span className="review-jump-item-path">{pathHint}</span>
-                        )}
+                        {pathHint && <span className="review-jump-item-path">{pathHint}</span>}
                       </button>
                     );
                   })
@@ -649,7 +368,7 @@ export function ReviewTab() {
           )}
         </div>
       </div>
-      
+
       <div className="review-body" style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
         {isIsolatedSession && (
           <div className="isolated-review-banner">
@@ -712,15 +431,15 @@ export function ReviewTab() {
             {modifiedFiles.map((file) => {
               const isExpanded = expandedFiles.has(file.path);
               const pathHint = getPathHint(file.path);
-              
+
               return (
-                <div 
-                  key={file.path} 
+                <div
+                  key={file.path}
                   id={`review-file-${file.path}`}
-                  className="review-file-item" 
+                  className="review-file-item"
                   style={{ borderBottom: '1px solid var(--border-color)' }}
                 >
-                  <div 
+                  <div
                     className={`review-file-header ${isExpanded ? 'active' : ''}`}
                     onClick={() => toggleFileExpanded(file.path)}
                     style={{
@@ -730,10 +449,13 @@ export function ReviewTab() {
                       cursor: 'pointer',
                       userSelect: 'none',
                       transition: 'background-color 0.15s',
-                      backgroundColor: isExpanded ? 'var(--bg-1, #ffffff)' : 'transparent'
+                      backgroundColor: isExpanded ? 'var(--bg-1, #ffffff)' : 'transparent',
                     }}
                     onMouseEnter={(e) => {
-                      if (!isExpanded) e.currentTarget.style.backgroundColor = 'var(--overlay-0_04, rgba(0,0,0,0.02))';
+                      if (!isExpanded) {
+                        e.currentTarget.style.backgroundColor =
+                          'var(--overlay-0_04, rgba(0,0,0,0.02))';
+                      }
                     }}
                     onMouseLeave={(e) => {
                       if (!isExpanded) e.currentTarget.style.backgroundColor = 'transparent';
@@ -746,25 +468,38 @@ export function ReviewTab() {
                       {file.name}
                     </span>
                     {pathHint && (
-                      <span className="path-hint" style={{ fontSize: '11px', color: 'var(--text-muted)', marginLeft: '6px', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <span
+                        className="path-hint"
+                        style={{
+                          fontSize: '11px',
+                          color: 'var(--text-muted)',
+                          marginLeft: '6px',
+                          flex: 1,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {pathHint}
                       </span>
                     )}
                     {!pathHint && <div style={{ flex: 1 }} />}
-                    
+
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginRight: '12px', fontSize: '12px', fontWeight: 600 }}>
                       {file.additions > 0 && <span style={{ color: 'var(--success)' }}>+{file.additions}</span>}
                       {file.deletions > 0 && <span style={{ color: 'var(--danger)' }}>-{file.deletions}</span>}
-                      {file.additions === 0 && file.deletions === 0 && <span style={{ color: 'var(--text-muted)' }}>0</span>}
+                      {file.additions === 0 && file.deletions === 0 && (
+                        <span style={{ color: 'var(--text-muted)' }}>0</span>
+                      )}
                     </div>
-                    
+
                     <span style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center' }}>
                       {isExpanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
                     </span>
                   </div>
-                  
+
                   {isExpanded && (
-                    <FileDiffViewer 
+                    <FileDiffViewer
                       filePath={file.path}
                       diffRows={file.diffRows}
                       fileContent={fileContents[file.path]}
@@ -779,4 +514,4 @@ export function ReviewTab() {
       </div>
     </div>
   );
-}
+});

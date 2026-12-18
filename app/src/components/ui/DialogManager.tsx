@@ -1,4 +1,5 @@
-import { memo, useState, useCallback, useEffect, useRef } from 'react';
+import { memo, useState, useCallback, useEffect, useId, useRef } from 'react';
+import { ModalDialog } from './ModalDialog';
 
 export interface ConfirmDialogState {
   title: string;
@@ -35,6 +36,7 @@ export const DialogManager = memo(function DialogManager({
   state: DialogState;
   onClose: () => void;
 }) {
+  const titleId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [inputValue, setInputValue] = useState('');
@@ -74,14 +76,16 @@ export const DialogManager = memo(function DialogManager({
   }, [state, onClose]);
 
   useEffect(() => {
-    if (!state) return;
+    if (!state || !('defaultValue' in state)) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleCancel();
-      if (e.key === 'Enter' && 'defaultValue' in state) handleConfirm();
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        handleConfirm();
+      }
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [state, handleCancel, handleConfirm]);
+  }, [state, handleConfirm]);
 
   if (!state) return null;
 
@@ -90,35 +94,48 @@ export const DialogManager = memo(function DialogManager({
   const cancelLabel = state.cancelLabel ?? 'Cancel';
 
   return (
-    <div className="dialog-overlay" onClick={handleCancel}>
-      <div className="dialog-content" onClick={(e) => e.stopPropagation()}>
-        <h3 className="dialog-title">{state.title}</h3>
-        <p className="dialog-message">{state.message}</p>
-        {isPrompt && (
-          <input
-            ref={inputRef}
-            className="dialog-input"
-            value={inputValue}
-            onChange={(e) => setInputValue(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') handleConfirm();
-              if (e.key === 'Escape') handleCancel();
-            }}
-          />
-        )}
-        <div className="dialog-actions">
-          <button className="btn-cancel" onClick={handleCancel}>
-            {cancelLabel}
-          </button>
-          <button
-            className={`btn-confirm ${state.danger ? 'btn-deny' : 'btn-allow'}`}
-            onClick={handleConfirm}
-          >
-            {confirmLabel}
-          </button>
-        </div>
+    <ModalDialog
+      open={true}
+      onClose={handleCancel}
+      variant="dialog"
+      ariaLabelledBy={titleId}
+      className="dialog-content"
+    >
+      <h3 id={titleId} className="dialog-title">{state.title}</h3>
+      <p className="dialog-message">{state.message}</p>
+      {isPrompt && (
+        <input
+          ref={inputRef}
+          className="dialog-input"
+          value={inputValue}
+          onChange={(e) => setInputValue(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              e.stopPropagation();
+              handleConfirm();
+            }
+          }}
+        />
+      )}
+      <div className="dialog-actions">
+        <button
+          type="button"
+          className="btn-cancel"
+          onClick={handleCancel}
+          autoFocus={!isPrompt && Boolean(state.danger)}
+        >
+          {cancelLabel}
+        </button>
+        <button
+          type="button"
+          className={`btn-confirm ${state.danger ? 'btn-deny' : 'btn-allow'}`}
+          onClick={handleConfirm}
+        >
+          {confirmLabel}
+        </button>
       </div>
-    </div>
+    </ModalDialog>
   );
 });
 
@@ -153,7 +170,9 @@ export function useConfirmDialog() {
     });
   }, []);
 
-  const dialogElement = <DialogManager state={dialogState} onClose={() => setDialogState(null)} />;
+  const handleClose = useCallback(() => setDialogState(null), []);
+
+  const dialogElement = <DialogManager state={dialogState} onClose={handleClose} />;
 
   return { confirm, prompt, dialogElement };
 }

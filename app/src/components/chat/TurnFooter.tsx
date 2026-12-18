@@ -3,6 +3,9 @@ import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
 import { useTranslation } from 'react-i18next';
 import type { ChatEntry, TurnBlock } from '../../features/chat/chatSlice';
+import { useAppDispatch } from '../../hooks/useAppDispatch';
+import { useCopyFeedback } from '../../hooks/useCopyFeedback';
+import { openRightSidebar } from '../../features/ui/uiSlice';
 import { progressiveToolVerbKey } from './turnHelpers';
 import { formatModelDisplay } from '../../utils/formatModel';
 import { formatTokenSpeed } from '../../hooks/useTokenCount';
@@ -37,7 +40,8 @@ const TurnFooter = memo(function TurnFooter({
   showProcessingIndicator?: boolean;
 }) {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
+  const dispatch = useAppDispatch();
+  const { copied, copy } = useCopyFeedback(1500);
   // PERF-7: Skip expensive text concatenation while streaming (no endTime).
   // The footer renders null during streaming anyway, so the computation is wasted.
   const isStreaming = !entry.endTime;
@@ -55,20 +59,12 @@ const TurnFooter = memo(function TurnFooter({
   }, [sources]);
 
   const openSourcesOverview = useCallback(() => {
-    window.dispatchEvent(
-      new CustomEvent('open-right-sidebar', {
-        detail: { tab: 'overview', section: 'web' },
-      }),
-    );
-  }, []);
+    dispatch(openRightSidebar({ tab: 'overview', section: 'web' }));
+  }, [dispatch]);
 
   const openMapsOverview = useCallback(() => {
-    window.dispatchEvent(
-      new CustomEvent('open-right-sidebar', {
-        detail: { tab: 'overview', section: 'maps' },
-      }),
-    );
-  }, []);
+    dispatch(openRightSidebar({ tab: 'overview', section: 'maps' }));
+  }, [dispatch]);
   const rawOutput = useMemo(() => {
     if (isStreaming || !entry.blocks) return '';
     return entry.blocks
@@ -83,21 +79,10 @@ const TurnFooter = memo(function TurnFooter({
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }, [entry.endTime]);
 
-  const handleCopy = useCallback(async () => {
+  const handleCopy = () => {
     if (!rawOutput) return;
-    try {
-      await navigator.clipboard.writeText(rawOutput);
-      setCopied(true);
-    } catch {
-      // ignore
-    }
-  }, [rawOutput]);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(timer);
-  }, [copied]);
+    void copy(rawOutput);
+  };
 
   const isProcessing = !entry.endTime;
 
@@ -115,11 +100,13 @@ const TurnFooter = memo(function TurnFooter({
   }, [entry.blocks, isProcessing]);
 
   const lastActivityRef = useRef(Date.now());
-  const [idleMs, setIdleMs] = useState(0);
+  // Discrete waiting stage: -1 while active (<4s idle), or 0..WAITING_KEYS.length-1
+  // rotating every 8s — avoids 1Hz re-renders during long model pauses.
+  const [waitingStage, setWaitingStage] = useState(-1);
 
   useEffect(() => {
     if (!isProcessing) {
-      setIdleMs(0);
+      setWaitingStage(-1);
       return;
     }
     if (hasStreamActivity) {
@@ -129,15 +116,19 @@ const TurnFooter = memo(function TurnFooter({
 
   useEffect(() => {
     if (!isProcessing || !hasStreamActivity) {
-      setIdleMs(0);
+      setWaitingStage(-1);
       return;
     }
     const id = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       const liveTs = liveStreamStore.getLastActivityAt(sessionId) ?? 0;
       const latest = Math.max(lastActivityRef.current, liveTs);
       const nextIdle = Math.max(0, Date.now() - latest);
-      // Only trigger a re-render when crossing into or rotating inside the idle window.
-      setIdleMs((prev) => (nextIdle < MODEL_IDLE_MS && prev < MODEL_IDLE_MS ? prev : nextIdle));
+      const nextStage =
+        nextIdle < MODEL_IDLE_MS
+          ? -1
+          : Math.floor((nextIdle - MODEL_IDLE_MS) / WAITING_ROTATE_MS) % WAITING_KEYS.length;
+      setWaitingStage((prev) => (prev === nextStage ? prev : nextStage));
     }, 1000);
     return () => window.clearInterval(id);
   }, [isProcessing, hasStreamActivity, sessionId]);
@@ -177,15 +168,14 @@ const TurnFooter = memo(function TurnFooter({
 
     // Model still streaming (or mid-stream silence before tool_call).
     if (hasStreamActivity) {
-      if (idleMs >= MODEL_IDLE_MS) {
-        const idx = Math.floor((idleMs - MODEL_IDLE_MS) / WAITING_ROTATE_MS) % WAITING_KEYS.length;
-        return t(WAITING_KEYS[idx]);
+      if (waitingStage >= 0) {
+        return t(WAITING_KEYS[waitingStage]);
       }
       return t('chat.footer.modelThinking');
     }
 
     return t('chat.footer.working');
-  }, [entry.blocks, isProcessing, hasStreamActivity, idleMs, t]);
+  }, [entry.blocks, isProcessing, hasStreamActivity, waitingStage, t]);
 
   const modelDisplay = useMemo(
     () => formatModelDisplay(model),

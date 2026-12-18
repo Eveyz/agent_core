@@ -1,3 +1,5 @@
+import { escapeHtml } from '../../utils/escapeHtml';
+
 type KatexModule = typeof import('katex').default;
 
 let katexModule: KatexModule | null = null;
@@ -56,14 +58,6 @@ const INLINE_CODE_RE = /`+[^`]+`+/g;
 export interface MathExtraction {
   text: string;
   htmls: string[];
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 /** Shield fenced then inline code so `$` inside them is left alone. */

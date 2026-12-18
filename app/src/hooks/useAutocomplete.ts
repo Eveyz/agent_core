@@ -95,10 +95,14 @@ export function useAutocomplete(
   const workflowsCacheRef = useRef<{ scopeKey: string; items: WorkflowLibraryEntry[] } | null>(null);
   const fetchSeqRef = useRef(0);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inputRef = useRef(input);
+  inputRef.current = input;
 
   useEffect(() => {
     return () => {
       if (searchDebounceRef.current !== null) clearTimeout(searchDebounceRef.current);
+      if (cursorTimerRef.current !== null) clearTimeout(cursorTimerRef.current);
     };
   }, []);
 
@@ -229,17 +233,18 @@ export function useAutocomplete(
   }, [skills]);
 
   const closeAutocomplete = useCallback(() => {
-    setShowAutocomplete(false);
-    setAutocompleteItems([]);
-    setTriggerInfo(null);
+    setShowAutocomplete((prev) => (prev ? false : prev));
+    setAutocompleteItems((prev) => (prev.length === 0 ? prev : []));
+    setTriggerInfo((prev) => (prev === null ? prev : null));
     refreshedForAtSessionRef.current = false;
   }, []);
 
   const insertAutocompleteItem = useCallback(
     (item: AutocompleteItem) => {
       if (!triggerInfo || !textareaRef.current) return;
-      const before = input.slice(0, triggerInfo.start);
-      const after = input.slice(triggerInfo.end);
+      const cur = inputRef.current;
+      const before = cur.slice(0, triggerInfo.start);
+      const after = cur.slice(triggerInfo.end);
       let insertValue = item.value;
       if (triggerInfo.type === '@') {
         if (item.icon === 'agent' && item.agentId) {
@@ -269,13 +274,15 @@ export function useAutocomplete(
       const newValue = before + insertValue + after;
       setInput(newValue);
       closeAutocomplete();
-      setTimeout(() => {
+      if (cursorTimerRef.current !== null) clearTimeout(cursorTimerRef.current);
+      cursorTimerRef.current = setTimeout(() => {
+        cursorTimerRef.current = null;
         const pos = before.length + insertValue.length;
         textareaRef.current?.setSelectionRange(pos, pos);
         textareaRef.current?.focus();
       }, 0);
     },
-    [input, triggerInfo, closeAutocomplete, setInput, textareaRef, onAgentMention, onWorkflowMention]
+    [triggerInfo, closeAutocomplete, setInput, textareaRef, onAgentMention, onWorkflowMention]
   );
 
   const handleAutocompleteKeydown = useCallback(
@@ -312,16 +319,19 @@ export function useAutocomplete(
       const el = textareaRef.current;
       if (!el) return false;
       const cursorPos = el.selectionStart;
+      const cur = inputRef.current;
 
       if (e.key === 'Backspace' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
-        const boundaries = findMentionBoundaries(input, cursorPos);
+        const boundaries = findMentionBoundaries(cur, cursorPos);
         if (boundaries) {
           e.preventDefault();
           const [start, end] = boundaries;
-          const newValue = input.slice(0, start) + input.slice(end);
+          const newValue = cur.slice(0, start) + cur.slice(end);
           setInput(newValue);
           closeAutocomplete();
-          setTimeout(() => {
+          if (cursorTimerRef.current !== null) clearTimeout(cursorTimerRef.current);
+          cursorTimerRef.current = setTimeout(() => {
+            cursorTimerRef.current = null;
             el.setSelectionRange(start, start);
             el.focus();
           }, 0);
@@ -330,14 +340,16 @@ export function useAutocomplete(
       }
 
       if (e.key === 'Delete' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
-        const boundaries = findMentionBoundaries(input, cursorPos + 1);
+        const boundaries = findMentionBoundaries(cur, cursorPos + 1);
         if (boundaries && boundaries[0] === cursorPos) {
           e.preventDefault();
           const [start, end] = boundaries;
-          const newValue = input.slice(0, start) + input.slice(end);
+          const newValue = cur.slice(0, start) + cur.slice(end);
           setInput(newValue);
           closeAutocomplete();
-          setTimeout(() => {
+          if (cursorTimerRef.current !== null) clearTimeout(cursorTimerRef.current);
+          cursorTimerRef.current = setTimeout(() => {
+            cursorTimerRef.current = null;
             el.setSelectionRange(start, start);
             el.focus();
           }, 0);
@@ -347,7 +359,7 @@ export function useAutocomplete(
 
       return false;
     },
-    [input, setInput, textareaRef]
+    [setInput, textareaRef, closeAutocomplete]
   );
 
   const handleChange = useCallback(
@@ -394,24 +406,6 @@ export function useAutocomplete(
 
   const highlightedTokens = useMemo(() => parseMentions(input), [input]);
 
-  const highlightedHTML = useMemo(() => {
-    return highlightedTokens
-      .map((t) => {
-        if (t.type === 'mention') {
-          const escaped = t.value
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;');
-          return `<span class="mention-token">${escaped}</span>`;
-        }
-        return t.value
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
-      })
-      .join('');
-  }, [highlightedTokens]);
-
   return {
     showAutocomplete,
     autocompleteItems,
@@ -422,7 +416,6 @@ export function useAutocomplete(
     handleAutocompleteKeydown,
     handleMentionBackspace,
     handleChange,
-    highlightedHTML,
     highlightedTokens,
   };
 }

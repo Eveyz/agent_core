@@ -1,18 +1,24 @@
-import { useEffect } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import XIcon from 'lucide-react/dist/esm/icons/x.mjs';
 
-export function ImageLightbox({
+export const ImageLightbox = memo(function ImageLightbox({
   src,
   onClose,
 }: {
   src: string | null;
   onClose: () => void;
 }) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!src) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+      }
     };
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -21,7 +27,7 @@ export function ImageLightbox({
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKey);
     };
-  }, [src, onClose]);
+  }, [src]);
 
   if (!src) return null;
 
@@ -42,4 +48,4 @@ export function ImageLightbox({
     </div>,
     document.body,
   );
-}
+});

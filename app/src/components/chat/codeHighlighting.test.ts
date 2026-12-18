@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  getCachedHighlightedCode,
   getCodeHighlightCacheStats,
   highlightCode,
   highlightCodeCancellable,
+  isPlainLanguage,
   normalizeHighlightSource,
   resolveHighlightLanguage,
 } from './codeHighlighting';
@@ -13,8 +15,28 @@ describe('normalizeHighlightSource', () => {
     expect(normalizeHighlightSource('\n\n2\n')).toBe('2');
   });
 
+  it('normalizes CRLF line endings while preserving internal blank lines and leading spaces', () => {
+    expect(normalizeHighlightSource('\r\n  === A* ===\r\n\r\n  ...#..\r\n')).toBe(
+      '  === A* ===\n\n  ...#..',
+    );
+  });
+
   it('keeps internal blank lines', () => {
     expect(normalizeHighlightSource('a\n\nb\n')).toBe('a\n\nb');
+  });
+});
+
+describe('terminal & plain output handling', () => {
+  it('treats plaintext/output/terminal/log/ansi as plain terminal output', () => {
+    for (const lang of ['plaintext', 'text', 'txt', 'output', 'terminal', 'log', 'ansi', '']) {
+      expect(isPlainLanguage(lang)).toBe(true);
+    }
+    expect(isPlainLanguage('rust')).toBe(false);
+  });
+
+  it('strips raw ANSI escape codes in plain terminal blocks while preserving characters', () => {
+    const html = getCachedHighlightedCode('\u001b[32m=== A* ===\u001b[0m\n### .#.##.*', 'terminal');
+    expect(html).toBe('<pre><code>=== A* ===\n### .#.##.*</code></pre>');
   });
 });
 

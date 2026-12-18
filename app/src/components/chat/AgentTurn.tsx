@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, memo } from 'react';
 import { useSelector } from 'react-redux';
+import { useAppDispatch } from '../../hooks/useAppDispatch';
+import { openRightSidebar } from '../../features/ui/uiSlice';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
 import RefreshCwIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
@@ -10,7 +12,7 @@ import { CollapsiblePanel, handleDisclosureKeyDown } from './CollapsiblePanel';
 import type { ChatEntry, TurnBlock } from '../../features/chat/chatSlice';
 import type { RootState } from '../../store';
 import { formatTime } from '../../utils/format';
-import { AssistantMarkdownContent } from './AssistantMarkdownContent';
+import { MarkdownContent } from './MarkdownContent';
 import { buildLiveStreamKey, useLiveStreamText } from '../../features/chat/liveStreamStore';
 import ProcessingTimer from './ProcessingTimer';
 import TurnIterationUI from './TurnIterationUI';
@@ -21,7 +23,7 @@ import { extractWebSourcesFromBlocks } from './webSources';
 import { extractMapFeaturesFromBlocks } from './mapSources';
 import { isSubagentTool, groupBlocksIntoItems, basename, parseEditSummary, parseUnifiedDiff, isTrivialAssistantText } from './turnHelpers';
 import { stripContextStatus } from '../../utils/chatUtils';
-import { getFileIcon } from '../layout/FileTree';
+import { getFileIcon } from '../../utils/fileIcons';
 import { useTranslation } from 'react-i18next';
 import { isActiveRecoveryNotice, translateRecoveryMessage } from './recoveryNotice';
 import { translateErrorMessage } from './errorNotice';
@@ -207,7 +209,7 @@ function ProgressNarration({
   if (isStreaming || !isLong || expanded) {
     return (
       <div>
-        <AssistantMarkdownContent
+        <MarkdownContent
           content={text}
           className="assistant-msg"
           isStreaming={isStreaming}
@@ -246,6 +248,7 @@ function ProgressNarration({
 
 function FilesChangedCard({ files }: { files: FileChangeItem[] }) {
   const { t } = useTranslation();
+  const dispatch = useAppDispatch();
   const [expanded, setExpanded] = useState(false);
   
   const { totalFiles, totalAdditions, totalDeletions } = useMemo(() => {
@@ -264,7 +267,7 @@ function FilesChangedCard({ files }: { files: FileChangeItem[] }) {
 
   const handleReviewClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    window.dispatchEvent(new CustomEvent('open-right-sidebar', { detail: { tab: 'review' } }));
+    dispatch(openRightSidebar({ tab: 'review' }));
   };
 
   const getDirname = (path: string) => {
@@ -311,7 +314,7 @@ function FilesChangedCard({ files }: { files: FileChangeItem[] }) {
             {files.map(file => {
               const dirname = getDirname(file.path);
               const handleRowClick = () => {
-                window.dispatchEvent(new CustomEvent('open-right-sidebar', { detail: { tab: 'review', filePath: file.path } }));
+                dispatch(openRightSidebar({ tab: 'review', filePath: file.path }));
               };
               return (
                 <div 
@@ -359,7 +362,7 @@ const LiveAssistantBlock = memo(function LiveAssistantBlock({
     return null;
   }
   return isFinalAssistant ? (
-    <AssistantMarkdownContent
+    <MarkdownContent
       content={assistantText}
       className="assistant-msg"
       isStreaming={isStreaming}

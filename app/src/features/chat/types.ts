@@ -1,4 +1,10 @@
 
+import type {
+  PendingImage,
+  AgentMentionPayload,
+  WorkflowMentionPayload,
+} from '../../components/chat/imageAttachments';
+
 export interface FrontendMessage {
   role: string;
   content: string;
@@ -29,6 +35,15 @@ export interface SteerMessage {
   text: string;
   status: 'pending' | 'injected';
   timestamp: number;
+}
+
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  images?: PendingImage[];
+  agentMentions?: AgentMentionPayload[];
+  workflowMentions?: WorkflowMentionPayload[];
+  createdAt: number;
 }
 
 export interface TodoItem {
@@ -273,6 +288,14 @@ export interface ChatState {
   activePlanId: Record<string, string | null>;
   activePlanTitle: Record<string, string | null>;
   steerQueue: Record<string, SteerMessage[]>;
+  /** Follow-up messages queued while a run is active; FIFO drained on clean completion. */
+  queuedMessages: Record<string, QueuedMessage[]>;
+  /** Id of the queued message currently open for inline edit (pauses auto-drain for that item). */
+  editingQueuedMessageId?: Record<string, string | null>;
+  /** Monotonic counter incremented ONLY on clean `run_completed` (drives FIFO queue auto-drain). */
+  completedRunNonce?: Record<string, number>;
+  /** Monotonic counter incremented on any backend terminal event (`run_completed`/`run_cancelled`/`run_failed`). */
+  terminalRunNonce?: Record<string, number>;
   allPrompts: Record<string, FrontendPrompt[]>;
   /** Lightweight headers for ALL persisted prompts (used by Overview without loading old messages). */
   promptHeaders?: Record<string, PromptHeader[]>;
@@ -283,13 +306,9 @@ export interface ChatState {
   /** True while an older page is being fetched from SQLite. */
   loadingOlderPrompts?: Record<string, boolean>;
   visiblePromptsCount: Record<string, number>;
-  isDirty: Record<string, boolean>;
-  contentRevision: Record<string, number>;
   /** Incremented ONLY on structural changes (turns/tools/approvals/subagents/lifecycle), never on text streaming deltas. */
   structureRevision?: Record<string, number>;
-  persistedRevision: Record<string, number>;
   _resumedFromBackend: Record<string, boolean>;
-  _thinkBuffers: Record<string, Record<string, string>>;
   goal: Record<string, string | null>;
   goalCompleted: Record<string, boolean>;
   viewingSubagentPath: Record<string, { id: string; name: string }[]>;
@@ -309,19 +328,7 @@ export interface ChatState {
   } | null;
   resyncingByRun: Record<string, boolean>;
   pendingGapByRun: Record<string, { fromSeq: number; toSeq: number }>;
-  cacheMetricsByRun: Record<string, CacheMetrics>;
-  appliedEventIdsByRun: Record<string, Record<string, true>>;
-  _appliedEventCountByRun?: Record<string, number>;
   _sessionLruOrder?: string[];
-  pendingEventsByRun: Record<string, Record<number, RunEventPayload>>;
-}
-
-export interface CacheMetrics {
-  total_turns: number;
-  total_hit_tokens: number;
-  total_miss_tokens: number;
-  turns_with_hits: number;
-  cumulative_hit_rate: number;
 }
 
 export interface DeltaPayload {

@@ -198,6 +198,28 @@
       "parked": "Parked",
       "resumePrompt": "Continue the plan: {{title}}"
     },
+    "composer": {
+      "queuePlaceholder": "Queue a follow-up message... (⏎ to queue)",
+      "queueButtonAria": "Queue message — sends after current reply"
+    },
+    "queuedMessages": {
+      "title": "Queued Messages",
+      "subtitleWorking": "Sends after agent finishes working",
+      "subtitlePaused": "Paused — click send to resume",
+      "hintSendInterrupt": "Send now — interrupts current reply",
+      "hintSendNow": "Send message now",
+      "hintEdit": "Edit queued message",
+      "hintDelete": "Remove from queue",
+      "imageCount": "{{count}} image",
+      "imageCount_plural": "{{count}} images",
+      "editInputLabel": "Edit queued message {{index}}",
+      "saveEdit": "Save queued message {{index}}",
+      "cancelEdit": "Cancel editing queued message {{index}}",
+      "sendNowInterruptAria": "Send queued message {{index}} now and interrupt current reply: {{text}}",
+      "sendNowAria": "Send queued message {{index}} now: {{text}}",
+      "editAria": "Edit queued message {{index}}: {{text}}",
+      "deleteAria": "Delete queued message {{index}}: {{text}}"
+    },
     "turn": {
       "worked": "Worked {{summary}}",
       "tools": "{{count}} tool",
@@ -567,7 +589,8 @@
       "newIsolatedSession": "New isolated session (Worktree / CoW)",
       "newChat": "New chat",
       "pin": "Pin",
-      "unpin": "Unpin"
+      "unpin": "Unpin",
+      "moreActions": "More actions"
     },
     "newProject": {
       "title": "New Project",

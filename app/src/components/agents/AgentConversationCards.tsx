@@ -1,12 +1,13 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo } from "react";
 import ZapIcon from "lucide-react/dist/esm/icons/zap.mjs";
 import CheckCircleIcon from "lucide-react/dist/esm/icons/circle-check.mjs";
 import CopyIcon from "lucide-react/dist/esm/icons/copy.mjs";
 import CheckIcon from "lucide-react/dist/esm/icons/check.mjs";
 import LoaderIcon from "lucide-react/dist/esm/icons/loader.mjs";
 import { AgentTurnUI } from "../chat/AgentTurn";
-import { AssistantMarkdownContent } from "../chat/AssistantMarkdownContent";
+import { MarkdownContent } from "../chat/MarkdownContent";
 import { ElapsedTime } from "../chat/ProcessingTimer";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import type { ChatEntry } from "../../features/chat/types";
 import { stripContextStatus } from "../../utils/chatUtils";
 import { AgentMonogram } from "./AgentAvatar";
@@ -108,7 +109,7 @@ export const PeerMessageCard = memo(function PeerMessageCard({
           {priority && <span className="agent-protocol-priority"><ZapIcon size={11} /> Priority</span>}
         </div>
         <div className="agent-peer-message-content">
-          <AssistantMarkdownContent
+          <MarkdownContent
             className="assistant-msg agent-peer-markdown"
             content={stripContextStatus(content)}
           />
@@ -180,22 +181,10 @@ export const ConversationUserRow = memo(function ConversationUserRow({
   deliveryStatus?: string | null;
   waitLabel?: string | null;
 }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-    } catch {
-      // Clipboard unavailable in headless/test environments.
-    }
-  }, [content]);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(timer);
-  }, [copied]);
+  const { copied, copy } = useCopyFeedback(1500);
+  const handleCopy = () => {
+    void copy(content);
+  };
 
   return (
     <div

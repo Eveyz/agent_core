@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import ArrowLeftIcon from 'lucide-react/dist/esm/icons/arrow-left.mjs';
 import ArrowRightIcon from 'lucide-react/dist/esm/icons/arrow-right.mjs';
 import RefreshCwIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
@@ -28,7 +29,7 @@ function displayUrl(url: string, entrypoint?: string | null): string {
   }
 }
 
-export function PreviewBrowserChrome({
+export const PreviewBrowserChrome = memo(function PreviewBrowserChrome({
   descriptor,
   status,
   onReload,
@@ -83,4 +84,4 @@ export function PreviewBrowserChrome({
       </div>
     </div>
   );
-}
+});

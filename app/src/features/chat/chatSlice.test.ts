@@ -64,7 +64,6 @@ describe('chat reducer session routing', () => {
 
     const turn = state.entries.s1.find((e) => e.type === 'turn');
     expect(turn?.blocks?.some((b) => b.type === 'assistant' && b.text === 'assistant text')).toBe(true);
-    expect(state.isDirty.s1).toBe(true);
   });
 
   it('does not mix events across concurrent sessions in one batch', async () => {
@@ -1524,7 +1523,6 @@ describe('paginated session resume, cron force refresh, and memory hygiene', () 
     );
     expect(state.lastRunId.s1).toBe('run-1');
     expect(state.lastSeqByRun['run-1']).toBe(2);
-    expect(state.appliedEventIdsByRun['run-1']).toBeUndefined();
 
     // Run 2 starts & completes -> older finished run-1 mapping & lastSeqByRun are pruned
     state = reducer(state, userMessageSent({ text: 'second', model: 'm1', sessionId: 's1' }));
@@ -1539,6 +1537,56 @@ describe('paginated session resume, cron force refresh, and memory hygiene', () 
     expect(state.lastRunId.s1).toBe('run-2');
     expect(state.runIdToSessionId['run-1']).toBeUndefined();
     expect(state.lastSeqByRun['run-1']).toBeUndefined();
-    expect(state.appliedEventIdsByRun['run-2']).toBeUndefined();
+  });
+
+  it('evicts oldest idle sessions cleanly without hanging when switching across > 6 sessions', async () => {
+    const { reducer } = await loadModules();
+    const { resumeSession, setActiveSession } = await import('../project/projectSlice');
+
+    let state = reducer(undefined, { type: '@@INIT' });
+
+    for (let i = 0; i < 10; i++) {
+      const sid = `sess-${i}`;
+      state = reducer(state, setActiveSession(sid));
+      state = reducer(state, resumeSession.pending(`req-${i}`, sid));
+      state = reducer(
+        state,
+        resumeSession.fulfilled(
+          {
+            meta: { id: sid, title: `Session ${i}` } as any,
+            prompts: [
+              {
+                id: `p-${i}`,
+                session_id: sid,
+                turn_index: 0,
+                model: 'm1',
+                status: 'completed',
+                token_usage: {},
+                started_at: null,
+                ended_at: null,
+                created_at: '2026-01-01T00:00:00Z',
+                messages: [
+                  { role: 'user', content: `hi ${i}` },
+                  { role: 'assistant', content: `hello ${i}` },
+                ],
+              },
+            ],
+            total_prompts: 1,
+            has_more: false,
+            oldest_turn_index: 0,
+          },
+          `req-${i}`,
+          sid,
+        ),
+      );
+      expect(state.isResuming[sid]).toBe(false);
+    }
+
+    // LRU cap (6) must have evicted sess-0..sess-3 and retained sess-4..sess-9.
+    expect(Object.keys(state.entries)).toHaveLength(6);
+    expect(state.entries['sess-0']).toBeUndefined();
+    expect(state.entries['sess-3']).toBeUndefined();
+    expect(state.entries['sess-4']).toBeDefined();
+    expect(state.entries['sess-9']).toBeDefined();
   });
 });

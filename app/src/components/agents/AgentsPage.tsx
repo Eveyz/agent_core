@@ -36,7 +36,6 @@ export function AgentsPage() {
       });
       dispatch(setSelectedAgent(agentId));
       dispatch(setSelectedChannel(view.conversation.id));
-      window.dispatchEvent(new Event("agent-conversations-changed"));
     },
     [activeProjectId, dispatch],
   );
@@ -102,7 +101,6 @@ export function AgentsPage() {
       <div className="agents-main">
         {selectedChannelId && channelLead ? (
           <AgentConversationChat
-            key={selectedChannelId}
             agent={channelLead}
             channelId={selectedChannelId}
             onOpenAgentSettings={handleOpenChannelLeadSettings}

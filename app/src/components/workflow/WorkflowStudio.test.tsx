@@ -14,8 +14,9 @@ import { StudioNodeCard } from './nodes';
 import workflowReducer, {
   applyCanvasNodes,
   workflowStateReceived,
-  workflowStreamBatchReceived,
+  workflowStreamMetaBatchReceived,
 } from '../../features/workflow/workflowSlice';
+import { workflowStreamStore } from '../../features/workflow/workflowStreamStore';
 import agentReducer from '../../features/agents/agentSlice';
 import { getAdkTemplates } from '../../features/workflow/templates';
 import type { WorkflowLibraryEntry } from '../../features/workflow/types';
@@ -136,50 +137,55 @@ describe('workflowSlice live stream and dirty state', () => {
       isExecuting: true,
     };
 
+    workflowStreamStore.clear();
+    const events = [
+      {
+        run_id: 'run-42',
+        node_key: 'researcher',
+        attempt: 1,
+        kind: 'thinking' as const,
+        content: 'Step 1 ',
+        tool_name: '',
+        tool_call_id: '',
+        prompt_id: '',
+        is_error: false,
+        metadata: null,
+      },
+      {
+        run_id: 'run-42',
+        node_key: 'researcher',
+        attempt: 1,
+        kind: 'thinking' as const,
+        content: 'Step 2',
+        tool_name: '',
+        tool_call_id: '',
+        prompt_id: '',
+        is_error: false,
+        metadata: null,
+      },
+      {
+        run_id: 'run-42',
+        node_key: 'researcher',
+        attempt: 1,
+        kind: 'approval_required' as const,
+        content: 'Write report.md',
+        tool_name: 'write_file',
+        tool_call_id: '',
+        prompt_id: 'perm-1',
+        is_error: false,
+        metadata: { danger_level: 'moderate', tool_input: { path: 'report.md' } },
+      },
+    ];
+
+    workflowStreamStore.appendBatch('run-42', events);
     const afterStream = workflowReducer(
       withRun,
-      workflowStreamBatchReceived([
-        {
-          run_id: 'run-42',
-          node_key: 'researcher',
-          attempt: 1,
-          kind: 'thinking',
-          content: 'Step 1 ',
-          tool_name: '',
-          tool_call_id: '',
-          prompt_id: '',
-          is_error: false,
-          metadata: null,
-        },
-        {
-          run_id: 'run-42',
-          node_key: 'researcher',
-          attempt: 1,
-          kind: 'thinking',
-          content: 'Step 2',
-          tool_name: '',
-          tool_call_id: '',
-          prompt_id: '',
-          is_error: false,
-          metadata: null,
-        },
-        {
-          run_id: 'run-42',
-          node_key: 'researcher',
-          attempt: 1,
-          kind: 'approval_required',
-          content: 'Write report.md',
-          tool_name: 'write_file',
-          tool_call_id: '',
-          prompt_id: 'perm-1',
-          is_error: false,
-          metadata: { danger_level: 'moderate', tool_input: { path: 'report.md' } },
-        },
-      ]),
+      workflowStreamMetaBatchReceived(events),
     );
 
-    expect(afterStream.nodeStreams.researcher).toHaveLength(2);
-    expect(afterStream.nodeStreams.researcher[0].content).toBe('Step 1 Step 2');
+    const stream = workflowStreamStore.getNodeStream('researcher');
+    expect(stream).toHaveLength(2);
+    expect(stream[0].content).toBe('Step 1 Step 2');
     expect(afterStream.pendingToolApprovals).toHaveLength(1);
     expect(afterStream.pendingToolApprovals[0].prompt_id).toBe('perm-1');
 
@@ -196,7 +202,6 @@ describe('workflowSlice live stream and dirty state', () => {
           output: 'Done',
           error: '',
         },
-        events: [],
       }),
     );
 
@@ -268,7 +273,6 @@ describe('60fps streaming render isolation', () => {
           output: null,
           error: '',
         },
-        events: [],
       }),
     );
 
@@ -431,25 +435,26 @@ describe('60fps streaming render isolation', () => {
     renderCounts.toolbar = 0;
     renderCounts.palette = 0;
 
-    // Dispatch 500 streaming text token chunks into the active node
+    // Route 500 streaming text token chunks through external workflowStreamStore (0 Redux dispatches after first activity label!)
+    workflowStreamStore.clear();
     act(() => {
       for (let i = 0; i < 500; i++) {
-        perfStore.dispatch(
-          workflowStreamBatchReceived([
-            {
-              run_id: 'perf-run',
-              node_key: templateSteps[0].key,
-              attempt: 1,
-              kind: 'text',
-              content: `tok_${i} `,
-              tool_name: '',
-              tool_call_id: '',
-              prompt_id: '',
-              is_error: false,
-              metadata: null,
-            },
-          ]),
-        );
+        const chunk = {
+          run_id: 'perf-run',
+          node_key: templateSteps[0].key,
+          attempt: 1,
+          kind: 'text' as const,
+          content: `tok_${i} `,
+          tool_name: '',
+          tool_call_id: '',
+          prompt_id: '',
+          is_error: false,
+          metadata: null,
+        };
+        workflowStreamStore.appendBatch('perf-run', [chunk]);
+        if (i === 0) {
+          perfStore.dispatch(workflowStreamMetaBatchReceived([chunk]));
+        }
       }
     });
 
@@ -459,9 +464,8 @@ describe('60fps streaming render isolation', () => {
     expect(renderCounts.palette).toBe(0);
     // Active node renders AT MOST ONCE (undefined -> 'Streaming response…'), then 0 times for the next 499 chunks!
     expect(renderCounts.activeNode).toBeLessThanOrEqual(1);
-    expect(perfStore.getState().workflow.nodeStreams[templateSteps[0].key]).toHaveLength(1);
-    expect(
-      perfStore.getState().workflow.nodeStreams[templateSteps[0].key][0].content,
-    ).toContain('tok_499');
+    const streamed = workflowStreamStore.getNodeStream(templateSteps[0].key);
+    expect(streamed).toHaveLength(1);
+    expect(streamed[0].content).toContain('tok_499');
   });
 });

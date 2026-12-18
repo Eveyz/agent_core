@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import SearchIcon from 'lucide-react/dist/esm/icons/search.mjs';
 import PlayIcon from 'lucide-react/dist/esm/icons/play.mjs';
 import WorkflowIcon from 'lucide-react/dist/esm/icons/workflow.mjs';
@@ -11,17 +12,16 @@ import type {
   ScheduleFilter,
 } from '../../features/schedules/schedulesSlice';
 import {
-  formatRelativeFuture,
   normalizeTargetType,
   targetTypeLabel,
 } from './scheduleUtils';
+import { RelativeTime } from './RelativeTime';
 
 interface ScheduleListProps {
   jobs: CronJobView[];
   selectedJobId: string | null;
   filter: ScheduleFilter;
   searchQuery: string;
-  nowMs: number;
   onSelectJob: (jobId: string) => void;
   onFilterChange: (filter: ScheduleFilter) => void;
   onSearchChange: (query: string) => void;
@@ -43,46 +43,51 @@ function TargetIcon({ type }: { type: string }) {
   return <TerminalIcon size={11} aria-hidden="true" />;
 }
 
-export function ScheduleList({
+export const ScheduleList = memo(function ScheduleList({
   jobs,
   selectedJobId,
   filter,
   searchQuery,
-  nowMs,
   onSelectJob,
   onFilterChange,
   onSearchChange,
   onToggleJob,
   onRunNow,
 }: ScheduleListProps) {
-  const counts: Record<ScheduleFilter, number> = {
-    all: jobs.length,
-    active: jobs.filter((j) => j.enabled).length,
-    paused: jobs.filter((j) => !j.enabled).length,
-    failed: jobs.filter(
-      (j) => j.last_status === 'failed' || j.last_status === 'interrupted',
-    ).length,
-  };
-
-  const normalizedQuery = searchQuery.trim().toLowerCase();
-  const filtered = jobs.filter((job) => {
-    if (filter === 'active' && !job.enabled) return false;
-    if (filter === 'paused' && job.enabled) return false;
-    if (
-      filter === 'failed' &&
-      job.last_status !== 'failed' &&
-      job.last_status !== 'interrupted'
-    ) {
-      return false;
+  const counts = useMemo<Record<ScheduleFilter, number>>(() => {
+    let active = 0;
+    let paused = 0;
+    let failed = 0;
+    for (let i = 0; i < jobs.length; i++) {
+      const j = jobs[i];
+      if (j.enabled) active++;
+      else paused++;
+      if (j.last_status === 'failed' || j.last_status === 'interrupted') failed++;
     }
-    if (!normalizedQuery) return true;
-    return (
-      job.name.toLowerCase().includes(normalizedQuery) ||
-      job.prompt.toLowerCase().includes(normalizedQuery) ||
-      job.human_schedule.toLowerCase().includes(normalizedQuery) ||
-      job.target_type.toLowerCase().includes(normalizedQuery)
-    );
-  });
+    return { all: jobs.length, active, paused, failed };
+  }, [jobs]);
+
+  const filtered = useMemo(() => {
+    const normalizedQuery = searchQuery.trim().toLowerCase();
+    return jobs.filter((job) => {
+      if (filter === 'active' && !job.enabled) return false;
+      if (filter === 'paused' && job.enabled) return false;
+      if (
+        filter === 'failed' &&
+        job.last_status !== 'failed' &&
+        job.last_status !== 'interrupted'
+      ) {
+        return false;
+      }
+      if (!normalizedQuery) return true;
+      return (
+        job.name.toLowerCase().includes(normalizedQuery) ||
+        job.prompt.toLowerCase().includes(normalizedQuery) ||
+        job.human_schedule.toLowerCase().includes(normalizedQuery) ||
+        job.target_type.toLowerCase().includes(normalizedQuery)
+      );
+    });
+  }, [jobs, filter, searchQuery]);
 
   return (
     <aside className="sched-list-pane" aria-label="Scheduled tasks list">
@@ -214,11 +219,13 @@ export function ScheduleList({
                   </div>
 
                   <span className="sched-countdown">
-                    {isRunning
-                      ? 'Executing...'
-                      : job.enabled
-                      ? formatRelativeFuture(job.next_run_at, nowMs)
-                      : 'Paused'}
+                    {isRunning ? (
+                      'Executing...'
+                    ) : job.enabled ? (
+                      <RelativeTime iso={job.next_run_at} direction="future" />
+                    ) : (
+                      'Paused'
+                    )}
                   </span>
                 </div>
               </div>
@@ -228,4 +235,4 @@ export function ScheduleList({
       </div>
     </aside>
   );
-}
+});

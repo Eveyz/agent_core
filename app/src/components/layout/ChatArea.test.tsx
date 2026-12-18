@@ -94,8 +94,6 @@ function Harness({ onRefs, onPrepend }: {
       isProcessing={false}
       scrollRef={scrollRef}
       contentRef={contentRef}
-      isAtBottom={false}
-      scrollToBottom={vi.fn()}
       handleRetry={vi.fn()}
       onSend={vi.fn()}
     />
@@ -166,7 +164,9 @@ describe('ChatArea prepend transaction', () => {
     // The controller-level test separately advances beyond the old one-second
     // cutoff; here we exercise the real ResizeObserver → pre-paint correction.
     contentBeforeAnchor = 1_360;
-    act(() => ResizeObserverStub.instances[0].emit());
+    act(() => {
+      for (const instance of ResizeObserverStub.instances) instance.emit();
+    });
     expect(anchor.getBoundingClientRect().top).toBe(0);
     flushFrames();
     expect(anchor.getBoundingClientRect().top).toBe(0);
@@ -180,7 +180,9 @@ describe('ChatArea prepend transaction', () => {
 
     const settledScrollTop = scroll.scrollTop;
     contentBeforeAnchor = 1_500;
-    act(() => ResizeObserverStub.instances[0].emit());
+    act(() => {
+      for (const instance of ResizeObserverStub.instances) instance.emit();
+    });
     flushFrames();
     expect(scroll.scrollTop).toBe(settledScrollTop);
   });

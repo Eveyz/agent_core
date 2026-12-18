@@ -1,3 +1,4 @@
+import { memo, useCallback } from "react";
 import type { AgentConversationApprovalRequired } from "../../../features/agents/types";
 import PermissionApprovalCard, { type ApprovalRespondOptions } from "../../chat/PermissionApprovalCard";
 
@@ -12,12 +13,19 @@ export interface ApprovalCardProps {
   ) => void;
 }
 
-export function ApprovalCard({
+export const ApprovalCard = memo(function ApprovalCard({
   approval,
   resolvingChoice,
   agentName,
   onRespond,
 }: ApprovalCardProps) {
+  const handleRespond = useCallback(
+    (choice: string, options?: ApprovalRespondOptions) => {
+      onRespond(approval, choice, options);
+    },
+    [approval, onRespond],
+  );
+
   return (
     <PermissionApprovalCard
       promptId={approval.prompt_id}
@@ -30,7 +38,7 @@ export function ApprovalCard({
       riskFlags={approval.risk_flags}
       variant="agent"
       resolvingChoice={resolvingChoice}
-      onRespond={(choice, options) => void onRespond(approval, choice, options)}
+      onRespond={handleRespond}
     />
   );
-}
+});

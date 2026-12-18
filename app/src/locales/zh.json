@@ -198,6 +198,28 @@
       "parked": "已搁置",
       "resumePrompt": "继续执行计划：{{title}}"
     },
+    "composer": {
+      "queuePlaceholder": "输入下一条消息加入队列…（按 ⏎ 排队）",
+      "queueButtonAria": "加入发送队列（当前回复完成后发送）"
+    },
+    "queuedMessages": {
+      "title": "待发送队列",
+      "subtitleWorking": "当前回复完成后自动发送",
+      "subtitlePaused": "已暂停 — 点击发送或编辑",
+      "hintSendInterrupt": "立即发送 — 将打断当前回复",
+      "hintSendNow": "立即发送此消息",
+      "hintEdit": "编辑排队消息",
+      "hintDelete": "从队列移除",
+      "imageCount": "{{count}} 张图片",
+      "imageCount_plural": "{{count}} 张图片",
+      "editInputLabel": "编辑第 {{index}} 条排队消息",
+      "saveEdit": "保存第 {{index}} 条排队消息",
+      "cancelEdit": "取消编辑第 {{index}} 条排队消息",
+      "sendNowInterruptAria": "立即发送第 {{index}} 条排队消息并打断当前回复：{{text}}",
+      "sendNowAria": "立即发送第 {{index}} 条排队消息：{{text}}",
+      "editAria": "编辑第 {{index}} 条排队消息：{{text}}",
+      "deleteAria": "删除第 {{index}} 条排队消息：{{text}}"
+    },
     "turn": {
       "worked": "已执行 {{summary}}",
       "tools": "{{count}} 个工具",
@@ -567,7 +589,8 @@
       "newIsolatedSession": "新建隔离会话（Worktree / 快照）",
       "newChat": "新建对话",
       "pin": "固定",
-      "unpin": "取消固定"
+      "unpin": "取消固定",
+      "moreActions": "更多操作"
     },
     "newProject": {
       "title": "新建项目",

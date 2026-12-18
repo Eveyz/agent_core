@@ -10,9 +10,11 @@ interface AgentHistoryTabProps {
   agent: AgentDef;
 }
 
+const EMPTY_HISTORY: import("../../../features/agents/types").AgentHistoryEntry[] = [];
+
 export function AgentHistoryTab({ agent }: AgentHistoryTabProps) {
   const dispatch = useAppDispatch();
-  const history = useAppSelector((s) => s.agents.history);
+  const history = useAppSelector((s) => s.agents.historyByAgent[agent.id] ?? EMPTY_HISTORY);
 
   useEffect(() => {
     dispatch(fetchAgentHistory({ agentId: agent.id, limit: 50 }));

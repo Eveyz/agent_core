@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import { useSelector } from 'react-redux';
 import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
 import SparklesIcon from 'lucide-react/dist/esm/icons/sparkles.mjs';
@@ -23,45 +23,56 @@ import {
   setScheduleSearch,
   toggleSchedule,
   updateSchedule,
+  type CreateCronJobPayload,
+  type CronJob,
+  type CronJobRun,
+  type CronJobView,
+  type ScheduleFilter,
 } from '../../features/schedules/schedulesSlice';
 import { ScheduleList } from './ScheduleList';
 import { ScheduleDetail } from './ScheduleDetail';
 import { ScheduleEditor } from './ScheduleEditor';
-import { SCHEDULE_TEMPLATES, formatRelativeFuture } from './scheduleUtils';
+import { SCHEDULE_TEMPLATES } from './scheduleUtils';
+import { RelativeTime } from './RelativeTime';
 import './SchedulesPage.css';
 
 interface SchedulesPageProps {
   onOpenSession?: (sessionId: string, projectId: string | null) => void;
 }
 
+const EMPTY_JOBS: CronJobView[] = [];
+const EMPTY_RUNS: CronJobRun[] = [];
+const EMPTY_STATS = {
+  total_jobs: 0,
+  active_jobs: 0,
+  paused_jobs: 0,
+  running_now: 0,
+  runs_24h: 0,
+  succeeded_24h: 0,
+};
+
 export function SchedulesPage({ onOpenSession }: SchedulesPageProps) {
   const dispatch = useAppDispatch();
-  const {
-    dashboard,
-    selectedJobId,
-    mode,
-    draftPrefill,
-    runsByJobId,
-    runsLoadingByJobId,
-    filter,
-    searchQuery,
-    loading,
-    saving,
-    error,
-  } = useSelector((state: RootState) => state.schedules);
+  const dashboard = useSelector((state: RootState) => state.schedules.dashboard);
+  const selectedJobId = useSelector((state: RootState) => state.schedules.selectedJobId);
+  const mode = useSelector((state: RootState) => state.schedules.mode);
+  const draftPrefill = useSelector((state: RootState) => state.schedules.draftPrefill);
+  const filter = useSelector((state: RootState) => state.schedules.filter);
+  const searchQuery = useSelector((state: RootState) => state.schedules.searchQuery);
+  const loading = useSelector((state: RootState) => state.schedules.loading);
+  const saving = useSelector((state: RootState) => state.schedules.saving);
+  const error = useSelector((state: RootState) => state.schedules.error);
+  const selectedRuns = useSelector((state: RootState) =>
+    selectedJobId ? state.schedules.runsByJobId[selectedJobId] ?? EMPTY_RUNS : EMPTY_RUNS,
+  );
+  const selectedRunsLoading = useSelector((state: RootState) =>
+    selectedJobId ? Boolean(state.schedules.runsLoadingByJobId[selectedJobId]) : false,
+  );
   const projects = useSelector((state: RootState) => state.project.projects);
-
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     dispatch(fetchCronDashboard());
   }, [dispatch]);
-
-  // Lightweight UI-only 1s countdown ticker (zero backend polling)
-  useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
 
   // Load run history whenever the selected job changes
   useEffect(() => {
@@ -70,28 +81,67 @@ export function SchedulesPage({ onOpenSession }: SchedulesPageProps) {
     }
   }, [dispatch, selectedJobId, mode]);
 
-  const jobs = dashboard?.jobs ?? [];
-  const selectedJob = jobs.find((j) => j.id === selectedJobId) ?? null;
-  const stats = dashboard?.stats ?? {
-    total_jobs: 0,
-    active_jobs: 0,
-    paused_jobs: 0,
-    running_now: 0,
-    runs_24h: 0,
-    succeeded_24h: 0,
-  };
+  const jobs = dashboard?.jobs ?? EMPTY_JOBS;
+  const selectedJob = useMemo(
+    () => jobs.find((j) => j.id === selectedJobId) ?? null,
+    [jobs, selectedJobId],
+  );
+  const stats = dashboard?.stats ?? EMPTY_STATS;
   const successRate =
     stats.runs_24h > 0 ? `${Math.round((stats.succeeded_24h / stats.runs_24h) * 100)}%` : '—';
 
-  const handleOpenTaskChat = async (jobId: string) => {
-    if (!onOpenSession) return;
-    try {
-      const { session_id, project_id } = await openCronjobChatApi(jobId);
-      onOpenSession(session_id, project_id);
-    } catch (e) {
-      console.error('Failed to open scheduled task chat:', e);
-    }
-  };
+  const handleOpenTaskChat = useCallback(
+    async (jobId: string) => {
+      if (!onOpenSession) return;
+      try {
+        const { session_id, project_id } = await openCronjobChatApi(jobId);
+        onOpenSession(session_id, project_id);
+      } catch (e) {
+        console.error('Failed to open scheduled task chat:', e);
+      }
+    },
+    [onOpenSession],
+  );
+
+  const handleSelectJob = useCallback((id: string) => {
+    dispatch(selectJob(id));
+  }, [dispatch]);
+  const handleFilterChange = useCallback((f: ScheduleFilter) => {
+    dispatch(setScheduleFilter(f));
+  }, [dispatch]);
+  const handleSearchChange = useCallback((q: string) => {
+    dispatch(setScheduleSearch(q));
+  }, [dispatch]);
+  const handleToggleJob = useCallback((id: string, enabled: boolean) => {
+    void dispatch(toggleSchedule({ id, enabled }));
+  }, [dispatch]);
+  const handleRunNow = useCallback((id: string) => {
+    void dispatch(runScheduleNow(id));
+  }, [dispatch]);
+  const handleCancelRun = useCallback((jobId: string, runId: string) => {
+    void dispatch(cancelScheduleRun({ jobId, runId }));
+  }, [dispatch]);
+  const handleEdit = useCallback((id: string) => {
+    dispatch(openEditEditor(id));
+  }, [dispatch]);
+  const handleDuplicate = useCallback((id: string) => {
+    void dispatch(duplicateSchedule(id));
+  }, [dispatch]);
+  const handleDelete = useCallback((id: string) => {
+    void dispatch(deleteSchedule(id));
+  }, [dispatch]);
+  const handleRefreshRuns = useCallback((id: string) => {
+    void dispatch(fetchJobRuns({ jobId: id }));
+  }, [dispatch]);
+  const handleCancelEditor = useCallback(() => {
+    dispatch(cancelEditor());
+  }, [dispatch]);
+  const handleSubmitCreate = useCallback((payload: CreateCronJobPayload) => {
+    void dispatch(createSchedule(payload));
+  }, [dispatch]);
+  const handleSubmitUpdate = useCallback((job: CronJob) => {
+    void dispatch(updateSchedule(job));
+  }, [dispatch]);
 
   return (
     <div className="sched-root">
@@ -106,9 +156,9 @@ export function SchedulesPage({ onOpenSession }: SchedulesPageProps) {
               <span className="sched-engine-dot" aria-hidden="true" />
               {dashboard?.engine_running ? 'Engine Active' : 'Engine Idle'}
               {dashboard?.timezone_label ? ` · ${dashboard.timezone_label}` : ''}
-              {dashboard?.next_fire_at
-                ? ` · Next ${formatRelativeFuture(dashboard.next_fire_at, nowMs)}`
-                : ''}
+              {dashboard?.next_fire_at && (
+                <RelativeTime iso={dashboard.next_fire_at} direction="future" prefix=" · Next " />
+              )}
             </span>
           </div>
           <p className="sched-subtitle">
@@ -163,12 +213,11 @@ export function SchedulesPage({ onOpenSession }: SchedulesPageProps) {
           selectedJobId={mode === 'create' ? null : selectedJobId}
           filter={filter}
           searchQuery={searchQuery}
-          nowMs={nowMs}
-          onSelectJob={(id) => dispatch(selectJob(id))}
-          onFilterChange={(f) => dispatch(setScheduleFilter(f))}
-          onSearchChange={(q) => dispatch(setScheduleSearch(q))}
-          onToggleJob={(id, enabled) => dispatch(toggleSchedule({ id, enabled }))}
-          onRunNow={(id) => dispatch(runScheduleNow(id))}
+          onSelectJob={handleSelectJob}
+          onFilterChange={handleFilterChange}
+          onSearchChange={handleSearchChange}
+          onToggleJob={handleToggleJob}
+          onRunNow={handleRunNow}
         />
 
         <section className="sched-main-pane" aria-label="Schedule workspace">
@@ -179,24 +228,24 @@ export function SchedulesPage({ onOpenSession }: SchedulesPageProps) {
               initialJob={mode === 'edit' ? selectedJob : null}
               prefill={mode === 'create' ? draftPrefill : null}
               saving={saving}
-              onCancel={() => dispatch(cancelEditor())}
-              onSubmitCreate={(payload) => dispatch(createSchedule(payload))}
-              onSubmitUpdate={(job) => dispatch(updateSchedule(job))}
+              onCancel={handleCancelEditor}
+              onSubmitCreate={handleSubmitCreate}
+              onSubmitUpdate={handleSubmitUpdate}
             />
           ) : selectedJob ? (
             <ScheduleDetail
+              key={selectedJob.id}
               job={selectedJob}
-              runs={runsByJobId[selectedJob.id] ?? []}
-              runsLoading={Boolean(runsLoadingByJobId[selectedJob.id])}
+              runs={selectedRuns}
+              runsLoading={selectedRunsLoading}
               projects={projects}
-              nowMs={nowMs}
-              onRunNow={(id) => dispatch(runScheduleNow(id))}
-              onCancelRun={(jobId, runId) => dispatch(cancelScheduleRun({ jobId, runId }))}
-              onToggle={(id, enabled) => dispatch(toggleSchedule({ id, enabled }))}
-              onEdit={(id) => dispatch(openEditEditor(id))}
-              onDuplicate={(id) => dispatch(duplicateSchedule(id))}
-              onDelete={(id) => dispatch(deleteSchedule(id))}
-              onRefreshRuns={(id) => dispatch(fetchJobRuns({ jobId: id }))}
+              onRunNow={handleRunNow}
+              onCancelRun={handleCancelRun}
+              onToggle={handleToggleJob}
+              onEdit={handleEdit}
+              onDuplicate={handleDuplicate}
+              onDelete={handleDelete}
+              onRefreshRuns={handleRefreshRuns}
               onOpenTaskChat={onOpenSession ? handleOpenTaskChat : undefined}
               onOpenSession={onOpenSession}
             />

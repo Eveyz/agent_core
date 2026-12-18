@@ -1,4 +1,5 @@
-import { memo, useState, useMemo, useEffect, useCallback } from 'react';
+import { memo, useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import './RightSidebar.css';
 import { useSelector, useStore } from 'react-redux';
 import { invoke } from '@tauri-apps/api/core';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
@@ -18,6 +19,7 @@ import { selectStructureRevision } from '../../features/chat/selectors';
 import type { ChatEntry } from '../../features/chat/types';
 
 const EMPTY_ENTRIES: ChatEntry[] = [];
+const EMPTY_PATHS: string[] = [];
 import {
   selectActiveSessionMeta,
   type SessionArtifact,
@@ -27,55 +29,70 @@ import {
   selectPreviewPanelOpen,
   showPreviewPanel,
 } from '../../features/preview/previewSlice';
+import {
+  clearRightSidebarOpenRequest,
+  type RightSidebarTab,
+} from '../../features/ui/uiSlice';
 
-export type RightSidebarTab =
-  | 'overview'
-  | 'review'
-  | 'plan'
-  | 'walkthrough'
-  | 'artifact'
-  | 'preview';
-
-export interface RightSidebarOpenRequest {
-  tab?: RightSidebarTab;
-  filePath?: string;
-  section?: string;
-  artifactPath?: string;
-  artifactName?: string;
-  seq: number;
-}
+export type { RightSidebarTab, RightSidebarOpenRequest } from '../../features/ui/uiSlice';
 
 interface RightSidebarProps {
   sidebarRef: React.RefObject<HTMLDivElement | null>;
-  isExpanded: boolean;
   onToggle: () => void;
-  openRequest?: RightSidebarOpenRequest | null;
 }
 
 const EXPANDED_STYLE: React.CSSProperties = { width: 500 };
 
-const RightSidebarExpanded = memo(function RightSidebarExpanded({
-  activeTab,
-  setActiveTab,
-  selectedArtifact,
+export const RightSidebar = memo(function RightSidebar({
+  sidebarRef,
   onToggle,
-}: {
-  activeTab: RightSidebarTab;
-  setActiveTab: (tab: RightSidebarTab) => void;
-  selectedArtifact: { path: string; name: string } | null;
-  onToggle: () => void;
-}) {
+}: RightSidebarProps) {
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
+  const openRequest = useSelector((state: RootState) => state.ui.rightSidebarOpenRequest);
+  const previewPanelOpen = useSelector(selectPreviewPanelOpen);
   const hasPreviewSession = useSelector(selectHasPreviewSession);
   const activePreviewId = useSelector((state: RootState) => state.preview.activePreviewId);
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
-  const activeSession = useSelector(selectActiveSessionMeta);
+  const activeSessionCwd = useSelector((state: RootState) => selectActiveSessionMeta(state)?.cwd);
   const activeProjectPath = useSelector((state: RootState) => {
     const id = state.project.activeProjectId;
     return id ? state.project.projects.find((p) => p.id === id)?.path : undefined;
   });
-  const effectiveWorkspacePath = activeSession?.cwd || activeProjectPath;
+  const effectiveWorkspacePath = activeSessionCwd || activeProjectPath;
+  const [activeTab, setActiveTab] = useState<RightSidebarTab>(
+    () => openRequest?.tab ?? (previewPanelOpen ? 'preview' : 'overview'),
+  );
+  const [selectedArtifact, setSelectedArtifact] = useState<{
+    path: string;
+    name: string;
+  } | null>(() =>
+    openRequest?.artifactPath
+      ? {
+          path: openRequest.artifactPath,
+          name:
+            openRequest.artifactName ||
+            openRequest.artifactPath.split(/[\\/]/).pop() ||
+            'Artifact',
+        }
+      : null,
+  );
+  const [overviewFocusRequest, setOverviewFocusRequest] = useState<{
+    section: string;
+    seq: number;
+  } | null>(() =>
+    openRequest?.tab === 'overview' && openRequest.section
+      ? { section: openRequest.section, seq: openRequest.seq }
+      : null,
+  );
+  const [reviewFocusRequest, setReviewFocusRequest] = useState<{
+    filePath: string;
+    seq: number;
+  } | null>(() =>
+    openRequest?.filePath
+      ? { filePath: openRequest.filePath, seq: openRequest.seq }
+      : null,
+  );
   // Subscribe only to structural revisions (tools/turns/lifecycle), never 60fps text streaming.
   const structureRevision = useSelector(selectStructureRevision);
   const entries = useMemo(
@@ -84,6 +101,47 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
     [store, activeSessionId, structureRevision],
   );
   const [sessionArtifacts, setSessionArtifacts] = useState<SessionArtifact[]>([]);
+  const [artifactsLoadedSessionId, setArtifactsLoadedSessionId] = useState<string | null>(null);
+  const artifactsLoaded = !activeSessionId || artifactsLoadedSessionId === activeSessionId;
+
+  // Clear per-session artifact & focus state only when switching to a different session.
+  const prevSessionIdRef = useRef(activeSessionId);
+  useEffect(() => {
+    if (prevSessionIdRef.current === activeSessionId) return;
+    prevSessionIdRef.current = activeSessionId;
+    setSelectedArtifact(null);
+    setOverviewFocusRequest(null);
+    setReviewFocusRequest(null);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (previewPanelOpen) {
+      setActiveTab('preview');
+    }
+  }, [previewPanelOpen]);
+
+  useEffect(() => {
+    if (!openRequest) return;
+    if (openRequest.artifactPath) {
+      setSelectedArtifact({
+        path: openRequest.artifactPath,
+        name:
+          openRequest.artifactName ||
+          openRequest.artifactPath.split(/[\\/]/).pop() ||
+          'Artifact',
+      });
+    }
+    if (openRequest.tab) {
+      setActiveTab(openRequest.tab);
+    }
+    if (openRequest.tab === 'overview' && openRequest.section) {
+      setOverviewFocusRequest({ section: openRequest.section, seq: openRequest.seq });
+    }
+    if (openRequest.filePath) {
+      setReviewFocusRequest({ filePath: openRequest.filePath, seq: openRequest.seq });
+    }
+    dispatch(clearRightSidebarOpenRequest());
+  }, [openRequest, dispatch]);
 
   // Extract a stable sorted key of written artifact paths so token streaming
   // does not recreate `planPaths`/`walkthroughPaths` and spam IPC.
@@ -119,6 +177,7 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
   useEffect(() => {
     if (!activeSessionId) {
       setSessionArtifacts([]);
+      setArtifactsLoadedSessionId(null);
       return;
     }
     let cancelled = false;
@@ -126,10 +185,14 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
       .then((list) => {
         if (!cancelled) {
           setSessionArtifacts(Array.isArray(list) ? list : []);
+          setArtifactsLoadedSessionId(activeSessionId);
         }
       })
       .catch(() => {
-        if (!cancelled) setSessionArtifacts([]);
+        if (!cancelled) {
+          setSessionArtifacts([]);
+          setArtifactsLoadedSessionId(activeSessionId);
+        }
       });
     return () => {
       cancelled = true;
@@ -213,19 +276,31 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
   }, [activePreviewId, dispatch]);
 
   useEffect(() => {
-    if (activeTab === 'plan' && !hasPlan) {
+    if (activeTab === 'plan' && artifactsLoaded && !hasPlan) {
       setActiveTab('overview');
-    } else if (activeTab === 'walkthrough' && !hasWalkthrough) {
+    } else if (activeTab === 'walkthrough' && artifactsLoaded && !hasWalkthrough) {
       setActiveTab('overview');
     } else if (activeTab === 'artifact' && !selectedArtifact) {
       setActiveTab('overview');
     } else if (activeTab === 'preview' && !hasPreviewSession) {
       setActiveTab('overview');
     }
-  }, [activeTab, hasPlan, hasWalkthrough, hasPreviewSession, selectedArtifact, setActiveTab]);
+  }, [
+    activeTab,
+    artifactsLoaded,
+    hasPlan,
+    hasWalkthrough,
+    hasPreviewSession,
+    selectedArtifact,
+  ]);
+
+  const selectedArtifactPaths = useMemo(
+    () => (selectedArtifact ? [selectedArtifact.path] : EMPTY_PATHS),
+    [selectedArtifact],
+  );
 
   return (
-    <>
+    <aside className="right-sidebar" ref={sidebarRef} style={EXPANDED_STYLE}>
       <div className="right-sidebar-header">
         <div className="right-sidebar-tabs">
           <button
@@ -288,8 +363,13 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
         </button>
       </div>
       <div className="right-sidebar-content">
-        {activeTab === 'overview' && <OverviewTab />}
-        {activeTab === 'review' && <ReviewTab />}
+        {activeTab === 'overview' && (
+          <OverviewTab
+            focusSectionRequest={overviewFocusRequest}
+            sessionArtifacts={sessionArtifacts}
+          />
+        )}
+        {activeTab === 'review' && <ReviewTab focusFileRequest={reviewFocusRequest} />}
         {activeTab === 'preview' && hasPreviewSession && <PreviewPanel />}
         {activeTab === 'plan' && (
           <DocumentTab
@@ -313,109 +393,12 @@ const RightSidebarExpanded = memo(function RightSidebarExpanded({
           <DocumentTab
             sessionId={activeSessionId}
             projectPath={effectiveWorkspacePath}
-            relativePaths={[selectedArtifact.path]}
+            relativePaths={selectedArtifactPaths}
             title={selectedArtifact.name}
             placeholderMessage="This artifact file could not be read from disk."
           />
         )}
       </div>
-    </>
-  );
-});
-
-export const RightSidebar = memo(function RightSidebar({
-  sidebarRef,
-  isExpanded,
-  onToggle,
-  openRequest,
-}: RightSidebarProps) {
-  const [activeTab, setActiveTab] = useState<RightSidebarTab>(
-    () => openRequest?.tab ?? 'overview',
-  );
-  const [selectedArtifact, setSelectedArtifact] = useState<{
-    path: string;
-    name: string;
-  } | null>(null);
-  const previewPanelOpen = useSelector(selectPreviewPanelOpen);
-  const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
-
-  // Clear selected artifact preview when switching sessions.
-  useEffect(() => {
-    setSelectedArtifact(null);
-  }, [activeSessionId]);
-
-  useEffect(() => {
-    if (previewPanelOpen) {
-      setActiveTab('preview');
-    }
-  }, [previewPanelOpen]);
-
-  useEffect(() => {
-    if (!openRequest) return;
-    if (openRequest.artifactPath) {
-      setSelectedArtifact({
-        path: openRequest.artifactPath,
-        name:
-          openRequest.artifactName ||
-          openRequest.artifactPath.split(/[\\/]/).pop() ||
-          'Artifact',
-      });
-    }
-    if (openRequest.tab) {
-      setActiveTab(openRequest.tab);
-    }
-    if (openRequest.filePath || openRequest.section) {
-      const raf = requestAnimationFrame(() => {
-        window.dispatchEvent(
-          new CustomEvent('open-right-sidebar', {
-            detail: { ...openRequest, __replayed: true },
-          }),
-        );
-      });
-      return () => cancelAnimationFrame(raf);
-    }
-  }, [openRequest]);
-
-  useEffect(() => {
-    const handleOpen = (e: Event) => {
-      const customEvent = e as CustomEvent<{
-        tab?: RightSidebarTab;
-        artifactPath?: string;
-        artifactName?: string;
-        __replayed?: boolean;
-      }>;
-      if (customEvent.detail?.__replayed) return;
-      if (customEvent.detail?.artifactPath) {
-        setSelectedArtifact({
-          path: customEvent.detail.artifactPath,
-          name:
-            customEvent.detail.artifactName ||
-            customEvent.detail.artifactPath.split(/[\\/]/).pop() ||
-            'Artifact',
-        });
-      }
-      if (customEvent.detail?.tab) {
-        setActiveTab(customEvent.detail.tab);
-      }
-    };
-    window.addEventListener('open-right-sidebar', handleOpen);
-    return () => window.removeEventListener('open-right-sidebar', handleOpen);
-  }, []);
-
-  return (
-    <aside
-      className={`right-sidebar ${!isExpanded ? 'right-sidebar-collapsed' : ''}`}
-      ref={sidebarRef}
-      style={isExpanded ? EXPANDED_STYLE : undefined}
-    >
-      {isExpanded && (
-        <RightSidebarExpanded
-          activeTab={activeTab}
-          setActiveTab={setActiveTab}
-          selectedArtifact={selectedArtifact}
-          onToggle={onToggle}
-        />
-      )}
     </aside>
   );
 });

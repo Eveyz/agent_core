@@ -362,6 +362,7 @@ export const deleteSession = createAsyncThunk(
       await invoke('delete_session', { sessionId });
       return { sessionId, projectId };
     } catch (e) {
+      console.error('delete_session failed:', e);
       return rejectWithValue(String(e));
     }
   }
@@ -477,10 +478,16 @@ export function selectActiveSessionMeta(state: {
   const { activeSessionId, activeProjectId, sessions } = state.project;
   if (!activeSessionId) return undefined;
   if (activeProjectId) {
-    const found = (sessions[activeProjectId] ?? []).find((s) => s.id === activeSessionId);
-    if (found) return found;
+    const activeList = sessions[activeProjectId];
+    if (activeList) {
+      const found = activeList.find((s) => s.id === activeSessionId);
+      if (found) return found;
+    }
   }
-  for (const list of Object.values(sessions)) {
+  for (const key in sessions) {
+    if (key === activeProjectId) continue;
+    const list = sessions[key];
+    if (!list) continue;
     const found = list.find((s) => s.id === activeSessionId);
     if (found) return found;
   }

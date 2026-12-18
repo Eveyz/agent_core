@@ -1,11 +1,7 @@
-import type { HighlighterCore, LanguageRegistration, TokensResult } from 'shiki/core';
+import type { HighlighterCore, LanguageRegistration } from 'shiki/core';
+import { escapeHtml } from '../../utils/escapeHtml';
 import { ByteLruCache, hashCacheKey, utf16Bytes } from '../../utils/byteLruCache';
 import { registerMemoryTrimmer } from '../../utils/memoryPressure';
-
-export const CORE_LANGS = [
-  'rust', 'typescript', 'javascript', 'python', 'json', 'bash',
-  'toml', 'yaml', 'html', 'css', 'sql', 'markdown',
-] as const;
 
 const SHIKI_THEMES = { light: 'vitesse-light', dark: 'vitesse-dark' } as const;
 
@@ -104,33 +100,38 @@ function shikiRenderOptions(lang: string) {
   };
 }
 
-/** Drop fence padding so a one-line result is not rendered as a tall empty block. */
+const ANSI_CSI_REGEX = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g;
+
+/** Normalize CRLF and drop fence padding so a one-line result is not rendered as a tall empty block. */
 export function normalizeHighlightSource(code: string): string {
-  return code.replace(/^\n+/, '').replace(/\n+$/, '');
+  const normalized = code.includes('\r') ? code.replace(/\r\n/g, '\n') : code;
+  return normalized.replace(/^\n+/, '').replace(/\n+$/, '');
 }
 
-function isPlainLanguage(lang: string): boolean {
+export function isPlainLanguage(lang: string): boolean {
   const normalized = resolveHighlightLanguage(lang);
-  return normalized === 'plaintext' || normalized === 'text' || normalized === '';
+  return (
+    normalized === 'plaintext'
+    || normalized === 'text'
+    || normalized === 'txt'
+    || normalized === 'output'
+    || normalized === 'terminal'
+    || normalized === 'log'
+    || normalized === 'ansi'
+    || normalized === ''
+  );
+}
+
+function sanitizePlainOutput(code: string): string {
+  if (!code.includes('\u001b') && !code.includes('\u009b')) {
+    return code;
+  }
+  return code.replace(ANSI_CSI_REGEX, '');
 }
 
 const HTML_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const HTML_CACHE_MAX_ENTRIES = 250;
-const TOKENS_CACHE_MAX_BYTES = 4 * 1024 * 1024;
-const TOKENS_CACHE_MAX_ENTRIES = 150;
 const MAX_CACHEABLE_CODE_LEN = 32_768;
-
-function estimateTokensResultBytes(res: TokensResult): number {
-  let bytes = 256;
-  for (let i = 0; i < res.tokens.length; i++) {
-    const line = res.tokens[i];
-    bytes += 48 + line.length * 96;
-    for (let j = 0; j < line.length; j++) {
-      bytes += utf16Bytes(line[j].content);
-    }
-  }
-  return bytes;
-}
 
 const htmlCache = new ByteLruCache<string>({
   maxBytes: HTML_CACHE_MAX_BYTES,
@@ -138,21 +139,13 @@ const htmlCache = new ByteLruCache<string>({
   sizeOf: utf16Bytes,
 });
 
-const tokensCache = new ByteLruCache<TokensResult>({
-  maxBytes: TOKENS_CACHE_MAX_BYTES,
-  maxEntries: TOKENS_CACHE_MAX_ENTRIES,
-  sizeOf: estimateTokensResultBytes,
-});
-
 registerMemoryTrimmer((ratio) => {
   htmlCache.trimToRatio(ratio);
-  tokensCache.trimToRatio(ratio);
 });
 
 export function getCodeHighlightCacheStats() {
   return {
     html: htmlCache.stats(),
-    tokens: tokensCache.stats(),
   };
 }
 
@@ -197,34 +190,19 @@ async function ensureLanguage(highlighter: HighlighterCore, lang: string): Promi
   return highlighter.getLoadedLanguages().includes(canonical);
 }
 
-type HighlightJob =
-  | { format: 'html'; code: string; lang: string; cancelled: boolean; resolve: (html: string) => void }
-  | { format: 'tokens'; code: string; lang: string; cancelled: boolean; resolve: (tokens: TokensResult) => void };
+interface HighlightJob {
+  code: string;
+  lang: string;
+  cancelled: boolean;
+  resolve: (html: string) => void;
+}
 
 const HIGHLIGHT_BATCH_SIZE = 4;
 let highlightQueue: HighlightJob[] = [];
 let drainScheduled = false;
 
-function escapeHtml(code: string): string {
-  return code.replace(/[&<>"']/g, (character) => ({
-    '&': '&amp;',
-    '<': '&lt;',
-    '>': '&gt;',
-    '"': '&quot;',
-    "'": '&#039;',
-  })[character] ?? character);
-}
-
 function plainHtml(code: string): string {
-  return `<pre><code>${escapeHtml(code)}</code></pre>`;
-}
-
-function plainTokens(code: string): TokensResult {
-  return {
-    bg: 'transparent',
-    fg: 'inherit',
-    tokens: code.split('\n').map((line) => [{ content: line, offset: 0 }]),
-  };
+  return `<pre><code>${escapeHtml(sanitizePlainOutput(code))}</code></pre>`;
 }
 
 function runDrain(): void {
@@ -242,8 +220,7 @@ function runDrain(): void {
     const code = normalizeHighlightSource(job.code);
     const canonical = resolveHighlightLanguage(job.lang);
     if (isPlainLanguage(canonical) || !LANGUAGE_LOADERS[canonical]) {
-      if (job.format === 'html') job.resolve(plainHtml(code));
-      else job.resolve(plainTokens(code));
+      job.resolve(plainHtml(code));
       continue;
     }
     shikiJobs.push(job);
@@ -262,23 +239,14 @@ function runDrain(): void {
       try {
         const supported = await ensureLanguage(highlighter, canonical);
         if (job.cancelled) continue;
-        if (job.format === 'html') {
-          const out = supported
-            ? highlighter.codeToHtml(code, shikiRenderOptions(canonical))
-            : plainHtml(code);
-          if (cacheKey) htmlCache.set(cacheKey, out);
-          job.resolve(out);
-        } else {
-          const out = supported
-            ? highlighter.codeToTokens(code, shikiRenderOptions(canonical))
-            : plainTokens(code);
-          if (cacheKey) tokensCache.set(cacheKey, out);
-          job.resolve(out);
-        }
+        const out = supported
+          ? highlighter.codeToHtml(code, shikiRenderOptions(canonical))
+          : plainHtml(code);
+        if (cacheKey) htmlCache.set(cacheKey, out);
+        job.resolve(out);
       } catch (error) {
         console.error('Shiki highlighting error:', error);
-        if (job.format === 'html') job.resolve(plainHtml(code));
-        else job.resolve(plainTokens(code));
+        job.resolve(plainHtml(code));
       }
     }
     if (highlightQueue.length > 0) scheduleDrain();
@@ -307,15 +275,6 @@ export function getCachedHighlightedCode(code: string, lang: string): string | u
   return undefined;
 }
 
-export function getCachedHighlightedTokens(code: string, lang: string): TokensResult | undefined {
-  const normalizedCode = normalizeHighlightSource(code);
-  const canonical = resolveHighlightLanguage(lang);
-  if (normalizedCode.length <= MAX_CACHEABLE_CODE_LEN) {
-    return tokensCache.get(hashCacheKey(canonical, normalizedCode));
-  }
-  return undefined;
-}
-
 export function highlightCodeCancellable(
   code: string,
   lang: string,
@@ -334,7 +293,6 @@ export function highlightCodeCancellable(
   let jobRef: HighlightJob | null = null;
   const promise = new Promise<string>((resolve) => {
     const job: HighlightJob = {
-      format: 'html',
       code: normalizedCode,
       lang: canonical,
       cancelled: false,
@@ -354,23 +312,4 @@ export function highlightCodeCancellable(
 
 export function highlightCode(code: string, lang: string): Promise<string> {
   return highlightCodeCancellable(code, lang).promise;
-}
-
-export function highlightCodeTokens(code: string, lang: string): Promise<TokensResult> {
-  const normalizedCode = normalizeHighlightSource(code);
-  const canonical = resolveHighlightLanguage(lang);
-  if (normalizedCode.length <= MAX_CACHEABLE_CODE_LEN) {
-    const cached = tokensCache.get(hashCacheKey(canonical, normalizedCode));
-    if (cached !== undefined) return Promise.resolve(cached);
-  }
-  return new Promise<TokensResult>((resolve) => {
-    highlightQueue.push({
-      format: 'tokens',
-      code: normalizedCode,
-      lang: canonical,
-      cancelled: false,
-      resolve,
-    });
-    scheduleDrain();
-  });
 }

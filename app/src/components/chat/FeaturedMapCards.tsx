@@ -4,6 +4,7 @@ import ChevronLeftIcon from 'lucide-react/dist/esm/icons/chevron-left.mjs';
 import MapPinIcon from 'lucide-react/dist/esm/icons/map-pin.mjs';
 import { useTranslation } from 'react-i18next';
 import { enrichMapFeaturesWithGeocode } from './geocodePlaces';
+import { openExternalUrl } from '../../utils/openExternalUrl';
 import {
   featuredMapFeatures,
   hasMapGeometry,
@@ -16,15 +17,6 @@ import {
 const LazyInteractiveMapView = lazy(() =>
   import('./InteractiveMapView').then((m) => ({ default: m.InteractiveMapView })),
 );
-
-async function openExternalUrl(url: string) {
-  try {
-    const { openUrl } = await import('@tauri-apps/plugin-opener');
-    await openUrl(url);
-  } catch {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
-}
 
 function PlaceCard({
   place,
@@ -104,8 +96,9 @@ export const FeaturedMapCards = memo(function FeaturedMapCards({
       return;
     }
 
+    const controller = new AbortController();
     setGeocoding(true);
-    void enrichMapFeaturesWithGeocode(featured).then((enriched) => {
+    void enrichMapFeaturesWithGeocode(featured, controller.signal).then((enriched) => {
       if (cancelled) return;
       setDisplayFeatures(enriched);
       setGeocoding(false);
@@ -113,6 +106,7 @@ export const FeaturedMapCards = memo(function FeaturedMapCards({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [featured]);
 

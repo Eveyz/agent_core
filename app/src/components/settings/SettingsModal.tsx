@@ -13,6 +13,7 @@ import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
 import ShieldIcon from 'lucide-react/dist/esm/icons/shield.mjs';
 import GeneralTab from './GeneralTab';
 import { useTranslation } from 'react-i18next';
+import '../../styles/settings.css';
 
 const ProviderTab = lazy(() => import('./ProviderTab'));
 const MemoryTab = lazy(() => import('./MemoryTab'));
@@ -57,13 +58,15 @@ export default function SettingsModal() {
   );
 
   useEffect(() => {
-    if (isOpen) {
-      const handler = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') handleClose();
-      };
-      document.addEventListener('keydown', handler);
-      return () => document.removeEventListener('keydown', handler);
-    }
+    if (!isOpen) return;
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        handleClose();
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
   }, [isOpen, handleClose]);
 
   if (!isOpen) return null;

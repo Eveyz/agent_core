@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import LoaderIcon from 'lucide-react/dist/esm/icons/loader.mjs';
 import FileTextIcon from 'lucide-react/dist/esm/icons/file-text.mjs';
@@ -24,7 +24,7 @@ function isAbsolutePath(candidate: string): boolean {
   );
 }
 
-export function DocumentTab({
+export const DocumentTab = memo(function DocumentTab({
   sessionId,
   projectPath,
   relativePaths,
@@ -244,4 +244,4 @@ export function DocumentTab({
       )}
     </div>
   );
-}
+});

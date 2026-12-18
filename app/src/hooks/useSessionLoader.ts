@@ -26,6 +26,7 @@ export function useSessionLoader({
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
   const requestSeqRef = useRef(0);
+  const inFlightResumesRef = useRef(new Map<string, Promise<unknown>>());
 
   useEffect(() => {
     if (!projectsLoaded || !activeProjectId) return;
@@ -39,7 +40,6 @@ export function useSessionLoader({
     const alreadyHydrated =
       Boolean(chatState._resumedFromBackend[requestedSessionId]) ||
       (chatState.entries[requestedSessionId]?.length ?? 0) > 0;
-    const alreadyInFlight = Boolean(chatState.isResuming[requestedSessionId]);
 
     const loadPlansAndScroll = async () => {
       try {
@@ -73,8 +73,15 @@ export function useSessionLoader({
       // Session entries are already cached in Redux (or already confirmed empty) —
       // skip redundant `resume_session` IPC transfer and only refresh plans.
       void loadPlansAndScroll();
-    } else if (!alreadyInFlight) {
-      dispatch(resumeSession(requestedSessionId)).then(async (result) => {
+    } else {
+      let pending = inFlightResumesRef.current.get(requestedSessionId);
+      if (!pending) {
+        pending = dispatch(resumeSession(requestedSessionId)).finally(() => {
+          inFlightResumesRef.current.delete(requestedSessionId);
+        });
+        inFlightResumesRef.current.set(requestedSessionId, pending);
+      }
+      void pending.then(async (result) => {
         if (requestSeq !== requestSeqRef.current) return;
         if (!resumeSession.fulfilled.match(result)) {
           dispatch(setActiveSession(null));
@@ -85,6 +92,7 @@ export function useSessionLoader({
     }
 
     return () => {
+      requestSeqRef.current += 1;
       if (scrollTimer !== undefined) clearTimeout(scrollTimer);
     };
   }, [projectsLoaded, dispatch, store, activeProjectId, activeSessionId, scrollToBottom]);

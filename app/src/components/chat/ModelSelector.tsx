@@ -1,51 +1,34 @@
 import { memo, useState, useCallback, useRef, useEffect, useMemo, useId } from 'react';
-import { useSelector } from 'react-redux';
+import { useSelector, useStore } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { RootState } from '../../store';
 import {
   switchModel,
   updateModelSettings,
-  type ProviderModelEntry,
-  type AppConfig,
+  type ProviderConfig,
 } from '../../features/settings/settingsSlice';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
+import { useDropdownMenu } from '../../hooks/useDropdownMenu';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import SearchIcon from 'lucide-react/dist/esm/icons/search.mjs';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import {
-  FALLBACK_EFFORT_LEVELS,
   formatContextLabel,
   formatEffortLabel,
   effectiveContextTokens,
   resolveEffectiveCapabilities,
   type ModelCapabilities,
 } from '../../utils/modelCapabilities';
-
-type BrandFamily =
-  | 'google'
-  | 'anthropic'
-  | 'openai'
-  | 'deepseek'
-  | 'nvidia'
-  | 'qwen'
-  | 'meta'
-  | 'local'
-  | 'generic';
-
-interface ModelItem {
-  key: string;
-  shortName: string;
-  fullName: string;
-  providerKey: string;
-  providerName: string;
-  modelId: string;
-  entry: ProviderModelEntry;
-  providerDefaultContext: number;
-  caps: ModelCapabilities;
-  contextTokens: number;
-  brand: BrandFamily;
-}
+import {
+  detectBrand,
+  hasSubmenuOptions,
+  ModelGlyph,
+  ModelSubmenu,
+  resolveActiveEffortValue,
+  type ModelItem,
+  type ModelPatch,
+} from './ModelSubmenu';
 
 function findModelRowByKey(
   container: HTMLElement | null,
@@ -72,129 +55,12 @@ function cleanShortModelName(displayName: string | undefined, modelKey: string):
   return parts[parts.length - 1] || raw;
 }
 
-function detectBrand(providerKey: string, modelId: string, baseUrl: string): BrandFamily {
-  const hay = `${providerKey} ${modelId} ${baseUrl}`.toLowerCase();
-  if (hay.includes('gemini') || hay.includes('google') || hay.includes('generativelanguage')) {
-    return 'google';
-  }
-  if (hay.includes('claude') || hay.includes('anthropic')) return 'anthropic';
-  if (
-    hay.includes('openai') ||
-    /\bgpt[-_ ]/.test(hay) ||
-    /\bo[134](?:[-_ ]|$)/.test(hay) ||
-    hay.includes('chatgpt')
-  ) {
-    return 'openai';
-  }
-  if (hay.includes('deepseek')) return 'deepseek';
-  if (hay.includes('nvidia') || hay.includes('nemotron')) return 'nvidia';
-  if (hay.includes('qwen') || hay.includes('dashscope') || hay.includes('alibaba')) return 'qwen';
-  if (hay.includes('llama') || hay.includes('meta-llama')) return 'meta';
-  if (hay.includes('ollama') || hay.includes('lmstudio') || hay.includes('localhost')) return 'local';
-  return 'generic';
-}
-
-function ModelGlyph({ brand }: { brand: BrandFamily }) {
-  const gradId = useId();
-  if (brand === 'google') {
-    return (
-      <svg className="model-brand-glyph brand-google" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
-        <defs>
-          <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="50%" stopColor="#9B72CB" />
-            <stop offset="100%" stopColor="#D96570" />
-          </linearGradient>
-        </defs>
-        <path
-          fill={`url(#${gradId})`}
-          d="M12 2.5C12.9 7.8 16.2 11.1 21.5 12C16.2 12.9 12.9 16.2 12 21.5C11.1 16.2 7.8 12.9 2.5 12C7.8 11.1 11.1 7.8 12 2.5Z"
-        />
-      </svg>
-    );
-  }
-  if (brand === 'anthropic') {
-    return (
-      <svg className="model-brand-glyph brand-anthropic" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
-        <g stroke="#D97757" strokeWidth="2.1" strokeLinecap="round">
-          <line x1="12" y1="3" x2="12" y2="21" />
-          <line x1="3" y1="12" x2="21" y2="12" />
-          <line x1="5.6" y1="5.6" x2="18.4" y2="18.4" />
-          <line x1="18.4" y1="5.6" x2="5.6" y2="18.4" />
-        </g>
-      </svg>
-    );
-  }
-  const colorMap: Record<Exclude<BrandFamily, 'google' | 'anthropic'>, string> = {
-    openai: 'currentColor',
-    deepseek: '#4F7DF3',
-    nvidia: '#76B900',
-    qwen: '#7C5CFF',
-    meta: '#0EA5E9',
-    local: 'var(--text-dim)',
-    generic: 'var(--accent)',
-  };
-  const fill = colorMap[brand];
-  return (
-    <svg className={`model-brand-glyph brand-${brand}`} width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
-      <path
-        fill={fill}
-        d="M12 3.2C12.8 8.0 16.0 11.2 20.8 12C16.0 12.8 12.8 16.0 12 20.8C11.2 16.0 8.0 12.8 3.2 12C8.0 11.2 11.2 8.0 12 3.2Z"
-      />
-    </svg>
-  );
-}
-
-function getEffectiveEffortLevels(item: ModelItem): string[] {
-  if (item.caps.effort_levels.length > 0) return item.caps.effort_levels;
-  if (!item.caps.known) return FALLBACK_EFFORT_LEVELS;
-  return [];
-}
-
-function supportsThinkingControl(item: ModelItem): boolean {
-  return (
-    item.caps.supports_thinking ||
-    !item.caps.known ||
-    item.caps.effort_levels.length > 0 ||
-    Boolean(item.entry.thinking_enabled) ||
-    Boolean(item.entry.reasoning_effort)
-  );
-}
-
-function resolveActiveEffortValue(item: ModelItem): string | null {
-  if (!supportsThinkingControl(item)) return null;
-  const levels = getEffectiveEffortLevels(item);
-  const effort = item.entry.reasoning_effort?.trim().toLowerCase();
-  if (effort && effort !== 'off') return effort;
-  if (item.entry.thinking_enabled) {
-    if (levels.length > 0) {
-      return levels.includes('medium') ? 'medium' : levels[0].toLowerCase();
-    }
-    return 'on';
-  }
-  if (item.caps.always_thinking) {
-    if (levels.length > 0) {
-      return levels.includes('medium') ? 'medium' : levels[0].toLowerCase();
-    }
-    return 'on';
-  }
-  return 'off';
-}
-
-function hasSubmenuOptions(item: ModelItem): boolean {
-  return (
-    supportsThinkingControl(item) ||
-    item.caps.supports_fast ||
-    item.caps.context_presets.length > 1
-  );
-}
-
 function buildItems(
-  config: AppConfig,
+  providers: Record<string, ProviderConfig>,
   backendCapsMap: Record<string, ModelCapabilities>,
 ): Map<string, ModelItem[]> {
   const map = new Map<string, ModelItem[]>();
-  Object.entries(config.providers).forEach(([providerKey, provider]) => {
+  Object.entries(providers).forEach(([providerKey, provider]) => {
     const items: ModelItem[] = [];
     Object.entries(provider.models).forEach(([modelKey, entry]) => {
       const compositeKey = `${providerKey}/${modelKey}`;
@@ -229,178 +95,6 @@ function buildItems(
   return map;
 }
 
-interface EffortChoice {
-  value: string;
-  label: string;
-  thinking_enabled: boolean;
-  reasoning_effort: string | null;
-}
-
-function ModelSubmenu({
-  item,
-  onPatch,
-  onCloseSubmenu,
-  submenuRef,
-}: {
-  item: ModelItem;
-  onPatch: (
-    patch: {
-      thinking_enabled?: boolean;
-      reasoning_effort?: string | null;
-      max_context_tokens?: number;
-    },
-    closeMenu: boolean,
-  ) => void;
-  onCloseSubmenu: () => void;
-  submenuRef: React.RefObject<HTMLDivElement | null>;
-}) {
-  const { t } = useTranslation();
-  const { caps, contextTokens } = item;
-  const levels = getEffectiveEffortLevels(item);
-  const showThinking = supportsThinkingControl(item);
-  const showContext = caps.context_presets.length > 1;
-  const activeEffort = resolveActiveEffortValue(item);
-
-  const effortChoices = useMemo<EffortChoice[]>(() => {
-    if (!showThinking) return [];
-    const out: EffortChoice[] = [];
-    if (!caps.always_thinking) {
-      out.push({
-        value: 'off',
-        label: t('chat.modelSelector.effortLevels.off', { defaultValue: 'Off' }),
-        thinking_enabled: false,
-        reasoning_effort: null,
-      });
-    }
-    if (levels.length > 0) {
-      for (const level of levels) {
-        const key = level.toLowerCase();
-        out.push({
-          value: key,
-          label: t(`chat.modelSelector.effortLevels.${key}`, {
-            defaultValue: formatEffortLabel(level),
-          }),
-          thinking_enabled: true,
-          reasoning_effort: key,
-        });
-      }
-    } else {
-      out.push({
-        value: 'on',
-        label: t('chat.modelSelector.effortLevels.on', { defaultValue: 'On' }),
-        thinking_enabled: true,
-        reasoning_effort: null,
-      });
-    }
-    return out;
-  }, [caps.always_thinking, levels, showThinking, t]);
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.key === 'ArrowLeft' || e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseSubmenu();
-        return;
-      }
-      const choices = Array.from(
-        submenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
-      );
-      if (choices.length === 0) return;
-      const idx = choices.findIndex((el) => el === document.activeElement);
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        choices[(idx + 1) % choices.length]?.focus({ preventScroll: true });
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        choices[(idx - 1 + choices.length) % choices.length]?.focus({ preventScroll: true });
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        choices[0]?.focus({ preventScroll: true });
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        choices[choices.length - 1]?.focus({ preventScroll: true });
-      }
-    },
-    [onCloseSubmenu, submenuRef],
-  );
-
-  if (effortChoices.length === 0 && !showContext) {
-    return null;
-  }
-
-  return (
-    <div
-      ref={submenuRef}
-      className="model-submenu"
-      role="menu"
-      aria-label={t('chat.modelSelector.thinkingEffort', { defaultValue: 'Thinking effort' })}
-      onClick={(e) => e.stopPropagation()}
-      onKeyDown={handleKeyDown}
-    >
-      {effortChoices.length > 0 && (
-        <div className="model-submenu-section">
-          <div className="model-submenu-header">
-            <span className="model-submenu-title">
-              {t('chat.modelSelector.thinkingEffort', { defaultValue: 'Thinking effort' })}
-            </span>
-          </div>
-          {effortChoices.map((choice) => {
-            const selected = activeEffort === choice.value;
-            return (
-              <button
-                key={choice.value}
-                type="button"
-                role="menuitemradio"
-                aria-checked={selected}
-                className={`model-submenu-choice${selected ? ' selected' : ''}`}
-                onClick={() =>
-                  onPatch(
-                    {
-                      thinking_enabled: choice.thinking_enabled,
-                      reasoning_effort: choice.reasoning_effort,
-                    },
-                    true,
-                  )
-                }
-              >
-                <span className="model-submenu-choice-label">{choice.label}</span>
-                {selected && <CheckIcon size={14} className="model-submenu-check" />}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {showContext && (
-        <div className="model-submenu-section">
-          <div className="model-submenu-header">
-            <span className="model-submenu-title">
-              {t('chat.modelSelector.context', { defaultValue: 'Context' })}
-            </span>
-          </div>
-          {caps.context_presets.map((preset) => {
-            const selected = contextTokens === preset;
-            return (
-              <button
-                key={preset}
-                type="button"
-                role="menuitemradio"
-                aria-checked={selected}
-                className={`model-submenu-choice${selected ? ' selected' : ''}`}
-                onClick={() => onPatch({ max_context_tokens: preset }, true)}
-              >
-                <span className="model-submenu-choice-label">{formatContextLabel(preset)}</span>
-                {selected && <CheckIcon size={14} className="model-submenu-check" />}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
-
 export const ModelSelector = memo(function ModelSelector({
   currentModel,
 }: {
@@ -408,21 +102,42 @@ export const ModelSelector = memo(function ModelSelector({
 }) {
   const { t } = useTranslation();
   const dispatch = useAppDispatch();
-  const configFromStore = useSelector((state: RootState) => state.settings.config);
+  const store = useStore<RootState>();
+  const providers = useSelector((state: RootState) => state.settings.config?.providers);
+  const defaultModel = useSelector((state: RootState) => state.settings.config?.default_model ?? '');
   const backendCapsMap = useSelector((state: RootState) => state.settings.modelCapabilities);
-  const [open, setOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [submenuOffsetBottom, setSubmenuOffsetBottom] = useState<number>(0);
 
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const submenuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const triggerId = useId();
   const menuId = useId();
+
+  const clearTransientState = useCallback(() => {
+    setSearch('');
+    setHoveredKey(null);
+    if (hoverTimer.current) {
+      clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+  }, []);
+
+  const {
+    open,
+    setOpen,
+    close: closeMenu,
+    wrapRef: dropdownRef,
+    triggerRef,
+    handleMenuKeyDown: baseMenuKeyDown,
+  } = useDropdownMenu({
+    onClose: clearTransientState,
+    itemSelector: '.model-dropdown-item',
+    closeOnEscape: false,
+  });
 
   const effortLabel = useCallback(
     (level: string) =>
@@ -433,9 +148,9 @@ export const ModelSelector = memo(function ModelSelector({
   );
 
   const groupedModels = useMemo(() => {
-    if (!configFromStore) return new Map<string, ModelItem[]>();
-    return buildItems(configFromStore, backendCapsMap);
-  }, [backendCapsMap, configFromStore]);
+    if (!providers) return new Map<string, ModelItem[]>();
+    return buildItems(providers, backendCapsMap);
+  }, [backendCapsMap, providers]);
 
   const flatItems = useMemo(() => {
     const all: ModelItem[] = [];
@@ -460,7 +175,7 @@ export const ModelSelector = memo(function ModelSelector({
     return result;
   }, [groupedModels, search]);
 
-  const currentKey = currentModel || configFromStore?.default_model || '';
+  const currentKey = currentModel || defaultModel || '';
   const currentItem = flatItems.find((m) => m.key === currentKey) ?? null;
   const currentDisplay = currentItem
     ? currentItem.shortName
@@ -474,39 +189,6 @@ export const ModelSelector = memo(function ModelSelector({
   const showFlyout = Boolean(hoveredItem && hasSubmenuOptions(hoveredItem));
   const showSearch = flatItems.length > 6;
   const showProviderHeaders = filteredGroups.size > 1;
-
-  const closeMenu = useCallback((restoreFocus = false) => {
-    setOpen(false);
-    setSearch('');
-    setHoveredKey(null);
-    if (hoverTimer.current) {
-      clearTimeout(hoverTimer.current);
-      hoverTimer.current = null;
-    }
-    if (restoreFocus) {
-      triggerRef.current?.focus({ preventScroll: true });
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!open) return;
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        closeMenu(false);
-      }
-    };
-    const handleOutsideFocus = (e: FocusEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        closeMenu(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    document.addEventListener('focusin', handleOutsideFocus);
-    return () => {
-      document.removeEventListener('mousedown', handleOutsideClick);
-      document.removeEventListener('focusin', handleOutsideFocus);
-    };
-  }, [closeMenu, open]);
 
   useEffect(() => {
     return () => {
@@ -524,7 +206,7 @@ export const ModelSelector = memo(function ModelSelector({
     const rowRect = rowEl.getBoundingClientRect();
     const distFromBottom = Math.max(0, Math.round(shellRect.bottom - rowRect.bottom));
     setSubmenuOffsetBottom(Math.min(distFromBottom, Math.max(0, shellRect.height - 140)));
-  }, []);
+  }, [dropdownRef]);
 
   // On open, preview the active model's Thinking effort submenu automatically if applicable.
   const openMenu = useCallback(() => {
@@ -539,16 +221,17 @@ export const ModelSelector = memo(function ModelSelector({
       setHoveredKey(null);
       setSubmenuOffsetBottom(0);
     }
-  }, [alignFlyoutToRow, currentItem]);
+  }, [alignFlyoutToRow, currentItem, setOpen]);
 
   const handleSelect = useCallback(
     (key: string) => {
       closeMenu(true);
-      if (configFromStore) {
-        dispatch(switchModel({ modelKey: key, currentConfig: configFromStore }));
+      const currentConfig = store.getState().settings.config;
+      if (currentConfig) {
+        dispatch(switchModel({ modelKey: key, currentConfig }));
       }
     },
-    [closeMenu, configFromStore, dispatch],
+    [closeMenu, dispatch, store],
   );
 
   const handleHoverEnter = useCallback(
@@ -572,31 +255,24 @@ export const ModelSelector = memo(function ModelSelector({
   }, []);
 
   const handlePatch = useCallback(
-    (
-      modelKey: string,
-      patch: {
-        thinking_enabled?: boolean;
-        reasoning_effort?: string | null;
-        max_context_tokens?: number;
-      },
-      shouldClose: boolean,
-    ) => {
-      if (!configFromStore) return;
+    (modelKey: string, patch: ModelPatch, shouldClose: boolean) => {
+      const currentConfig = store.getState().settings.config;
+      if (!currentConfig) return;
       const parsed = parseModelKey(modelKey);
       if (!parsed) return;
       dispatch(
         updateModelSettings({
           modelKey,
           patch,
-          currentConfig: configFromStore,
-          alsoSwitch: modelKey !== configFromStore.default_model,
+          currentConfig,
+          alsoSwitch: modelKey !== currentConfig.default_model,
         }),
       );
       if (shouldClose) {
         closeMenu(true);
       }
     },
-    [closeMenu, configFromStore, dispatch],
+    [closeMenu, dispatch, store],
   );
 
   const handleTriggerKeyDown = useCallback(
@@ -618,18 +294,12 @@ export const ModelSelector = memo(function ModelSelector({
 
   const handleListKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        closeMenu(true);
-        return;
-      }
-      if (e.key === 'Tab') {
-        closeMenu(false);
-        return;
-      }
       if (document.activeElement === searchInputRef.current) {
-        if (e.key === 'ArrowDown') {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          closeMenu(true);
+        } else if (e.key === 'ArrowDown') {
           e.preventDefault();
           listRef.current?.querySelector<HTMLButtonElement>('.model-dropdown-item')?.focus({
             preventScroll: true,
@@ -637,31 +307,15 @@ export const ModelSelector = memo(function ModelSelector({
         }
         return;
       }
-      const items = Array.from(
-        listRef.current?.querySelectorAll<HTMLButtonElement>('.model-dropdown-item') ?? [],
-      );
-      if (items.length === 0) return;
-      const idx = items.findIndex((el) => el === document.activeElement);
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        items[(idx + 1) % items.length]?.focus({ preventScroll: true });
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        items[(idx - 1 + items.length) % items.length]?.focus({ preventScroll: true });
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        items[0]?.focus({ preventScroll: true });
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        items[items.length - 1]?.focus({ preventScroll: true });
-      } else if (e.key === 'ArrowRight' && idx >= 0) {
-        const key = items[idx].dataset.modelKey;
-        if (key) {
+      if (e.key === 'ArrowRight') {
+        const activeRow = document.activeElement as HTMLElement | null;
+        const key = activeRow?.dataset.modelKey;
+        if (key && activeRow) {
           const item = flatItems.find((m) => m.key === key);
           if (item && hasSubmenuOptions(item)) {
             e.preventDefault();
             setHoveredKey(key);
-            alignFlyoutToRow(items[idx]);
+            alignFlyoutToRow(activeRow);
             requestAnimationFrame(() => {
               const checked = submenuRef.current?.querySelector<HTMLButtonElement>(
                 '[role="menuitemradio"][aria-checked="true"]',
@@ -673,9 +327,11 @@ export const ModelSelector = memo(function ModelSelector({
             });
           }
         }
+        return;
       }
+      baseMenuKeyDown(e, listRef);
     },
-    [alignFlyoutToRow, closeMenu, flatItems],
+    [alignFlyoutToRow, baseMenuKeyDown, closeMenu, flatItems],
   );
 
   const handleCloseSubmenuToRow = useCallback(() => {
@@ -685,6 +341,24 @@ export const ModelSelector = memo(function ModelSelector({
       findModelRowByKey(listRef.current, key)?.focus({ preventScroll: true });
     }
   }, [hoveredKey]);
+
+  // Native document Escape handler guarantees Escape works even when focus is on
+  // non-focusable menu chrome, and stops propagation before window-level approval/modal handlers.
+  useEffect(() => {
+    if (!open) return;
+    const onDocumentKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (submenuRef.current?.contains(document.activeElement)) {
+        handleCloseSubmenuToRow();
+      } else {
+        closeMenu(true);
+      }
+    };
+    document.addEventListener('keydown', onDocumentKeyDown);
+    return () => document.removeEventListener('keydown', onDocumentKeyDown);
+  }, [closeMenu, handleCloseSubmenuToRow, open]);
 
   const triggerTooltip = currentItem
     ? `${currentItem.modelId} (${currentItem.providerName}) · ${formatContextLabel(currentItem.contextTokens)}${currentEffortText ? ` · ${currentEffortText}` : ''}`
@@ -819,7 +493,7 @@ export const ModelSelector = memo(function ModelSelector({
                 item={hoveredItem}
                 submenuRef={submenuRef}
                 onCloseSubmenu={handleCloseSubmenuToRow}
-                onPatch={(patch, shouldClose) => handlePatch(hoveredItem.key, patch, shouldClose)}
+                onPatch={handlePatch}
               />
             </div>
           )}

@@ -1,4 +1,4 @@
-import { useMemo, useCallback, useState, useEffect, memo } from 'react';
+import { useMemo, useCallback, memo } from 'react';
 import { useSelector, useStore } from 'react-redux';
 import type { RootState } from '../../store';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
@@ -9,6 +9,7 @@ import XIcon from 'lucide-react/dist/esm/icons/x.mjs';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import UsersIcon from 'lucide-react/dist/esm/icons/users.mjs';
 import { formatTime } from '../../utils/format';
+import { ElapsedTime } from './ProcessingTimer';
 import { countSpawnedAgents } from './turnHelpers';
 import type { SubagentRefBlock } from './turnHelpers';
 
@@ -35,9 +36,9 @@ const SubagentSpawnWidget = memo(function SubagentSpawnWidget({
       </div>
       {subagentRefs && subagentRefs.length > 0 && (
         <div className="spawn-block-children spawn-block-children-style">
-          {subagentRefs.map((refBlock, idx) => {
-            return <SubagentCard key={idx} subagentId={refBlock.subagent_id} />;
-          })}
+          {subagentRefs.map((refBlock) => (
+            <SubagentCard key={refBlock.subagent_id} subagentId={refBlock.subagent_id} />
+          ))}
         </div>
       )}
     </div>
@@ -51,18 +52,15 @@ const SubagentSpawnWidget = memo(function SubagentSpawnWidget({
   return prev.subagentRefs.every((r, i) => r === next.subagentRefs![i]);
 });
 
+const ELAPSED_SENTINEL = '__ELAPSED__';
+
 const SubagentCard = memo(function SubagentCard({ subagentId }: { subagentId: string }) {
   const { t } = useTranslation();
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
-  const subagent = useSelector((state: RootState) => (state.chat.subagents[state.project.activeSessionId ?? ''] ?? {})[subagentId]);
-
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!subagent || subagent.status !== 'working') return;
-    const interval = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(interval);
-  }, [subagent?.status]);
+  const subagent = useSelector(
+    (state: RootState) => state.chat.subagents[state.project.activeSessionId ?? '']?.[subagentId],
+  );
 
   const statusIcon = useMemo(() => {
     if (!subagent) return null;
@@ -74,19 +72,28 @@ const SubagentCard = memo(function SubagentCard({ subagentId }: { subagentId: st
 
   const toolCount = useMemo(() => subagent?.blocks?.filter((b) => b.type === 'tool').length || 0, [subagent?.blocks]);
 
-  const statusText = useMemo(() => {
-    if (!subagent) return '';
+  const statusNode = useMemo(() => {
+    if (!subagent) return null;
     if (subagent.status === 'working') {
-      const elapsed = subagent.endTime
-        ? formatTime(subagent.endTime - subagent.startTime)
-        : formatTime(now - subagent.startTime);
-      return t('chat.subagent.workingState', { count: toolCount, elapsed });
+      const template = t('chat.subagent.workingState', {
+        count: toolCount,
+        elapsed: ELAPSED_SENTINEL,
+      });
+      const idx = template.indexOf(ELAPSED_SENTINEL);
+      if (idx === -1) return template;
+      return (
+        <>
+          {template.slice(0, idx)}
+          <ElapsedTime startTime={subagent.startTime} endTime={subagent.endTime} />
+          {template.slice(idx + ELAPSED_SENTINEL.length)}
+        </>
+      );
     }
-    const iterText = subagent.iterations_used 
-      ? t(subagent.iterations_used > 1 ? 'chat.subagent.iterations_plural' : 'chat.subagent.iterations', { count: subagent.iterations_used }) 
+    const iterText = subagent.iterations_used
+      ? t(subagent.iterations_used > 1 ? 'chat.subagent.iterations_plural' : 'chat.subagent.iterations', { count: subagent.iterations_used })
       : '';
-    const toolText = toolCount > 0 
-      ? t(toolCount > 1 ? 'chat.turn.tools_plural' : 'chat.turn.tools', { count: toolCount }) 
+    const toolText = toolCount > 0
+      ? t(toolCount > 1 ? 'chat.turn.tools_plural' : 'chat.turn.tools', { count: toolCount })
       : '';
     const timeText =
       subagent.endTime && subagent.startTime ? formatTime(subagent.endTime - subagent.startTime) : '';
@@ -96,7 +103,7 @@ const SubagentCard = memo(function SubagentCard({ subagentId }: { subagentId: st
     if (toolText) parts.push(toolText);
     if (timeText) parts.push(timeText);
     return parts.join(' · ');
-  }, [subagent, toolCount, now, t]);
+  }, [subagent, toolCount, t]);
 
   const displayStr = subagent?.role_name || subagent?.id || subagentId;
   const idText = typeof displayStr === 'string' ? displayStr : JSON.stringify(displayStr);
@@ -122,7 +129,7 @@ const SubagentCard = memo(function SubagentCard({ subagentId }: { subagentId: st
         <span className="subagent-icon">{statusIcon}</span>
         <span className="subagent-id">{idText}</span>
         {hasPendingApproval && <span className="subagent-badge-pending">{t('chat.subagent.approvalRequired')}</span>}
-        <span className="subagent-status">{statusText}</span>
+        <span className="subagent-status">{statusNode}</span>
         <button className="subagent-view-btn" onClick={handleViewDetails} title={t('chat.subagent.viewDetails')}>
           {t('chat.subagent.viewDetails')} <ChevronRightIcon size={12} />
         </button>

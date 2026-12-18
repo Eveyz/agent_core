@@ -1054,10 +1054,6 @@
   color: var(--danger);
 }
 
-@keyframes spin {
-  to { transform: rotate(360deg); }
-}
-
 /* ── Files Changed Indicator ────────────────────────────────────── */
 .files-changed-card {
   width: 100%;
@@ -1432,11 +1428,14 @@
 .bash-details-output {
   margin: 0;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: calc(0.75rem * var(--prose-font-scale, 1));
   line-height: 1.45;
   tab-size: 8; /* terminal-default; keeps progress bars / columns aligned */
-  font-variant-ligatures: none; /* prevent --- === collapsing into fancy dashes */
-  font-feature-settings: "liga" 0, "calt" 0;
+  font-variant-ligatures: none; /* prevent --- === ### ... collapsing into shifted ligatures */
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
   /* Critical: preserve spaces / newlines; never collapse like normal text */
   white-space: pre;
 }

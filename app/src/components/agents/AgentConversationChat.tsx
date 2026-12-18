@@ -16,7 +16,7 @@ import {
   resolveChannelMentions,
   type SelectedAgentMention,
 } from "../chat/agentMentions";
-import { channelDisplayTitle } from "./channelDisplayTitle";
+import { channelDisplayTitle, channelWaitLabel, channelWorkStatus } from "./channelHelpers";
 import {
   createLiveTurn,
   foldPassedTurns,
@@ -36,8 +36,6 @@ import {
 } from "./conversationTurns";
 import { useConfirmDialog } from "../ui/DialogManager";
 import { ChannelSettingsModal } from "../ui/ChannelSettingsModal";
-import { channelWaitLabel } from "./channelWaitReason";
-import { channelWorkStatus } from "./channelWorkStatus";
 import { resolveAgentColor, shortModelLabel } from "./agentIdentity";
 import { ConversationHeader } from "./chat/ConversationHeader";
 import { RoomBoardBar } from "./chat/RoomBoardBar";
@@ -151,6 +149,7 @@ function channelViewSignature(view: AgentConversationView): string {
       .join(",") ?? "";
   const lastEntry = view.entries?.[view.entries.length - 1];
   const lastMessage = view.session.messages[view.session.messages.length - 1];
+  const ch = view.channel;
   return [
     view.messaging.next_sequence,
     view.session.messages.length,
@@ -166,6 +165,12 @@ function channelViewSignature(view: AgentConversationView): string {
     view.wait_reason ?? "",
     view.queued_runs?.length ?? 0,
     view.pending_messages?.length ?? 0,
+    ch?.title ?? "",
+    ch?.instructions ?? "",
+    ch?.lead_agent_id ?? "",
+    ch?.collaboration_mode ?? "",
+    ch?.members?.length ?? 0,
+    roomBoardSignature(view.room_board ?? null),
   ].join("|");
 }
 
@@ -196,11 +201,21 @@ export function AgentConversationChat({
   const routeCacheKey = channelId
     ? `channel:${channelId}`
     : `agent:${activeProjectId ?? "__adhoc_chat__"}:${agent.id}`;
-  const initialCached = getCachedConversation(routeCacheKey);
+  const initialCachedRef = useRef<{ key: string; entry: ReturnType<typeof getCachedConversation> } | null>(null);
+  if (initialCachedRef.current === null) {
+    initialCachedRef.current = {
+      key: routeCacheKey,
+      entry: getCachedConversation(routeCacheKey),
+    };
+  }
+  const initialCached =
+    initialCachedRef.current.key === routeCacheKey ? initialCachedRef.current.entry : undefined;
 
   const [view, setView] = useState<AgentConversationView | null>(
     () => initialCached?.view ?? null,
   );
+  const viewRef = useRef<AgentConversationView | null>(view);
+  viewRef.current = view;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [loading, setLoading] = useState(!initialCached);
   const [sending, setSending] = useState(false);
@@ -214,13 +229,13 @@ export function AgentConversationChat({
   const [finishedLiveTurns, setFinishedLiveTurns] = useState<LiveConversationTurn[]>([]);
   const [parallelLiveTurns, setParallelLiveTurns] = useState<LiveConversationTurn[]>([]);
   const [roomBoard, setRoomBoard] = useState<RoomBoard | null>(
-    () => initialCached?.roomBoard ?? null,
+    () => initialCached?.roomBoard ?? initialCached?.view.room_board ?? null,
   );
 
   const composerRef = useRef<ConversationComposerHandle>(null);
   const conversationIdRef = useRef<string | null>(initialCached?.view.conversation.id ?? null);
   const loadGenerationRef = useRef(0);
-  const liveStartedMessageCountRef = useRef(0);
+  const routeGenerationRef = useRef(0);
   const liveTurnRef = useRef<LiveConversationTurn | null>(null);
   liveTurnRef.current = liveTurn;
   const finishedLiveTurnsRef = useRef<LiveConversationTurn[]>([]);
@@ -376,20 +391,28 @@ export function AgentConversationChat({
             ? current
             : nextApprovals,
         );
-        setCachedConversation(routeCacheKey, result, roomBoardRef.current);
-        void invoke<RoomBoard>("get_channel_room_board", {
-          channelId: result.conversation.id,
-        })
-          .then((board) => {
-            if (generation === loadGenerationRef.current && board) {
-              setRoomBoard((current) =>
-                roomBoardSignature(current) === roomBoardSignature(board) ? current : board,
-              );
-              setCachedConversation(routeCacheKey, result, board);
-            }
+        setCachedConversation(routeCacheKey, result, result.room_board ?? roomBoardRef.current);
+        if (result.room_board !== undefined) {
+          const board = result.room_board;
+          if (board) {
+            setRoomBoard((current) =>
+              roomBoardSignature(current) === roomBoardSignature(board) ? current : board,
+            );
+          }
+        } else {
+          void invoke<RoomBoard>("get_channel_room_board", {
+            channelId: result.conversation.id,
           })
-          .catch(() => undefined);
-        window.dispatchEvent(new Event("agent-conversations-changed"));
+            .then((board) => {
+              if (generation === loadGenerationRef.current && board) {
+                setRoomBoard((current) =>
+                  roomBoardSignature(current) === roomBoardSignature(board) ? current : board,
+                );
+                setCachedConversation(routeCacheKey, result, board);
+              }
+            })
+            .catch(() => undefined);
+        }
       } catch (reason) {
         if (generation !== loadGenerationRef.current) return;
         setError(String(reason));
@@ -400,8 +423,12 @@ export function AgentConversationChat({
     [activeProjectId, agent.id, channelId, routeCacheKey],
   );
 
+  const clearStreamBatchRef = useRef<(() => void) | null>(null);
+
   useEffect(() => {
+    routeGenerationRef.current += 1;
     const cached = getCachedConversation(routeCacheKey);
+    clearStreamBatchRef.current?.();
     channelEntryCacheRef.current.clear();
     conversationItemCacheRef.current.clear();
     setView(cached?.view ?? null);
@@ -412,16 +439,20 @@ export function AgentConversationChat({
     setPendingUserMessage(null);
     setPendingApprovals(cached?.view.approvals ?? []);
     setResolvingApprovals({});
+    liveTurnRef.current = null;
+    finishedLiveTurnsRef.current = [];
+    parallelLiveTurnsRef.current = [];
     setLiveTurn(null);
     setFinishedLiveTurns([]);
     setParallelLiveTurns([]);
-    liveStartedMessageCountRef.current = 0;
     conversationIdRef.current = cached?.view.conversation.id ?? null;
     overlayQueueRef.current = [];
     pendingPostRef.current = null;
     void loadConversation(Boolean(cached));
     return () => {
+      routeGenerationRef.current += 1;
       loadGenerationRef.current += 1;
+      clearStreamBatchRef.current?.();
     };
   }, [loadConversation, routeCacheKey]);
 
@@ -457,14 +488,31 @@ export function AgentConversationChat({
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let mounted = true;
-    let pendingBatch: Array<{ agentId: string; turnId: string; event: unknown }> = [];
+    let pendingBatch: Array<{
+      conversationId: string;
+      agentId: string;
+      turnId: string;
+      event: unknown;
+    }> = [];
     let rafId: number | null = null;
+
+    clearStreamBatchRef.current = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      pendingBatch = [];
+    };
 
     const flushBatch = () => {
       rafId = null;
       if (!mounted || pendingBatch.length === 0) return;
-      const batch = pendingBatch;
+      const activeConvId = conversationIdRef.current;
+      const batch = activeConvId
+        ? pendingBatch.filter((item) => item.conversationId === activeConvId)
+        : [];
       pendingBatch = [];
+      if (batch.length === 0) return;
       if (isParallelWaveRef.current) {
         let nextParallel = parallelLiveTurnsRef.current;
         for (const incoming of batch) {
@@ -504,35 +552,56 @@ export function AgentConversationChat({
       rafId = requestAnimationFrame(flushBatch);
     };
 
-    void listen<{
+    type ChannelEventItem = {
       conversation_id?: string;
       channel_id?: string;
       agent_id?: string;
       turn_id?: string;
       event?: unknown;
       run_updated?: boolean;
-    }>("agent-conversation-event", (event) => {
+    };
+
+    const handleIncomingItems = (items: ChannelEventItem[]) => {
       if (!mounted) return;
-      const targetId = event.payload.conversation_id ?? event.payload.channel_id;
-      if (!targetId || targetId !== conversationIdRef.current) return;
-      if (event.payload.run_updated || !event.payload.event) {
+      let needsRefresh = false;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (!item) continue;
+        const targetId = item.conversation_id ?? item.channel_id;
+        if (!targetId || targetId !== conversationIdRef.current) continue;
+        if (item.run_updated || !item.event) {
+          needsRefresh = true;
+          continue;
+        }
+        pendingBatch.push({
+          conversationId: targetId,
+          agentId: item.agent_id ?? "",
+          turnId: item.turn_id ?? "",
+          event: item.event,
+        });
+      }
+      if (needsRefresh) {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
         flushBatch();
         refreshNowRef.current?.();
-        window.dispatchEvent(new Event("agent-conversations-changed"));
-        return;
+      } else if (pendingBatch.length > 0) {
+        scheduleFlush();
       }
-      pendingBatch.push({
-        agentId: event.payload.agent_id ?? "",
-        turnId: event.payload.turn_id ?? "",
-        event: event.payload.event,
-      });
-      scheduleFlush();
+    };
+
+    void listen<ChannelEventItem[]>("agent-conversation-event-batch", (event) => {
+      if (!mounted || !Array.isArray(event.payload)) return;
+      handleIncomingItems(event.payload);
     }).then((dispose) => {
       if (mounted) unlisten = dispose;
       else dispose();
     });
     return () => {
       mounted = false;
+      clearStreamBatchRef.current = null;
       if (rafId !== null) cancelAnimationFrame(rafId);
       rafId = null;
       pendingBatch = [];
@@ -540,57 +609,77 @@ export function AgentConversationChat({
     };
   }, []);
 
-  // Smart polling: poll only when a run is active or agent is working; plus focus & event refresh
+  // Event-driven refresh with trailing-refresh coalescing (never drops mid-flight
+  // run_updated notifications) + slow 4s safety fallback ONLY while a run is active.
   useEffect(() => {
     if (!view) return;
     let cancelled = false;
     let refreshing = false;
+    let pendingRefresh = false;
 
     const refresh = async () => {
-      if (refreshing || cancelled) return;
+      if (cancelled) return;
+      if (refreshing) {
+        pendingRefresh = true;
+        return;
+      }
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       refreshing = true;
       try {
-        const openId = channelId ?? conversationIdRef.current ?? view.conversation.id;
-        const result = await invoke<AgentConversationView>("open_agent_channel", {
-          channelId: openId,
-        });
-        if (cancelled) return;
-        conversationIdRef.current = result.conversation.id;
-        const nextApprovals = result.approvals ?? [];
-        setPendingApprovals((current) =>
-          approvalsSignature(current) === approvalsSignature(nextApprovals)
-            ? current
-            : nextApprovals,
-        );
-        let viewChanged = false;
-        setView((current) => {
-          if (current && channelViewSignature(current) === channelViewSignature(result)) {
-            return current;
+        do {
+          pendingRefresh = false;
+          const openId = channelId ?? conversationIdRef.current ?? view.conversation.id;
+          const result = await invoke<AgentConversationView>("open_agent_channel", {
+            channelId: openId,
+          });
+          if (cancelled) return;
+          conversationIdRef.current = result.conversation.id;
+          const nextApprovals = result.approvals ?? [];
+          setPendingApprovals((current) =>
+            approvalsSignature(current) === approvalsSignature(nextApprovals)
+              ? current
+              : nextApprovals,
+          );
+          const currentView = viewRef.current;
+          const viewChanged =
+            !currentView || channelViewSignature(currentView) !== channelViewSignature(result);
+          if (viewChanged) {
+            setView(result);
           }
-          viewChanged = true;
-          window.dispatchEvent(new Event("agent-conversations-changed"));
-          return result;
-        });
-        if (viewChanged) {
-          setCachedConversation(routeCacheKey, result, roomBoardRef.current);
-        }
-        if (viewChanged || runIsActive || agentIsWorking) {
-          void invoke<RoomBoard>("get_channel_room_board", {
-            channelId: result.conversation.id,
-          })
-            .then((board) => {
-              if (!cancelled && board) {
-                setRoomBoard((current) =>
-                  roomBoardSignature(current) === roomBoardSignature(board) ? current : board,
-                );
-                setCachedConversation(routeCacheKey, result, board);
-              }
+          const embeddedBoard = result.room_board;
+          if (embeddedBoard !== undefined) {
+            if (embeddedBoard) {
+              setRoomBoard((current) =>
+                roomBoardSignature(current) === roomBoardSignature(embeddedBoard)
+                  ? current
+                  : embeddedBoard,
+              );
+            }
+            if (viewChanged) {
+              setCachedConversation(
+                routeCacheKey,
+                result,
+                embeddedBoard ?? roomBoardRef.current,
+              );
+            }
+          } else if (viewChanged) {
+            setCachedConversation(routeCacheKey, result, roomBoardRef.current);
+            void invoke<RoomBoard>("get_channel_room_board", {
+              channelId: result.conversation.id,
             })
-            .catch(() => undefined);
-        }
+              .then((board) => {
+                if (!cancelled && board) {
+                  setRoomBoard((current) =>
+                    roomBoardSignature(current) === roomBoardSignature(board) ? current : board,
+                  );
+                  setCachedConversation(routeCacheKey, result, board);
+                }
+              })
+              .catch(() => undefined);
+          }
+        } while (pendingRefresh && !cancelled);
       } catch {
-        // Suppress transient network/IPC errors during polling
+        // Suppress transient network/IPC errors during refresh
       } finally {
         refreshing = false;
       }
@@ -604,8 +693,8 @@ export function AgentConversationChat({
     window.addEventListener("focus", handleFocus);
 
     let timer: number | undefined;
-    if (runIsActive || agentIsWorking) {
-      timer = window.setInterval(() => void refresh(), 1500);
+    if (runIsActive) {
+      timer = window.setInterval(() => void refresh(), 4000);
     }
 
     return () => {
@@ -614,14 +703,13 @@ export function AgentConversationChat({
       window.removeEventListener("focus", handleFocus);
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [agentIsWorking, channelId, routeCacheKey, runIsActive, view?.conversation.id]);
+  }, [channelId, routeCacheKey, runIsActive, view?.conversation.id]);
 
   useEffect(() => {
     if ((sending || hasWorkingPeerTask) && !liveTurn) {
-      liveStartedMessageCountRef.current = view?.session.messages.length ?? 0;
       setLiveTurn(createLiveTurn("pending"));
     }
-  }, [hasWorkingPeerTask, liveTurn, sending, view?.session.messages.length]);
+  }, [hasWorkingPeerTask, liveTurn, sending]);
 
   useEffect(() => {
     if (!runIsActive && !sending && parallelLiveTurns.length > 0) {
@@ -654,7 +742,7 @@ export function AgentConversationChat({
     for (let index = conversationItems.length - 1; index >= 0; index -= 1) {
       const item = conversationItems[index];
       if (item.type === "user") return item.key;
-      if (item.type === "system" || item.type === "card" || item.type === "pass_fold") continue;
+      if (item.type === "system" || item.type === "card") continue;
       return null;
     }
     return null;
@@ -713,9 +801,11 @@ export function AgentConversationChat({
           if (!joined) return;
         }
       }
+      const sendRouteGen = routeGenerationRef.current;
+      const targetConvId = view.conversation.id;
+      const targetCacheKey = routeCacheKey;
       setSending(true);
       setPendingUserMessage(text);
-      liveStartedMessageCountRef.current = view.session.messages.length;
       setError(null);
       onClearDraft();
       setFinishedLiveTurns([]);
@@ -727,18 +817,27 @@ export function AgentConversationChat({
         const result = await invoke<AgentConversationSendResult>(
           "send_agent_conversation_message",
           {
-            conversationId: view.conversation.id,
+            conversationId: targetConvId,
             input: text,
             agentMentions: mentions.length ? mentions : undefined,
             idempotencyKey,
           },
         );
+        // Always update the sent channel's cache, but only mutate live UI if still on the same channel.
+        setCachedConversation(
+          targetCacheKey,
+          result.view,
+          result.view.room_board ?? null,
+        );
+        if (sendRouteGen !== routeGenerationRef.current) return;
         pendingPostRef.current = null;
         setView(result.view);
-        setCachedConversation(routeCacheKey, result.view, roomBoardRef.current);
+        if (result.view.room_board) {
+          setRoomBoard(result.view.room_board);
+        }
         setPendingUserMessage(null);
-        window.dispatchEvent(new Event("agent-conversations-changed"));
       } catch (reason) {
+        if (sendRouteGen !== routeGenerationRef.current) return;
         setPendingUserMessage(null);
         setLiveTurn(null);
         setFinishedLiveTurns([]);
@@ -746,7 +845,9 @@ export function AgentConversationChat({
         setError(String(reason));
         await loadConversation(true);
       } finally {
-        setSending(false);
+        if (sendRouteGen === routeGenerationRef.current) {
+          setSending(false);
+        }
       }
     },
     [agents, agentsById, confirm, loadConversation, memberIds, routeCacheKey, sending, view],
@@ -758,6 +859,7 @@ export function AgentConversationChat({
       choice: string,
       options?: { feedback?: string; usePrefix?: boolean },
     ) => {
+      const actionRouteGen = routeGenerationRef.current;
       const approvalKey = `${approval.turn_id}:${approval.prompt_id}`;
       setResolvingApprovals((current) => ({ ...current, [approvalKey]: choice }));
       try {
@@ -769,18 +871,22 @@ export function AgentConversationChat({
         if (options?.feedback !== undefined) payload.feedback = options.feedback;
         if (options?.usePrefix !== undefined) payload.usePrefix = options.usePrefix;
         await invoke("approve_agent_conversation_tool", payload);
+        if (actionRouteGen !== routeGenerationRef.current) return;
         setPendingApprovals((current) =>
           current.filter((candidate) => candidate.prompt_id !== approval.prompt_id),
         );
       } catch (reason) {
+        if (actionRouteGen !== routeGenerationRef.current) return;
         setError(String(reason));
       } finally {
-        setResolvingApprovals((current) => {
-          if (!(approvalKey in current)) return current;
-          const next = { ...current };
-          delete next[approvalKey];
-          return next;
-        });
+        if (actionRouteGen === routeGenerationRef.current) {
+          setResolvingApprovals((current) => {
+            if (!(approvalKey in current)) return current;
+            const next = { ...current };
+            delete next[approvalKey];
+            return next;
+          });
+        }
       }
     },
     [],
@@ -788,14 +894,19 @@ export function AgentConversationChat({
 
   const stopRun = useCallback(async () => {
     if (!view) return;
+    const actionRouteGen = routeGenerationRef.current;
     try {
       await invoke("stop_channel_run", {
         channelId: view.conversation.id,
         runId: view.active_run?.run.id,
       });
-      await loadConversation(true);
+      if (actionRouteGen === routeGenerationRef.current) {
+        await loadConversation(true);
+      }
     } catch (reason) {
-      setError(String(reason));
+      if (actionRouteGen === routeGenerationRef.current) {
+        setError(String(reason));
+      }
     }
   }, [loadConversation, view]);
 
@@ -805,15 +916,20 @@ export function AgentConversationChat({
       (item) => item.status === "interrupted" || item.status === "failed",
     );
     if (!view || !run || !turn) return;
+    const actionRouteGen = routeGenerationRef.current;
     try {
       await invoke("retry_channel_turn", {
         channelId: view.conversation.id,
         runId: run.run.id,
         turnId: turn.id,
       });
-      await loadConversation(true);
+      if (actionRouteGen === routeGenerationRef.current) {
+        await loadConversation(true);
+      }
     } catch (reason) {
-      setError(String(reason));
+      if (actionRouteGen === routeGenerationRef.current) {
+        setError(String(reason));
+      }
     }
   }, [loadConversation, view]);
 
@@ -887,11 +1003,7 @@ export function AgentConversationChat({
     void invoke("mark_channel_read", {
       channelId: id,
       sequence,
-    })
-      .then(() => {
-        window.dispatchEvent(new Event("agent-conversations-changed"));
-      })
-      .catch(() => undefined);
+    }).catch(() => undefined);
   }, []);
 
   const maxEntrySequence = useMemo(() => {
@@ -940,7 +1052,6 @@ export function AgentConversationChat({
         setCachedConversation(routeCacheKey, updated, roomBoardRef.current);
         return updated;
       });
-      window.dispatchEvent(new Event("agent-conversations-changed"));
     },
     [routeCacheKey],
   );
@@ -990,7 +1101,7 @@ export function AgentConversationChat({
         onOpenSettings={handleOpenSettings}
       />
 
-      <RoomBoardBar board={roomBoard} />
+      <RoomBoardBar key={routeCacheKey} board={roomBoard} />
 
       <ConversationTimeline
         conversationKey={conversationKey}

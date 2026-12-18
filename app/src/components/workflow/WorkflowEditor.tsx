@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { useStore } from 'react-redux';
 import {
   addEdge,
@@ -42,13 +43,14 @@ import {
   saveStudioWorkflow,
   sendWorkflowSignal,
   setInspectorTab,
-  setSelectedEdgeId,
   setSelectedNodeId,
   updateDraftMeta,
   updateStudioStep,
   validateStudioWorkflow,
+  workflowStateReceived,
   type InspectorTab,
 } from '../../features/workflow/workflowSlice';
+import { workflowStreamStore } from '../../features/workflow/workflowStreamStore';
 import {
   reactFlowToDraft,
   type StudioNodeData,
@@ -61,6 +63,7 @@ import { useWorkflowEventListener } from '../../features/workflow/useWorkflowEve
 import type {
   DraftStep,
   DraftStepKind,
+  RunObservation,
   WorkflowDraftSpec,
   WorkflowLibraryEntry,
   WorkflowTemplate,
@@ -117,18 +120,16 @@ const ConnectedWorkflowCanvas = memo(function ConnectedWorkflowCanvas({
   onEdgesChange,
   onConnect,
   onNodeClick,
-  onEdgeClick,
   onPaneClick,
   onDropBlock,
   onQuickAddFirst,
   onQuickAddNext,
   onQuickAddParallel,
 }: {
-  onNodesChange: (changes: NodeChange[]) => void;
+  onNodesChange: (changes: NodeChange[], latestNodes?: Node[]) => void;
   onEdgesChange: (changes: EdgeChange[]) => void;
   onConnect: (params: Connection) => void;
   onNodeClick: (_: unknown, node: Node) => void;
-  onEdgeClick: (_: unknown, edge: Edge) => void;
   onPaneClick: () => void;
   onDropBlock: (
     payload: { kind: DraftStepKind; agentId?: string },
@@ -141,7 +142,7 @@ const ConnectedWorkflowCanvas = memo(function ConnectedWorkflowCanvas({
   const store = useStore<RootState>();
   const nodes = useAppSelector((s) => s.workflow.nodes);
   const edges = useAppSelector((s) => s.workflow.edges);
-  const graphStructureVersion = useAppSelector((s) => s.workflow.graphStructureVersion);
+  const topologyVersion = useAppSelector((s) => s.workflow.topologyVersion);
   const nodeStatusById = useAppSelector((s) => s.workflow.nodeStatusById);
 
   const canvasActions = useMemo(
@@ -149,7 +150,7 @@ const ConnectedWorkflowCanvas = memo(function ConnectedWorkflowCanvas({
     [onQuickAddNext, onQuickAddParallel],
   );
 
-  // Recomputed ONLY on structural edits (add/delete/updateStep), never during 60fps drag!
+  // Recomputed ONLY on topology edits (add/delete/rename/kind), never on drag frames or prompt typing!
   const routerNodeIds = useMemo(() => {
     const ids = new Set<string>();
     const currentNodes = store.getState().workflow.nodes;
@@ -160,7 +161,7 @@ const ConnectedWorkflowCanvas = memo(function ConnectedWorkflowCanvas({
     }
     return ids;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [graphStructureVersion, store]);
+  }, [topologyVersion, store]);
 
   const displayEdges: Edge[] = useMemo(() => {
     return edges.map((edge) => {
@@ -197,7 +198,6 @@ const ConnectedWorkflowCanvas = memo(function ConnectedWorkflowCanvas({
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
         onNodeClick={onNodeClick}
-        onEdgeClick={onEdgeClick}
         onPaneClick={onPaneClick}
         onDropBlock={onDropBlock}
         onQuickAddFirst={onQuickAddFirst}
@@ -353,11 +353,12 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
 
   const agents = useAppSelector((s) => s.agents.agents);
   const activeProjectId = useAppSelector((s) => s.project.activeProjectId);
-  const activeSessionId = useAppSelector((s) => s.project.activeSessionId);
   const projects = useAppSelector((s) => s.project.projects);
 
   const [showPalette, setShowPalette] = useState(true);
   const [testPromptsByWorkflow, setTestPromptsByWorkflow] = useState<Record<string, string>>({});
+  const testPromptsByWorkflowRef = useRef(testPromptsByWorkflow);
+  testPromptsByWorkflowRef.current = testPromptsByWorkflow;
   const [runProjectId, setRunProjectId] = useState<string>(activeProjectId ?? '');
   const [pendingDelete, setPendingDelete] = useState<WorkflowLibraryEntry | null>(null);
   const deleteDialogRef = useRef<HTMLDialogElement>(null);
@@ -377,7 +378,25 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
 
   useEffect(() => {
     void dispatch(fetchAgents());
-  }, [dispatch]);
+    // Re-sync active run snapshot if user navigated away from Workflows while executing and returned.
+    const wf = store.getState().workflow;
+    if (wf.activeRunId && wf.isExecuting) {
+      let active = true;
+      void invoke<RunObservation>('observe_workflow_run', {
+        runId: wf.activeRunId,
+        afterSequence: null,
+      })
+        .then((obs) => {
+          if (active && obs?.snapshot) {
+            dispatch(workflowStateReceived({ snapshot: obs.snapshot }));
+          }
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }
+  }, [dispatch, store]);
 
   useEffect(() => {
     void dispatch(
@@ -414,9 +433,8 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
 
   // ── Canvas Interaction Handlers (NO ghost dirty on dimensions/select!) ──
   const handleNodesChange = useCallback(
-    (changes: NodeChange[]) => {
-      const current = store.getState().workflow.nodes;
-      const next = applyNodeChanges(changes, current);
+    (changes: NodeChange[], latestNodes?: Node[]) => {
+      const next = latestNodes ?? applyNodeChanges(changes, store.getState().workflow.nodes);
       const structural = changes.some((c) => c.type === 'remove' || c.type === 'add');
       const moved = changes.some((c) => c.type === 'position' && c.dragging === false);
       dispatch(
@@ -465,16 +483,8 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
     [dispatch],
   );
 
-  const handleEdgeClick = useCallback(
-    (_: unknown, edge: Edge) => {
-      dispatch(setSelectedEdgeId(edge.id));
-    },
-    [dispatch],
-  );
-
   const handlePaneClick = useCallback(() => {
     dispatch(setSelectedNodeId(null));
-    dispatch(setSelectedEdgeId(null));
   }, [dispatch]);
 
   const getExistingKeys = useCallback(
@@ -565,12 +575,12 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
     ) => {
       const existing = getExistingKeys();
       const savedAgent = payload.agentId
-        ? agents.find((a) => a.id === payload.agentId)
+        ? store.getState().agents.agents.find((a) => a.id === payload.agentId)
         : undefined;
       const step = createDefaultStep(payload.kind, existing, { savedAgent });
       dispatch(addStudioStep({ step, position }));
     },
-    [agents, dispatch, getExistingKeys],
+    [dispatch, getExistingKeys, store],
   );
 
   // ── Lifecycle Actions ────────────────────────────────────────────
@@ -596,21 +606,25 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
     if (!activeWorkflowId) return;
     const synced = buildCurrentDraft();
     if (!synced) return;
-    const validationResult = await dispatch(validateStudioWorkflow(synced)).unwrap();
-    if (!validationResult.valid) return;
-    const saved = await dispatch(
-      saveStudioWorkflow({
-        workflowId: activeWorkflowId,
-        draft: synced,
-      }),
-    ).unwrap();
-    await dispatch(
-      publishStudioWorkflow({
-        workflowId: saved.workflow_id,
-        draftId: saved.draft_id,
-        expectedVersion: saved.draft_version,
-      }),
-    ).unwrap();
+    try {
+      const validationResult = await dispatch(validateStudioWorkflow(synced)).unwrap();
+      if (!validationResult.valid) return;
+      const saved = await dispatch(
+        saveStudioWorkflow({
+          workflowId: activeWorkflowId,
+          draft: synced,
+        }),
+      ).unwrap();
+      await dispatch(
+        publishStudioWorkflow({
+          workflowId: saved.workflow_id,
+          draftId: saved.draft_id,
+          expectedVersion: saved.draft_version,
+        }),
+      ).unwrap();
+    } catch {
+      // Slice rejected handlers already populate status/error banners.
+    }
   }, [activeWorkflowId, buildCurrentDraft, dispatch]);
 
   const currentTestPrompt = activeWorkflowId
@@ -622,21 +636,25 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
     const synced = buildCurrentDraft();
     if (!synced) return;
 
-    // Validate & auto-save before running so history & definitions stay consistent
-    const validationResult = await dispatch(validateStudioWorkflow(synced)).unwrap();
-    if (!validationResult.valid) return;
+    try {
+      // Validate & auto-save before running so history & definitions stay consistent
+      const validationResult = await dispatch(validateStudioWorkflow(synced)).unwrap();
+      if (!validationResult.valid) return;
 
-    if (store.getState().workflow.dirty) {
-      await dispatch(
-        saveStudioWorkflow({
-          workflowId: activeWorkflowId,
-          draft: synced,
-        }),
-      ).unwrap();
+      if (store.getState().workflow.dirty) {
+        await dispatch(
+          saveStudioWorkflow({
+            workflowId: activeWorkflowId,
+            draft: synced,
+          }),
+        ).unwrap();
+      }
+    } catch {
+      return;
     }
 
     const promptText =
-      (testPromptsByWorkflow[activeWorkflowId] ?? '').trim() ||
+      (testPromptsByWorkflowRef.current[activeWorkflowId] ?? '').trim() ||
       'Execute this workflow and produce a concise result.';
 
     // Allow users to enter raw JSON object OR plain natural-language text
@@ -649,27 +667,24 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
       }
     }
 
-    const selectedProject = projects.find((p) => p.id === runProjectId);
+    const selectedProject = store.getState().project.projects.find((p) => p.id === runProjectId);
 
     void dispatch(
       runStudioWorkflow({
         workflowId: activeWorkflowId,
         draft: synced,
         input: inputPayload,
-        sessionId: activeSessionId,
+        sessionId: store.getState().project.activeSessionId,
         projectId: selectedProject?.id ?? null,
         workspace: selectedProject?.path ?? null,
       }),
     );
   }, [
-    activeSessionId,
     activeWorkflowId,
     buildCurrentDraft,
     dispatch,
-    projects,
     runProjectId,
     store,
-    testPromptsByWorkflow,
   ]);
 
   const handleStop = useCallback(() => {
@@ -685,7 +700,10 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
   );
 
   const handleTogglePalette = useCallback(() => setShowPalette((v) => !v), []);
-  const handleBackToHub = useCallback(() => dispatch(exitToHub()), [dispatch]);
+  const handleBackToHub = useCallback(() => {
+    workflowStreamStore.clear();
+    dispatch(exitToHub());
+  }, [dispatch]);
   const handleAutoLayout = useCallback(() => dispatch(autoLayoutCanvas()), [dispatch]);
   const handleNameChange = useCallback(
     (name: string) => dispatch(updateDraftMeta({ name })),
@@ -909,7 +927,6 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
                 onEdgesChange={handleEdgesChange}
                 onConnect={handleConnect}
                 onNodeClick={handleNodeClick}
-                onEdgeClick={handleEdgeClick}
                 onPaneClick={handlePaneClick}
                 onDropBlock={handleDropBlock}
                 onQuickAddFirst={handleQuickAddFirst}
@@ -947,60 +964,63 @@ export function WorkflowEditor({ onContinueInChat }: WorkflowEditorProps) {
                 })}
               </div>
 
-              <div
-                role="tabpanel"
-                aria-labelledby={`${tabIdPrefix}-tab-config`}
-                className="wf-tabpanel"
-                hidden={inspectorTab !== 'config'}
-              >
-                <ConnectedStepConfigPanel
-                  entry={activeEntry}
-                  draft={draft}
-                  agents={agents}
-                  isExecuting={isExecuting}
-                  onUpdateStep={handleUpdateStep}
-                  onDeleteStep={handleDeleteStep}
-                  onUpdateDraftMeta={handleUpdateDraftMeta}
-                  onContinueInChat={onContinueInChat}
-                  onRequestDeleteWorkflow={handleRequestDeleteActive}
-                />
-              </div>
+              {inspectorTab === 'config' && (
+                <div
+                  role="tabpanel"
+                  aria-labelledby={`${tabIdPrefix}-tab-config`}
+                  className="wf-tabpanel"
+                >
+                  <ConnectedStepConfigPanel
+                    entry={activeEntry}
+                    draft={draft}
+                    agents={agents}
+                    isExecuting={isExecuting}
+                    onUpdateStep={handleUpdateStep}
+                    onDeleteStep={handleDeleteStep}
+                    onUpdateDraftMeta={handleUpdateDraftMeta}
+                    onContinueInChat={onContinueInChat}
+                    onRequestDeleteWorkflow={handleRequestDeleteActive}
+                  />
+                </div>
+              )}
 
-              <div
-                role="tabpanel"
-                aria-labelledby={`${tabIdPrefix}-tab-run`}
-                className="wf-tabpanel"
-                hidden={inspectorTab !== 'run'}
-              >
-                <ConnectedTestRunSandbox
-                  draft={draft}
-                  isActive={inspectorTab === 'run'}
-                  onSelectNode={handleSelectNode}
-                  projects={projects}
-                  selectedProjectId={runProjectId}
-                  onChangeProjectId={setRunProjectId}
-                  testPrompt={currentTestPrompt}
-                  onChangeTestPrompt={handleChangeTestPrompt}
-                  onRun={handleSandboxRun}
-                  onStop={handleStop}
-                  onSendApproval={handleSendApproval}
-                  onResolveToolApproval={handleResolveToolApproval}
-                />
-              </div>
+              {inspectorTab === 'run' && (
+                <div
+                  role="tabpanel"
+                  aria-labelledby={`${tabIdPrefix}-tab-run`}
+                  className="wf-tabpanel"
+                >
+                  <ConnectedTestRunSandbox
+                    draft={draft}
+                    isActive={true}
+                    onSelectNode={handleSelectNode}
+                    projects={projects}
+                    selectedProjectId={runProjectId}
+                    onChangeProjectId={setRunProjectId}
+                    testPrompt={currentTestPrompt}
+                    onChangeTestPrompt={handleChangeTestPrompt}
+                    onRun={handleSandboxRun}
+                    onStop={handleStop}
+                    onSendApproval={handleSendApproval}
+                    onResolveToolApproval={handleResolveToolApproval}
+                  />
+                </div>
+              )}
 
-              <div
-                role="tabpanel"
-                aria-labelledby={`${tabIdPrefix}-tab-history`}
-                className="wf-tabpanel"
-                hidden={inspectorTab !== 'history'}
-              >
-                <RunHistoryPanel
-                  entry={activeEntry}
-                  onRefresh={handleRefreshHistory}
-                  onSelectRun={handleSelectRun}
-                  onContinueInChat={onContinueInChat}
-                />
-              </div>
+              {inspectorTab === 'history' && (
+                <div
+                  role="tabpanel"
+                  aria-labelledby={`${tabIdPrefix}-tab-history`}
+                  className="wf-tabpanel"
+                >
+                  <RunHistoryPanel
+                    entry={activeEntry}
+                    onRefresh={handleRefreshHistory}
+                    onSelectRun={handleSelectRun}
+                    onContinueInChat={onContinueInChat}
+                  />
+                </div>
+              )}
             </aside>
           </div>
         </>

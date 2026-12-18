@@ -1,4 +1,4 @@
-import { useState, useCallback } from 'react';
+import { useState, useEffect } from 'react';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import PencilIcon from 'lucide-react/dist/esm/icons/pencil.mjs';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
@@ -23,22 +23,28 @@ export function SessionTitle({
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleEditValue, setTitleEditValue] = useState('');
 
-  const startEditingTitle = useCallback(() => {
+  // Cancel any in-progress rename when switching sessions so Enter never renames the newly selected session.
+  useEffect(() => {
+    setIsEditingTitle(false);
+    setTitleEditValue('');
+  }, [activeSessionId]);
+
+  const startEditingTitle = () => {
     setTitleEditValue(sessionTitle || 'New Session');
     setIsEditingTitle(true);
-  }, [sessionTitle]);
+  };
 
-  const commitTitleEdit = useCallback(() => {
+  const commitTitleEdit = () => {
     const trimmed = titleEditValue.trim();
     if (trimmed && activeSessionId && activeProjectId) {
       dispatch(renameSession({ sessionId: activeSessionId, projectId: activeProjectId, newTitle: trimmed }));
     }
     setIsEditingTitle(false);
-  }, [dispatch, titleEditValue, activeSessionId, activeProjectId]);
+  };
 
-  const cancelTitleEdit = useCallback(() => {
+  const cancelTitleEdit = () => {
     setIsEditingTitle(false);
-  }, []);
+  };
 
   return (
     <div className="header-title">
@@ -49,8 +55,14 @@ export function SessionTitle({
             value={titleEditValue}
             onChange={(e) => setTitleEditValue(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter') commitTitleEdit();
-              if (e.key === 'Escape') cancelTitleEdit();
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitTitleEdit();
+              }
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                cancelTitleEdit();
+              }
             }}
             autoFocus
           />

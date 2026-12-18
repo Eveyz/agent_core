@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import previewReducer, {
-  previewEventReceived,
+  previewEventsBatch,
   previewOpenedFromTool,
-  setActivePreview,
+  stopPreview,
 } from './previewSlice';
 
 describe('previewSlice', () => {
-  it('tracks reload revisions from preview events', () => {
+  it('tracks reload revisions and batches log lines from preview events', () => {
     const initial = previewReducer(undefined, { type: 'init' });
     const withPreview = previewReducer(
       {
@@ -24,23 +24,29 @@ describe('previewSlice', () => {
         },
         activePreviewId: 'abc',
       },
-      previewEventReceived({
-        v: 1,
-        type: 'reload',
-        preview_id: 'abc',
-        revision: 3,
-        paths: ['index.html'],
-      }),
+      previewEventsBatch([
+        {
+          v: 1,
+          type: 'reload',
+          preview_id: 'abc',
+          revision: 3,
+          paths: ['index.html'],
+        },
+        {
+          v: 1,
+          type: 'log',
+          preview_id: 'abc',
+          stream: 'stdout',
+          line: 'ready in 120ms',
+        },
+      ]),
     );
     expect(withPreview.byId.abc?.revision).toBe(3);
-  });
+    expect(withPreview.logs.abc).toEqual(['[stdout] ready in 120ms']);
 
-  it('clears active preview id', () => {
-    const state = previewReducer(
-      { ...previewReducer(undefined, { type: 'init' }), activePreviewId: 'abc' },
-      setActivePreview(null),
-    );
-    expect(state.activePreviewId).toBeNull();
+    const stopped = previewReducer(withPreview, stopPreview.fulfilled('abc', 'req-1', 'abc'));
+    expect(stopped.activePreviewId).toBeNull();
+    expect(stopped.logs.abc).toBeUndefined();
   });
 
   it('opens panel when agent preview tool returns a descriptor', () => {

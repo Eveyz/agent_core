@@ -7,14 +7,16 @@ import RefreshIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
 import { useSkills } from '../../hooks/useSkills';
 
 export default function SkillsTab() {
-  const { skills, loading, refresh, invalidate } = useSkills();
+  const { skills, loading, refreshFromDisk } = useSkills();
   const [refreshing, setRefreshing] = useState(false);
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await invalidate();
-    await refresh();
-    setRefreshing(false);
+    try {
+      await refreshFromDisk();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   return (
@@ -31,7 +33,7 @@ export default function SkillsTab() {
             title="Refresh skills"
             style={{ opacity: loading || refreshing ? 0.5 : 1 }}
           >
-            <RefreshIcon size={14} className={refreshing ? 'spinning' : ''} />
+            <RefreshIcon size={14} className={refreshing ? 'animate-spin' : ''} />
           </button>
         </div>
 
@@ -47,9 +49,9 @@ export default function SkillsTab() {
           </div>
         ) : (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '16px', marginTop: '16px' }}>
-            {skills.map((skill, i) => (
-              <div key={i} style={{ 
-                background: 'var(--bg-tertiary)', 
+            {skills.map((skill) => (
+              <div key={skill.name} style={{ 
+                background: 'var(--bg-elevated, var(--bg-secondary))', 
                 border: '1px solid var(--border-color)', 
                 borderRadius: '8px', 
                 padding: '16px',

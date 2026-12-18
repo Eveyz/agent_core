@@ -1,5 +1,6 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  applyNodeChanges,
   Background,
   Controls,
   MiniMap,
@@ -19,11 +20,10 @@ import type { DraftStepKind } from '../../features/workflow/types';
 interface WorkflowCanvasProps {
   nodes: Node[];
   edges: Edge[];
-  onNodesChange: (changes: NodeChange[]) => void;
+  onNodesChange: (changes: NodeChange[], latestNodes?: Node[]) => void;
   onEdgesChange: (changes: EdgeChange[]) => void;
   onConnect: (params: Connection) => void;
   onNodeClick: (_: unknown, node: Node) => void;
-  onEdgeClick: (_: unknown, edge: Edge) => void;
   onPaneClick: () => void;
   onDropBlock: (
     payload: { kind: DraftStepKind; agentId?: string },
@@ -42,13 +42,46 @@ export const WorkflowCanvas = memo(function WorkflowCanvas({
   onEdgesChange,
   onConnect,
   onNodeClick,
-  onEdgeClick,
   onPaneClick,
   onDropBlock,
   onQuickAddFirst,
 }: WorkflowCanvasProps) {
   const { screenToFlowPosition } = useReactFlow();
   const containerRef = useRef<HTMLDivElement>(null);
+
+  // Keep 60fps drag positions local so dragging nodes never dispatches to global Redux.
+  const [localNodes, setLocalNodes] = useState<Node[]>(nodes);
+  const localNodesRef = useRef<Node[]>(nodes);
+  const isDraggingRef = useRef(false);
+
+  useEffect(() => {
+    if (!isDraggingRef.current) {
+      localNodesRef.current = nodes;
+      setLocalNodes(nodes);
+    }
+  }, [nodes]);
+
+  const handleLocalNodesChange = useCallback(
+    (changes: NodeChange[]) => {
+      const next = applyNodeChanges(changes, localNodesRef.current);
+      localNodesRef.current = next;
+      setLocalNodes(next);
+
+      const isPureActiveDrag =
+        changes.length > 0 &&
+        changes.every((c) => c.type === 'position' && c.dragging === true);
+      if (isPureActiveDrag) {
+        isDraggingRef.current = true;
+        return;
+      }
+
+      if (changes.some((c) => c.type === 'position' && c.dragging === false)) {
+        isDraggingRef.current = false;
+      }
+      onNodesChange(changes, next);
+    },
+    [onNodesChange],
+  );
 
   const onDropRef = useRef(onDropBlock);
   onDropRef.current = onDropBlock;
@@ -92,7 +125,7 @@ export const WorkflowCanvas = memo(function WorkflowCanvas({
 
   return (
     <div className="wf-canvas-pane" ref={containerRef}>
-      {nodes.length === 0 && (
+      {localNodes.length === 0 && (
         <div className="wf-canvas-empty-hint">
           <span>Drag an ADK block from the left palette or start with your first agent.</span>
           <button
@@ -107,13 +140,12 @@ export const WorkflowCanvas = memo(function WorkflowCanvas({
       )}
 
       <ReactFlow
-        nodes={nodes}
+        nodes={localNodes}
         edges={edges}
-        onNodesChange={onNodesChange}
+        onNodesChange={handleLocalNodesChange}
         onEdgesChange={onEdgesChange}
         onConnect={onConnect}
         onNodeClick={onNodeClick}
-        onEdgeClick={onEdgeClick}
         onPaneClick={onPaneClick}
         nodeTypes={studioNodeTypes as unknown as NodeTypes}
         fitView

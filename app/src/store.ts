@@ -4,7 +4,6 @@ import settingsReducer, {
   upsertProvider,
   deleteProvider,
   updateProvider,
-  setAppearance,
   saveConfig,
   upsertMcpServer,
   deleteMcpServer,
@@ -15,6 +14,7 @@ import agentReducer from './features/agents/agentSlice';
 import workflowReducer from './features/workflow/workflowSlice';
 import previewReducer, { openPreviewPanel, previewOpenedFromTool } from './features/preview/previewSlice';
 import schedulesReducer from './features/schedules/schedulesSlice';
+import uiReducer, { openRightSidebar } from './features/ui/uiSlice';
 import type { PreviewDescriptor } from './features/preview/previewApi';
 
 function tryParsePreviewResult(result: string): PreviewDescriptor | null {
@@ -60,7 +60,7 @@ listenerMiddleware.startListening({
       const record = raw as Record<string, unknown>;
       const eventName = record.event as string | undefined;
 
-      // Handle `preview` tool completion directly here (eliminates duplicate Tauri `listen('agent-event')`).
+      // Handle `preview` tool completion directly here (no separate Tauri `agent-event` listener needed).
       if (
         eventName === 'tool_ended'
         && record.name === 'preview'
@@ -72,9 +72,7 @@ listenerMiddleware.startListening({
         if (descriptor) {
           listenerApi.dispatch(previewOpenedFromTool(descriptor));
           listenerApi.dispatch(openPreviewPanel());
-          window.dispatchEvent(
-            new CustomEvent('open-right-sidebar', { detail: { tab: 'preview' } }),
-          );
+          listenerApi.dispatch(openRightSidebar({ tab: 'preview' }));
         }
         continue;
       }
@@ -109,7 +107,6 @@ const isConfigPersistingAction = isAnyOf(
   upsertProvider,
   deleteProvider,
   updateProvider,
-  setAppearance,
   upsertMcpServer,
   deleteMcpServer,
   toggleMcpServer,
@@ -134,6 +131,7 @@ export const store = configureStore({
     workflow: workflowReducer,
     preview: previewReducer,
     schedules: schedulesReducer,
+    ui: uiReducer,
   },
   middleware: (getDefaultMiddleware) =>
     getDefaultMiddleware({

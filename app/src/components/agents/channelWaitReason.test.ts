@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { channelWaitLabel } from "./channelWaitReason";
-import { channelWorkStatus } from "./channelWorkStatus";
+import { channelWaitLabel, channelWorkStatus } from "./channelHelpers";
 import { foldPassedTurns } from "./conversationTurns";
 
 describe("channelWaitLabel", () => {

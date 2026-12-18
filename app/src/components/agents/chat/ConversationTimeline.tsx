@@ -185,8 +185,13 @@ export const ConversationTimeline = memo(function ConversationTimeline({
     [visibleItems],
   );
 
+  const liveTurnId = liveTurn?.turnId ?? null;
+  const liveTurnFinished = Boolean(liveTurn?.endTime);
+
   // Reuse the battle-tested ChatArea stick-to-bottom hook: pre-paint layout pins,
   // ResizeObserver reflow pinning, overshoot correction, and wheel/touch escape.
+  // Pass only structural identity (never the mutable `liveTurn` object) so
+  // 60Hz streaming frames never tear down ResizeObserver or scroll listeners.
   const { scrollRef, contentRef, scrollToBottom, isAtBottom } = useAutoScroll<
     HTMLDivElement,
     HTMLDivElement
@@ -195,7 +200,8 @@ export const ConversationTimeline = memo(function ConversationTimeline({
       conversationKey,
       loading,
       visibleItems.length,
-      liveTurn,
+      liveTurnId,
+      liveTurnFinished,
       parallelLiveTurns.length,
       visibleFinishedLiveTurns.length,
       pendingUserMessage,
@@ -349,24 +355,43 @@ export const ConversationTimeline = memo(function ConversationTimeline({
     setVisibleCount((count) => count + LOAD_OLDER_STEP);
   }, [cancelPendingPrepend, cancelSettleFrames, hasMoreHistory, scrollRef, visibleKeys]);
 
-  const canAutoPrepend = useCallback(
-    (target: HTMLDivElement) =>
-      hasMoreHistory &&
+  const prependStateRef = useRef({
+    hasMoreHistory,
+    isStreaming,
+    loading,
+    visibleKeys,
+    isAtBottom,
+  });
+  prependStateRef.current = {
+    hasMoreHistory,
+    isStreaming,
+    loading,
+    visibleKeys,
+    isAtBottom,
+  };
+
+  const canAutoPrepend = useCallback((target: HTMLDivElement) => {
+    const s = prependStateRef.current;
+    return (
+      s.hasMoreHistory &&
       !isLoadingOlderRef.current &&
-      !isStreaming &&
-      !loading &&
-      visibleKeys.length > 0 &&
-      target.scrollTop <= PREPEND_TRIGGER_PX,
-    [hasMoreHistory, isStreaming, loading, visibleKeys.length],
-  );
+      !s.isStreaming &&
+      !s.loading &&
+      s.visibleKeys.length > 0 &&
+      target.scrollTop <= PREPEND_TRIGGER_PX
+    );
+  }, []);
 
   const commitPendingPrepend = useCallback(() => {
     if (!pendingPrependRef.current) return;
     const target = scrollRef.current;
     cancelPendingPrepend();
     if (!target || !canAutoPrepend(target)) return;
-    loadOlderNow();
-  }, [canAutoPrepend, cancelPendingPrepend, loadOlderNow, scrollRef]);
+    loadOlderNowRef.current();
+  }, [canAutoPrepend, cancelPendingPrepend, scrollRef]);
+
+  const loadOlderNowRef = useRef(loadOlderNow);
+  loadOlderNowRef.current = loadOlderNow;
 
   const schedulePendingPrepend = useCallback(() => {
     pendingPrependRef.current = true;
@@ -392,7 +417,7 @@ export const ConversationTimeline = memo(function ConversationTimeline({
 
   const handleScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
-      if (!hasMoreHistory && !pendingPrependRef.current) return;
+      if (!prependStateRef.current.hasMoreHistory && !pendingPrependRef.current) return;
       const target = event.currentTarget;
       if (!canAutoPrepend(target)) {
         if (pendingPrependRef.current) cancelPendingPrepend();
@@ -400,14 +425,14 @@ export const ConversationTimeline = memo(function ConversationTimeline({
       }
       schedulePendingPrepend();
     },
-    [canAutoPrepend, cancelPendingPrepend, hasMoreHistory, schedulePendingPrepend],
+    [canAutoPrepend, cancelPendingPrepend, schedulePendingPrepend],
   );
 
   const handleMovingScrollIntent = useCallback(() => {
     if (prependAnchorRef.current.isActive() || isLoadingOlderRef.current) {
       cancelPrependPreservation();
     }
-    if (!hasMoreHistory) {
+    if (!prependStateRef.current.hasMoreHistory) {
       if (pendingPrependRef.current) cancelPendingPrepend();
       return;
     }
@@ -421,7 +446,6 @@ export const ConversationTimeline = memo(function ConversationTimeline({
     canAutoPrepend,
     cancelPendingPrepend,
     cancelPrependPreservation,
-    hasMoreHistory,
     schedulePendingPrepend,
     scrollRef,
   ]);
@@ -445,11 +469,12 @@ export const ConversationTimeline = memo(function ConversationTimeline({
 
   // Mark channel read whenever the user is docked at the bottom and the window is focused.
   const flushMarkRead = useCallback(() => {
+    const { isAtBottom: atBottom, loading: isLoading } = prependStateRef.current;
     const seq = maxEntrySequenceRef.current;
     const markRead = onMarkReadRef.current;
     if (
-      isAtBottom &&
-      !loading &&
+      atBottom &&
+      !isLoading &&
       markRead &&
       seq != null &&
       seq > lastMarkedSeqRef.current &&
@@ -458,11 +483,11 @@ export const ConversationTimeline = memo(function ConversationTimeline({
       lastMarkedSeqRef.current = seq;
       markRead(seq);
     }
-  }, [isAtBottom, loading]);
+  }, []);
 
   useEffect(() => {
     flushMarkRead();
-  }, [flushMarkRead, maxEntrySequence]);
+  }, [flushMarkRead, isAtBottom, loading, maxEntrySequence]);
 
   useEffect(() => {
     window.addEventListener("focus", flushMarkRead);
@@ -715,13 +740,6 @@ export const ConversationTimeline = memo(function ConversationTimeline({
                     title={item.title}
                     body={item.body}
                   />
-                </div>
-              );
-            }
-            if (item.type === "pass_fold") {
-              return (
-                <div className="agent-channel-system" data-entry-id={item.key} key={item.key}>
-                  {item.count} passed
                 </div>
               );
             }

@@ -1,7 +1,17 @@
-import { useState, useRef, useCallback, useEffect, useMemo, memo } from 'react';
-import { useSelector } from 'react-redux';
+import {
+  useState,
+  useRef,
+  useCallback,
+  useEffect,
+  memo,
+  forwardRef,
+  useImperativeHandle,
+} from 'react';
+import { useSelector, useStore } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { RootState } from '../../store';
+import { useAppDispatch } from '../../hooks/useAppDispatch';
+import { openRightSidebar, clearComposerPrefill } from '../../features/ui/uiSlice';
 import { selectActiveSessionMeta } from '../../features/project/projectSlice';
 import LayersIcon from 'lucide-react/dist/esm/icons/layers.mjs';
 import ArrowRightIcon from 'lucide-react/dist/esm/icons/arrow-right.mjs';
@@ -29,7 +39,9 @@ import Minimize2Icon from 'lucide-react/dist/esm/icons/minimize-2.mjs';
 import HelpCircleIcon from 'lucide-react/dist/esm/icons/help-circle.mjs';
 import TodoPanel from './TodoPanel';
 import GoalBanner from './GoalBanner';
+import QueuedMessagesTray from './QueuedMessagesTray';
 import { ImageLightbox } from './ImageLightbox';
+import { messageQueued, queuedMessageRemoved } from '../../features/chat/chatSlice';
 import {
   fileToPendingImage,
   revokePendingImages,
@@ -41,11 +53,16 @@ import {
 import { resolveAgentMentions } from './agentMentions';
 import { resolveWorkflowMentions } from './workflowMentions';
 import { resolveSupportsImages } from '../../utils/modelCapabilities';
-
-import { 
-  SiJavascript, SiTypescript, SiReact, SiPython, SiGo, SiCss, SiHtml5, SiRust 
+import {
+  SiJavascript,
+  SiTypescript,
+  SiReact,
+  SiPython,
+  SiGo,
+  SiCss,
+  SiHtml5,
+  SiRust,
 } from 'react-icons/si';
-
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { AddContextMenu } from './AddContextMenu';
 import { ModelSelector } from './ModelSelector';
@@ -55,436 +72,347 @@ import { ContextUsagePopover } from './ContextUsagePopover';
 import { useAutocomplete } from '../../hooks/useAutocomplete';
 import { useGitBranch } from '../../hooks/useGitBranch';
 import { useSessionDraft } from '../../hooks/useSessionDraft';
-import { useTurnCount, useCacheHitRate, useTokenSpeed, formatTokenSpeed } from '../../hooks/useTokenCount';
+import {
+  useTurnCount,
+  useCacheHitRate,
+  useTokenSpeed,
+  formatTokenSpeed,
+} from '../../hooks/useTokenCount';
 
-export const ChatInput = memo(function ChatInput({
-  isProcessing,
-  onSend,
-  onAbort,
-  currentModel,
-  onSteer,
-  onBtwQuery,
-  disabled,
-  disabledMessage,
-  pendingSteerCount = 0,
-}: {
+// ── Isolated editor leaf (owns `input` & autocomplete so typing causes ZERO
+//    re-renders of TodoPanel, GoalBanner, toolbar pickers, or footer) ───────
+
+export interface ComposerEditorHandle {
+  getText: () => string;
+  getSelectedAgentMentions: () => Array<AgentMentionPayload & { token: string }>;
+  getSelectedWorkflowMentions: () => Array<WorkflowMentionPayload & { token: string }>;
+  clearAfterSubmit: () => void;
+  insertTokens: (tokens: string[]) => void;
+  triggerAutocomplete: (triggerChar: '@' | '/') => void;
+}
+
+interface ComposerEditorProps {
+  activeSessionId: string | null;
+  activeProjectId: string | null;
+  effectiveWorkspacePath?: string;
   isProcessing: boolean;
-  onSend: (payload: SendPayload) => void;
-  onAbort: () => void;
-  currentModel: string;
-  onSteer?: (message: string) => void;
-  onBtwQuery?: (question: string) => void;
   disabled?: boolean;
   disabledMessage?: string;
-  pendingSteerCount?: number;
-}) {
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const overlayRef = useRef<HTMLPreElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const isComposingRef = useRef(false);
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const [showSteerQueue, setShowSteerQueue] = useState(false);
-  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
-  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
-  const [selectedAgentMentions, setSelectedAgentMentions] = useState<
-    Array<AgentMentionPayload & { token: string }>
-  >([]);
-  const [selectedWorkflowMentions, setSelectedWorkflowMentions] = useState<
-    Array<WorkflowMentionPayload & { token: string }>
-  >([]);
+  onHasTextChange: (hasText: boolean) => void;
+  onSubmit: () => void;
+  onPaste: (e: React.ClipboardEvent<HTMLTextAreaElement>) => void;
+}
 
-  const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
-  const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
-  const projects = useSelector((state: RootState) => state.project.projects);
-  const activeProject = projects.find((p) => p.id === activeProjectId);
-  const activeSession = useSelector(selectActiveSessionMeta);
-  const effectiveWorkspacePath = activeSession?.cwd || activeProject?.path;
-  const isIsolatedSession = activeSession?.workspace_mode === 'isolated';
-  const steerQueue = useSelector((state: RootState) => state.chat.steerQueue[state.project.activeSessionId ?? '']);
-  const config = useSelector((state: RootState) => state.settings.config);
-  const agents = useSelector((state: RootState) => state.agents.agents);
-  const supportsImages = useMemo(() => {
-    const slash = currentModel.indexOf('/');
-    if (slash >= 0 && config) {
-      const provider = config.providers[currentModel.slice(0, slash)];
-      const entry = provider?.models[currentModel.slice(slash + 1)];
-      if (entry) {
-        return resolveSupportsImages(entry.model_id, entry.supports_images);
+const ComposerEditor = memo(
+  forwardRef<ComposerEditorHandle, ComposerEditorProps>(function ComposerEditor(
+    {
+      activeSessionId,
+      activeProjectId,
+      effectiveWorkspacePath,
+      isProcessing,
+      disabled,
+      disabledMessage,
+      onHasTextChange,
+      onSubmit,
+      onPaste,
+    },
+    ref,
+  ) {
+    const { t } = useTranslation();
+    const dispatch = useAppDispatch();
+    const agents = useSelector((state: RootState) => state.agents.agents);
+    const composerPrefill = useSelector((state: RootState) => state.ui?.composerPrefill ?? null);
+
+    const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const overlayRef = useRef<HTMLPreElement>(null);
+    const dropdownRef = useRef<HTMLDivElement>(null);
+    const isComposingRef = useRef(false);
+    const compositionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const focusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const prefillFocusRafRef = useRef<number | null>(null);
+
+    const [selectedAgentMentions, setSelectedAgentMentions] = useState<
+      Array<AgentMentionPayload & { token: string }>
+    >([]);
+    const [selectedWorkflowMentions, setSelectedWorkflowMentions] = useState<
+      Array<WorkflowMentionPayload & { token: string }>
+    >([]);
+
+    const { input, setInput, clearDraft } = useSessionDraft(activeSessionId);
+    const inputRef = useRef(input);
+    inputRef.current = input;
+    const selectedAgentMentionsRef = useRef(selectedAgentMentions);
+    selectedAgentMentionsRef.current = selectedAgentMentions;
+    const selectedWorkflowMentionsRef = useRef(selectedWorkflowMentions);
+    selectedWorkflowMentionsRef.current = selectedWorkflowMentions;
+
+    // Notify parent ONLY when input crosses empty <-> non-empty boundary.
+    const hasText = input.trim().length > 0;
+    const prevHasTextRef = useRef<boolean | null>(null);
+    useEffect(() => {
+      if (prevHasTextRef.current !== hasText) {
+        prevHasTextRef.current = hasText;
+        onHasTextChange(hasText);
       }
-    }
-    return resolveSupportsImages(currentModel);
-  }, [currentModel, config]);
+    }, [hasText, onHasTextChange]);
 
-  const { input, setInput, clearDraft } = useSessionDraft(activeSessionId);
-
-  useEffect(() => {
-    const prefill = (event: Event) => {
-      const text = (event as CustomEvent<string>).detail;
-      if (typeof text !== 'string') return;
-      setInput(text);
-      requestAnimationFrame(() => textareaRef.current?.focus());
-    };
-    window.addEventListener('agverse:composer-prefill', prefill);
-    return () => window.removeEventListener('agverse:composer-prefill', prefill);
-  }, [setInput]);
-
-  const {
-    showAutocomplete,
-    autocompleteItems,
-    selectedIndex,
-    setSelectedIndex,
-    insertAutocompleteItem,
-    closeAutocomplete,
-    handleAutocompleteKeydown,
-    handleMentionBackspace,
-    handleChange,
-    highlightedTokens,
-  } = useAutocomplete(
-    input,
-    setInput,
-    textareaRef,
-    effectiveWorkspacePath,
-    activeProjectId ?? undefined,
-    activeProjectId === '__adhoc_chat__',
-    agents,
-    useCallback((mention: { agentId: string; revisionId: string; token: string }) => {
-      setSelectedAgentMentions((current) => {
-        if (current.some((item) => item.agent_id === mention.agentId)) return current;
-        return [...current, {
-          agent_id: mention.agentId,
-          revision_id: mention.revisionId,
-          token: mention.token,
-        }];
+    useEffect(() => {
+      if (!composerPrefill) return;
+      setInput(composerPrefill.text);
+      dispatch(clearComposerPrefill());
+      if (prefillFocusRafRef.current !== null) {
+        cancelAnimationFrame(prefillFocusRafRef.current);
+      }
+      prefillFocusRafRef.current = requestAnimationFrame(() => {
+        prefillFocusRafRef.current = null;
+        textareaRef.current?.focus();
       });
-    }, []),
-    useCallback((mention: {
-      workflowId: string;
-      revisionId: string;
-      scope: string;
-      token: string;
-    }) => {
-      setSelectedWorkflowMentions((current) => {
-        if (current.some((item) => item.workflow_id === mention.workflowId)) return current;
-        return [...current, {
-          workflow_id: mention.workflowId,
-          revision_id: mention.revisionId,
-          scope: mention.scope,
-          display_token: mention.token,
-          token: mention.token,
-        }];
-      });
-    }, []),
-  );
+    }, [composerPrefill, setInput, dispatch]);
 
-  const {
-    branches,
-    activeBranch,
-    branchError,
-    isGitRepo,
-    showBranchDropdown,
-    setShowBranchDropdown,
-    branchDropdownRef,
-    handleSwitchBranch,
-  } = useGitBranch(effectiveWorkspacePath);
+    const handleAgentMentionAdded = useCallback(
+      (mention: { agentId: string; revisionId: string; token: string }) => {
+        setSelectedAgentMentions((current) => {
+          if (current.some((item) => item.agent_id === mention.agentId)) return current;
+          return [
+            ...current,
+            {
+              agent_id: mention.agentId,
+              revision_id: mention.revisionId,
+              token: mention.token,
+            },
+          ];
+        });
+      },
+      [],
+    );
 
-  useEffect(() => {
-    if (activeSessionId || activeProjectId) {
-      setTimeout(() => {
+    const handleWorkflowMentionAdded = useCallback(
+      (mention: {
+        workflowId: string;
+        revisionId: string;
+        scope: string;
+        token: string;
+      }) => {
+        setSelectedWorkflowMentions((current) => {
+          if (current.some((item) => item.workflow_id === mention.workflowId)) return current;
+          return [
+            ...current,
+            {
+              workflow_id: mention.workflowId,
+              revision_id: mention.revisionId,
+              scope: mention.scope,
+              display_token: mention.token,
+              token: mention.token,
+            },
+          ];
+        });
+      },
+      [],
+    );
+
+    const {
+      showAutocomplete,
+      autocompleteItems,
+      selectedIndex,
+      setSelectedIndex,
+      insertAutocompleteItem,
+      closeAutocomplete,
+      handleAutocompleteKeydown,
+      handleMentionBackspace,
+      handleChange,
+      highlightedTokens,
+    } = useAutocomplete(
+      input,
+      setInput,
+      textareaRef,
+      effectiveWorkspacePath,
+      activeProjectId ?? undefined,
+      activeProjectId === '__adhoc_chat__',
+      agents,
+      handleAgentMentionAdded,
+      handleWorkflowMentionAdded,
+    );
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        getText: () => inputRef.current,
+        getSelectedAgentMentions: () => selectedAgentMentionsRef.current,
+        getSelectedWorkflowMentions: () => selectedWorkflowMentionsRef.current,
+        clearAfterSubmit: () => {
+          setSelectedAgentMentions([]);
+          setSelectedWorkflowMentions([]);
+          clearDraft();
+          closeAutocomplete();
+        },
+        insertTokens: (tokens: string[]) => {
+          if (tokens.length === 0) return;
+          const el = textareaRef.current;
+          const cur = inputRef.current;
+          const cursor = el?.selectionStart ?? cur.length;
+          const before = cur.slice(0, cursor);
+          const after = cur.slice(cursor);
+          const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+          const inserted = `${needsLeadingSpace ? ' ' : ''}${tokens.join(' ')} `;
+          const next = `${before}${inserted}${after}`;
+          const nextPos = before.length + inserted.length;
+          setInput(next);
+          requestAnimationFrame(() => {
+            if (textareaRef.current) {
+              textareaRef.current.focus();
+              textareaRef.current.setSelectionRange(nextPos, nextPos);
+            }
+          });
+        },
+        triggerAutocomplete: (triggerChar: '@' | '/') => {
+          const el = textareaRef.current;
+          const cur = inputRef.current;
+          const cursor = el?.selectionStart ?? cur.length;
+          const before = cur.slice(0, cursor);
+          const after = cur.slice(cursor);
+
+          if (
+            before.endsWith(triggerChar) &&
+            (before.length === 1 || /\s/.test(before[before.length - 2]))
+          ) {
+            handleChange(cur, cursor);
+            requestAnimationFrame(() => {
+              textareaRef.current?.focus();
+              textareaRef.current?.setSelectionRange(cursor, cursor);
+            });
+            return;
+          }
+
+          const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
+          const insert = `${needsLeadingSpace ? ' ' : ''}${triggerChar}`;
+          const next = `${before}${insert}${after}`;
+          const nextPos = before.length + insert.length;
+          setInput(next);
+          handleChange(next, nextPos);
+          requestAnimationFrame(() => {
+            if (textareaRef.current) {
+              textareaRef.current.focus();
+              textareaRef.current.setSelectionRange(nextPos, nextPos);
+            }
+          });
+        },
+      }),
+      [clearDraft, closeAutocomplete, handleChange, setInput],
+    );
+
+    useEffect(() => {
+      if (!activeSessionId && !activeProjectId) return;
+      focusTimerRef.current = setTimeout(() => {
+        focusTimerRef.current = null;
         textareaRef.current?.focus();
       }, 150);
-    }
-  }, [activeSessionId, activeProjectId]);
-
-  const handleSend = useCallback(() => {
-    const trimmed = input.trim();
-    if (!trimmed && pendingImages.length === 0) return;
-
-    // /btw and /learn bypass the isProcessing gate (side-channel, parallel with the main run)
-    if (trimmed === '/btw' || trimmed.startsWith('/btw ')) {
-      const question = trimmed === '/btw' ? '' : trimmed.slice(5).trim();
-      if (question) { clearDraft(); onBtwQuery?.(question); closeAutocomplete(); }
-      return;
-    }
-
-    if (isProcessing) return;
-    const images = pendingImages;
-    const agentMentions = resolveAgentMentions(input, selectedAgentMentions, agents);
-    const workflowMentions = resolveWorkflowMentions(input, selectedWorkflowMentions);
-    setPendingImages([]);
-    setSelectedAgentMentions([]);
-    setSelectedWorkflowMentions([]);
-    clearDraft();
-    onSend({
-      text: trimmed,
-      images: images.length ? images : undefined,
-      agentMentions: agentMentions.length ? agentMentions : undefined,
-      workflowMentions: workflowMentions.length ? workflowMentions : undefined,
-    });
-    closeAutocomplete();
-  }, [input, pendingImages, selectedAgentMentions, selectedWorkflowMentions, agents, isProcessing, onSend, onBtwQuery, closeAutocomplete, clearDraft]);
-
-  const addImageFiles = useCallback(async (files: ArrayLike<Blob | File>) => {
-    const next: PendingImage[] = [];
-    for (const file of Array.from(files)) {
-      try {
-        next.push(await fileToPendingImage(file));
-      } catch {
-        // ignore non-image items
-      }
-    }
-    if (next.length === 0) return;
-    setPendingImages((prev) => [...prev, ...next]);
-  }, []);
-
-  const handlePaste = useCallback(async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const imageFiles: Blob[] = [];
-    for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
-        const blob = item.getAsFile();
-        if (blob) imageFiles.push(blob);
-      }
-    }
-    if (imageFiles.length === 0) return;
-    e.preventDefault();
-    await addImageFiles(imageFiles);
-  }, [addImageFiles]);
-
-  const handleFilePick = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (files?.length) await addImageFiles(files);
-    e.target.value = '';
-  }, [addImageFiles]);
-
-  const insertContextTokens = useCallback(
-    (tokens: string[]) => {
-      if (tokens.length === 0) return;
-      const el = textareaRef.current;
-      const cursor = el?.selectionStart ?? input.length;
-      const before = input.slice(0, cursor);
-      const after = input.slice(cursor);
-      const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
-      const inserted = `${needsLeadingSpace ? ' ' : ''}${tokens.join(' ')} `;
-      const next = `${before}${inserted}${after}`;
-      const nextPos = before.length + inserted.length;
-      setInput(next);
-      requestAnimationFrame(() => {
-        if (textareaRef.current) {
-          textareaRef.current.focus();
-          textareaRef.current.setSelectionRange(nextPos, nextPos);
+      return () => {
+        if (focusTimerRef.current !== null) {
+          clearTimeout(focusTimerRef.current);
+          focusTimerRef.current = null;
         }
+      };
+    }, [activeSessionId, activeProjectId]);
+
+    useEffect(() => {
+      return () => {
+        if (compositionTimerRef.current !== null) clearTimeout(compositionTimerRef.current);
+        if (focusTimerRef.current !== null) clearTimeout(focusTimerRef.current);
+        if (prefillFocusRafRef.current !== null) cancelAnimationFrame(prefillFocusRafRef.current);
+      };
+    }, []);
+
+    const handleKeyDown = useCallback(
+      (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+        if (e.nativeEvent.isComposing || isComposingRef.current) {
+          return;
+        }
+        if (handleAutocompleteKeydown(e)) return;
+        if (handleMentionBackspace(e)) return;
+
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          onSubmit();
+        }
+      },
+      [
+        handleAutocompleteKeydown,
+        handleMentionBackspace,
+        onSubmit,
+      ],
+    );
+
+    const onChange = useCallback(
+      (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+        const value = e.target.value;
+        const cursorPos = e.target.selectionStart;
+        setInput(value);
+        handleChange(value, cursorPos);
+      },
+      [handleChange, setInput],
+    );
+
+    const onCompositionStart = useCallback(() => {
+      isComposingRef.current = true;
+    }, []);
+
+    const onCompositionEnd = useCallback(() => {
+      if (compositionTimerRef.current !== null) clearTimeout(compositionTimerRef.current);
+      compositionTimerRef.current = setTimeout(() => {
+        compositionTimerRef.current = null;
+        isComposingRef.current = false;
+      }, 50);
+    }, []);
+
+    // Prune both agent and workflow mentions if the user deletes their token.
+    useEffect(() => {
+      setSelectedAgentMentions((current) => {
+        if (current.length === 0) return current;
+        const retained = current.filter((mention) => input.includes(mention.token));
+        return retained.length === current.length ? current : retained;
       });
-    },
-    [input, setInput],
-  );
-
-  const formatPickedContextPath = useCallback(
-    (pickedPath: string, isDir: boolean): string => {
-      const cleanPicked = pickedPath.replace(/\\/g, '/').replace(/\/+$/, '');
-      const cleanWs = effectiveWorkspacePath?.replace(/\\/g, '/').replace(/\/+$/, '');
-      let display = cleanPicked;
-      if (cleanWs && (cleanPicked === cleanWs || cleanPicked.startsWith(`${cleanWs}/`))) {
-        display = cleanPicked.slice(cleanWs.length + 1) || '.';
-      }
-      const suffix = isDir && !display.endsWith('/') ? '/' : '';
-      if (/\s/.test(display)) {
-        return `\`${display}${suffix}\``;
-      }
-      return `@${display}${suffix}`;
-    },
-    [effectiveWorkspacePath],
-  );
-
-  const handlePickContextFiles = useCallback(async () => {
-    try {
-      const selected = await openDialog({
-        multiple: true,
-        directory: false,
-        defaultPath: effectiveWorkspacePath || undefined,
+      setSelectedWorkflowMentions((current) => {
+        if (current.length === 0) return current;
+        const retained = current.filter((mention) => input.includes(mention.token));
+        return retained.length === current.length ? current : retained;
       });
-      if (!selected) return;
-      const paths = Array.isArray(selected) ? selected : [selected];
-      const tokens = paths
-        .filter((p): p is string => typeof p === 'string' && p.length > 0)
-        .map((p) => formatPickedContextPath(p, false));
-      insertContextTokens(tokens);
-    } catch {
-      // Fallback to native file input if Tauri dialog isn't available (e.g. web preview)
-      fileInputRef.current?.click();
-    }
-  }, [effectiveWorkspacePath, formatPickedContextPath, insertContextTokens]);
+    }, [input]);
 
-  const handlePickContextFolder = useCallback(async () => {
-    try {
-      const selected = await openDialog({
-        multiple: false,
-        directory: true,
-        defaultPath: effectiveWorkspacePath || undefined,
-      });
-      if (!selected || typeof selected !== 'string') return;
-      insertContextTokens([formatPickedContextPath(selected, true)]);
-    } catch {
-      // Ignore when dialog plugin is unavailable outside Tauri
-    }
-  }, [effectiveWorkspacePath, formatPickedContextPath, insertContextTokens]);
-
-  const triggerComposerAutocomplete = useCallback(
-    (triggerChar: '@' | '/') => {
+    const lastHeightInputLenRef = useRef(0);
+    useEffect(() => {
       const el = textareaRef.current;
-      const cursor = el?.selectionStart ?? input.length;
-      const before = input.slice(0, cursor);
-      const after = input.slice(cursor);
-
-      // Avoid duplicating if cursor is already right after this trigger
-      if (before.endsWith(triggerChar) && (before.length === 1 || /\s/.test(before[before.length - 2]))) {
-        handleChange(input, cursor);
-        requestAnimationFrame(() => {
-          textareaRef.current?.focus();
-          textareaRef.current?.setSelectionRange(cursor, cursor);
-        });
+      if (!el) return;
+      const prevLen = lastHeightInputLenRef.current;
+      lastHeightInputLenRef.current = input.length;
+      if (!input) {
+        if (el.style.height !== '') el.style.height = '';
         return;
       }
-
-      const needsLeadingSpace = before.length > 0 && !/\s$/.test(before);
-      const insert = `${needsLeadingSpace ? ' ' : ''}${triggerChar}`;
-      const next = `${before}${insert}${after}`;
-      const nextPos = before.length + insert.length;
-      setInput(next);
-      handleChange(next, nextPos);
-      requestAnimationFrame(() => {
-        if (textareaRef.current) {
-          textareaRef.current.focus();
-          textareaRef.current.setSelectionRange(nextPos, nextPos);
-        }
-      });
-    },
-    [handleChange, input, setInput],
-  );
-
-  const removePendingImage = useCallback((id: string) => {
-    setPendingImages((prev) => {
-      const target = prev.find((img) => img.id === id);
-      if (target) revokePendingImages([target]);
-      return prev.filter((img) => img.id !== id);
-    });
-  }, []);
-
-  const pendingImagesRef = useRef<PendingImage[]>(pendingImages);
-  pendingImagesRef.current = pendingImages;
-
-  useEffect(() => {
-    return () => revokePendingImages(pendingImagesRef.current);
-  }, []);
-
-  const handleAbort = useCallback(() => {
-    onAbort();
-  }, [onAbort]);
-
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      // IME composition: Enter confirms the candidate, doesn't send
-      if (e.nativeEvent.isComposing || isComposingRef.current) {
+      if (input.length > prevLen && !input.includes('\n') && el.scrollHeight <= el.clientHeight + 2) {
         return;
       }
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, 200) + 'px';
+    }, [input]);
 
-      if (handleAutocompleteKeydown(e)) return;
-      if (handleMentionBackspace(e)) return;
-
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        if (isProcessing && onSteer) {
-          const trimmed = input.trim();
-          if (trimmed) {
-            onSteer(trimmed);
-            clearDraft();
-            closeAutocomplete();
-          }
-        } else {
-          handleSend();
+    useEffect(() => {
+      if (showAutocomplete && dropdownRef.current) {
+        const selected = dropdownRef.current.querySelector('.autocomplete-item.selected') as HTMLElement;
+        if (selected) {
+          selected.scrollIntoView({ block: 'nearest' });
         }
       }
-    },
-    [handleAutocompleteKeydown, handleMentionBackspace, handleSend, isProcessing, onSteer, input, clearDraft, closeAutocomplete]
-  );
+    }, [selectedIndex, showAutocomplete]);
 
-  const onChange = useCallback(
-    (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-      const value = e.target.value;
-      const cursorPos = e.target.selectionStart;
-      setInput(value);
-      handleChange(value, cursorPos);
-    },
-    [handleChange]
-  );
-
-  const onCompositionStart = useCallback(() => {
-    isComposingRef.current = true;
-  }, []);
-
-  const onCompositionEnd = useCallback(() => {
-    // Delay clearing the composing flag because some browsers (e.g., Safari/Chrome on macOS)
-    // fire `compositionend` immediately BEFORE the `keydown` event for Enter.
-    // If we clear it synchronously, the Enter keydown will incorrectly send the message.
-    setTimeout(() => {
-      isComposingRef.current = false;
-    }, 50);
-  }, []);
-
-  useEffect(() => {
-    setSelectedAgentMentions((current) => {
-      const retained = current.filter((mention) => input.includes(mention.token));
-      return retained.length === current.length ? current : retained;
-    });
-  }, [input]);
-
-  const lastHeightInputLenRef = useRef(0);
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    const prevLen = lastHeightInputLenRef.current;
-    lastHeightInputLenRef.current = input.length;
-    if (!input) {
-      if (el.style.height !== '') el.style.height = '';
-      return;
-    }
-    // Avoid synchronous collapse-and-reflow when typing on a single line that hasn't overflowed.
-    if (input.length > prevLen && !input.includes('\n') && el.scrollHeight <= el.clientHeight + 2) {
-      return;
-    }
-    el.style.height = 'auto';
-    el.style.height = Math.min(el.scrollHeight, 200) + 'px';
-  }, [input]);
-
-  const handleTodoSend = useCallback(
-    (payload: SendPayload | string) => (typeof payload === 'string' ? onSend({ text: payload }) : onSend(payload)),
-    [onSend],
-  );
-
-  const handleCloseLightbox = useCallback(() => setLightboxSrc(null), []);
-
-  useEffect(() => {
-    if (showAutocomplete && dropdownRef.current) {
-      const selected = dropdownRef.current.querySelector('.autocomplete-item.selected') as HTMLElement;
-      if (selected) {
-        selected.scrollIntoView({ block: 'nearest' });
+    const handleScroll = useCallback(() => {
+      if (overlayRef.current && textareaRef.current) {
+        overlayRef.current.scrollTop = textareaRef.current.scrollTop;
+        overlayRef.current.scrollLeft = textareaRef.current.scrollLeft;
       }
-    }
-  }, [selectedIndex, showAutocomplete]);
+    }, []);
 
-  const handleScroll = useCallback(() => {
-    if (overlayRef.current && textareaRef.current) {
-      overlayRef.current.scrollTop = textareaRef.current.scrollTop;
-      overlayRef.current.scrollLeft = textareaRef.current.scrollLeft;
-    }
-  }, []);
-
-  return (
-    <div className="input-area">
-      <TodoPanel onSend={handleTodoSend} isProcessing={isProcessing} />
-      <GoalBanner />
-      <ImageLightbox src={lightboxSrc} onClose={handleCloseLightbox} />
-      <div className={`input-container${isProcessing ? ' steer-active' : ''}`} style={{ position: 'relative' }}>
+    return (
+      <>
         {showAutocomplete && autocompleteItems.length > 0 && (
           <div className="autocomplete-dropdown" ref={dropdownRef}>
             {autocompleteItems.map((item, idx) => (
@@ -529,6 +457,457 @@ export const ChatInput = memo(function ChatInput({
             ))}
           </div>
         )}
+        <div className="chat-input-editor">
+          <pre ref={overlayRef} className="highlight-overlay" aria-hidden="true">
+            {highlightedTokens.map((tok, i) =>
+              tok.type === 'mention' ? (
+                <span key={i} className="mention-token">
+                  {tok.value}
+                </span>
+              ) : (
+                tok.value
+              ),
+            )}
+            <br />
+          </pre>
+          <textarea
+            ref={textareaRef}
+            className="chat-input"
+            value={input}
+            onChange={onChange}
+            onKeyDown={handleKeyDown}
+            onPaste={onPaste}
+            onCompositionStart={onCompositionStart}
+            onCompositionEnd={onCompositionEnd}
+            onScroll={handleScroll}
+            autoFocus={!disabled}
+            placeholder={
+              disabled
+                ? disabledMessage || 'Chat is disabled'
+                : isProcessing
+                  ? t('chat.composer.queuePlaceholder', {
+                      defaultValue: 'Queue a follow-up message... (⏎ to queue)',
+                    })
+                  : 'Ask the agent...  Type @ for files, / for commands'
+            }
+            rows={1}
+            disabled={disabled}
+          />
+        </div>
+      </>
+    );
+  }),
+);
+
+// ── Isolated footer (git branch picker + stats) ─────────────────────────
+
+const SteerQueuePopover = memo(function SteerQueuePopover() {
+  const steerQueue = useSelector(
+    (state: RootState) => state.chat.steerQueue[state.project.activeSessionId ?? ''],
+  );
+  if (!steerQueue) return null;
+  const pending = steerQueue.filter((s) => s.status === 'pending');
+  if (pending.length === 0) return null;
+  return (
+    <div className="steer-queue-preview">
+      {pending.map((s) => (
+        <div key={s.steerId} className="steer-queue-item">
+          <span className="steer-queue-item-text">{s.text}</span>
+        </div>
+      ))}
+    </div>
+  );
+});
+
+const ComposerFooter = memo(function ComposerFooter({
+  activeProjectId,
+  effectiveWorkspacePath,
+  isProcessing,
+}: {
+  activeProjectId: string | null;
+  effectiveWorkspacePath?: string;
+  isProcessing: boolean;
+}) {
+  const dispatch = useAppDispatch();
+  const workspaceMode = useSelector(
+    (state: RootState) => selectActiveSessionMeta(state)?.workspace_mode,
+  );
+  const sessionCwd = useSelector((state: RootState) => selectActiveSessionMeta(state)?.cwd);
+  const isolationKind = useSelector(
+    (state: RootState) => selectActiveSessionMeta(state)?.isolation_kind,
+  );
+  const worktreeBranch = useSelector(
+    (state: RootState) => selectActiveSessionMeta(state)?.worktree_branch,
+  );
+  const isIsolatedSession = workspaceMode === 'isolated';
+
+  const {
+    branches,
+    activeBranch,
+    branchError,
+    isGitRepo,
+    showBranchDropdown,
+    setShowBranchDropdown,
+    branchDropdownRef,
+    handleSwitchBranch,
+  } = useGitBranch(effectiveWorkspacePath);
+
+  return (
+    <div className="input-footer">
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+        {isIsolatedSession && (
+          <button
+            type="button"
+            className="isolated-workspace-pill"
+            onClick={() => dispatch(openRightSidebar({ tab: 'review' }))}
+            title={sessionCwd || undefined}
+          >
+            {isolationKind === 'git_worktree' ? (
+              <GitBranchIcon size={10} />
+            ) : (
+              <LayersIcon size={10} />
+            )}
+            <span>
+              {isolationKind === 'git_worktree'
+                ? `Worktree · ${worktreeBranch || 'isolated'}`
+                : 'Isolated Snapshot'}
+            </span>
+          </button>
+        )}
+        {!(activeProjectId === '__adhoc_chat__') && isGitRepo && !isIsolatedSession && (
+          <div ref={branchDropdownRef} style={{ position: 'relative' }}>
+            <span
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '4px',
+                cursor: 'pointer',
+                color: branchError ? 'var(--danger)' : undefined,
+              }}
+              onClick={() => setShowBranchDropdown((s) => !s)}
+              title={branchError || undefined}
+            >
+              <GitBranchIcon size={10} />
+              {activeBranch || 'none'}
+              {showBranchDropdown ? <ChevronUpIcon size={10} /> : <ChevronDownIcon size={10} />}
+            </span>
+            {showBranchDropdown && (
+              <div
+                className="dropdown-menu dropdown-menu-up"
+                style={{ bottom: '24px', left: 0, minWidth: '180px', maxHeight: '240px', overflowY: 'auto' }}
+              >
+                {branches.length === 0 && (
+                  <div className="dropdown-item" style={{ color: 'var(--text-tertiary)', cursor: 'default' }}>
+                    {branchError ? 'Not a git repo' : 'No branches'}
+                  </div>
+                )}
+                {branches.map((branch) => (
+                  <div
+                    key={branch}
+                    className={`dropdown-item ${activeBranch === branch ? 'dropdown-item-active' : ''}`}
+                    onClick={() => handleSwitchBranch(branch)}
+                  >
+                    <GitBranchIcon size={12} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {branch}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        <ChatStats />
+      </div>
+      <div>{isProcessing ? 'Press Esc to stop' : 'Type @ for files, / for commands'}</div>
+    </div>
+  );
+});
+
+// ── Main ChatInput shell ────────────────────────────────────────────────
+
+export const ChatInput = memo(function ChatInput({
+  isProcessing,
+  onSend,
+  onQueueMessage,
+  onSendQueuedNow,
+  onAbort,
+  currentModel,
+  onSteer,
+  onBtwQuery,
+  disabled,
+  disabledMessage,
+  pendingSteerCount = 0,
+}: {
+  isProcessing: boolean;
+  onSend: (payload: SendPayload) => void;
+  onQueueMessage?: (payload: SendPayload) => void;
+  onSendQueuedNow?: (queuedId: string) => void;
+  onAbort: () => void;
+  currentModel: string;
+  onSteer?: (message: string) => void;
+  onBtwQuery?: (question: string) => void;
+  disabled?: boolean;
+  disabledMessage?: string;
+  pendingSteerCount?: number;
+}) {
+  const { t } = useTranslation();
+  const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
+  const editorRef = useRef<ComposerEditorHandle>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [hasInputText, setHasInputText] = useState(false);
+  const [showSteerQueue, setShowSteerQueue] = useState(false);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+
+  const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
+  const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
+  const activeProjectPath = useSelector((state: RootState) => {
+    const id = state.project.activeProjectId;
+    return id ? state.project.projects.find((p) => p.id === id)?.path : undefined;
+  });
+  const activeSessionCwd = useSelector((state: RootState) => selectActiveSessionMeta(state)?.cwd);
+  const effectiveWorkspacePath = activeSessionCwd || activeProjectPath;
+
+  const supportsImages = useSelector((state: RootState) => {
+    const config = state.settings.config;
+    const slash = currentModel.indexOf('/');
+    if (slash >= 0 && config) {
+      const provider = config.providers[currentModel.slice(0, slash)];
+      const entry = provider?.models[currentModel.slice(slash + 1)];
+      if (entry) {
+        return resolveSupportsImages(entry.model_id, entry.supports_images);
+      }
+    }
+    return resolveSupportsImages(currentModel);
+  });
+
+  const pendingImagesRef = useRef<PendingImage[]>(pendingImages);
+  pendingImagesRef.current = pendingImages;
+
+  useEffect(() => {
+    return () => revokePendingImages(pendingImagesRef.current);
+  }, []);
+
+  const handleSend = useCallback(() => {
+    const rawText = editorRef.current?.getText() ?? '';
+    const trimmed = rawText.trim();
+    const images = pendingImagesRef.current;
+    if (!trimmed && images.length === 0) return;
+
+    if (trimmed === '/btw' || trimmed.startsWith('/btw ')) {
+      const question = trimmed === '/btw' ? '' : trimmed.slice(5).trim();
+      if (question) {
+        editorRef.current?.clearAfterSubmit();
+        onBtwQuery?.(question);
+      }
+      return;
+    }
+
+    const agentMentions = resolveAgentMentions(
+      rawText,
+      editorRef.current?.getSelectedAgentMentions() ?? [],
+      store.getState().agents.agents,
+    );
+    const workflowMentions = resolveWorkflowMentions(
+      rawText,
+      editorRef.current?.getSelectedWorkflowMentions() ?? [],
+    );
+    const payload: SendPayload = {
+      text: trimmed,
+      images: images.length ? images : undefined,
+      agentMentions: agentMentions.length ? agentMentions : undefined,
+      workflowMentions: workflowMentions.length ? workflowMentions : undefined,
+    };
+
+    // Detach image refs synchronously before clearing so unmount cleanup never
+    // revokes blob URLs whose ownership just transferred to the queued/sent message.
+    pendingImagesRef.current = [];
+    setPendingImages([]);
+    editorRef.current?.clearAfterSubmit();
+
+    if (isProcessing) {
+      if (onQueueMessage) {
+        onQueueMessage(payload);
+      } else {
+        const sid = store.getState().project.activeSessionId;
+        if (sid) {
+          dispatch(
+            messageQueued({
+              sessionId: sid,
+              text: payload.text,
+              images: payload.images,
+              agentMentions: payload.agentMentions,
+              workflowMentions: payload.workflowMentions,
+            }),
+          );
+        }
+      }
+      return;
+    }
+
+    onSend(payload);
+  }, [dispatch, store, isProcessing, onQueueMessage, onSend, onBtwQuery]);
+
+  const handleFallbackSendQueuedNow = useCallback(
+    (queuedId: string) => {
+      if (onSendQueuedNow) {
+        onSendQueuedNow(queuedId);
+        return;
+      }
+      const state = store.getState();
+      const sid = state.project.activeSessionId;
+      if (!sid) return;
+      const item = state.chat.queuedMessages?.[sid]?.find((m) => m.id === queuedId);
+      if (!item) return;
+      dispatch(queuedMessageRemoved({ sessionId: sid, id: queuedId, keepBlobUrls: true }));
+      if (isProcessing && onSteer && item.text.trim() && !item.images?.length) {
+        onSteer(item.text.trim());
+      } else {
+        onSend({
+          text: item.text,
+          images: item.images,
+          agentMentions: item.agentMentions,
+          workflowMentions: item.workflowMentions,
+        });
+      }
+    },
+    [dispatch, isProcessing, onSend, onSendQueuedNow, onSteer, store],
+  );
+
+  const addImageFiles = useCallback(async (files: ArrayLike<Blob | File>) => {
+    const next: PendingImage[] = [];
+    for (const file of Array.from(files)) {
+      try {
+        next.push(await fileToPendingImage(file));
+      } catch {
+        // ignore non-image items
+      }
+    }
+    if (next.length === 0) return;
+    setPendingImages((prev) => [...prev, ...next]);
+  }, []);
+
+  const handlePaste = useCallback(
+    async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageFiles: Blob[] = [];
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith('image/')) {
+          const blob = item.getAsFile();
+          if (blob) imageFiles.push(blob);
+        }
+      }
+      if (imageFiles.length === 0) return;
+      e.preventDefault();
+      await addImageFiles(imageFiles);
+    },
+    [addImageFiles],
+  );
+
+  const handleFilePick = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = e.target.files;
+      if (files?.length) await addImageFiles(files);
+      e.target.value = '';
+    },
+    [addImageFiles],
+  );
+
+  const formatPickedContextPath = useCallback(
+    (pickedPath: string, isDir: boolean): string => {
+      const cleanPicked = pickedPath.replace(/\\/g, '/').replace(/\/+$/, '');
+      const cleanWs = effectiveWorkspacePath?.replace(/\\/g, '/').replace(/\/+$/, '');
+      let display = cleanPicked;
+      if (cleanWs && (cleanPicked === cleanWs || cleanPicked.startsWith(`${cleanWs}/`))) {
+        display = cleanPicked.slice(cleanWs.length + 1) || '.';
+      }
+      const suffix = isDir && !display.endsWith('/') ? '/' : '';
+      if (/\s/.test(display)) {
+        return `\`${display}${suffix}\``;
+      }
+      return `@${display}${suffix}`;
+    },
+    [effectiveWorkspacePath],
+  );
+
+  const handlePickContextFiles = useCallback(() => {
+    void (async () => {
+      try {
+        const selected = await openDialog({
+          multiple: true,
+          directory: false,
+          defaultPath: effectiveWorkspacePath || undefined,
+        });
+        if (!selected) return;
+        const paths = Array.isArray(selected) ? selected : [selected];
+        const tokens = paths
+          .filter((p): p is string => typeof p === 'string' && p.length > 0)
+          .map((p) => formatPickedContextPath(p, false));
+        editorRef.current?.insertTokens(tokens);
+      } catch {
+        fileInputRef.current?.click();
+      }
+    })();
+  }, [effectiveWorkspacePath, formatPickedContextPath]);
+
+  const handlePickImages = useCallback(() => {
+    fileInputRef.current?.click();
+  }, []);
+
+  const handlePickContextFolder = useCallback(() => {
+    void (async () => {
+      try {
+        const selected = await openDialog({
+          multiple: false,
+          directory: true,
+          defaultPath: effectiveWorkspacePath || undefined,
+        });
+        if (!selected || typeof selected !== 'string') return;
+        editorRef.current?.insertTokens([formatPickedContextPath(selected, true)]);
+      } catch {
+        // Ignore when dialog plugin is unavailable outside Tauri
+      }
+    })();
+  }, [effectiveWorkspacePath, formatPickedContextPath]);
+
+  const handleInsertMention = useCallback(() => {
+    editorRef.current?.triggerAutocomplete('@');
+  }, []);
+
+  const handleInsertAction = useCallback(() => {
+    editorRef.current?.triggerAutocomplete('/');
+  }, []);
+
+  const removePendingImage = useCallback((id: string) => {
+    setPendingImages((prev) => {
+      const target = prev.find((img) => img.id === id);
+      if (target) revokePendingImages([target]);
+      return prev.filter((img) => img.id !== id);
+    });
+  }, []);
+
+  const handleTodoSend = useCallback(
+    (payload: SendPayload | string) =>
+      typeof payload === 'string' ? onSend({ text: payload }) : onSend(payload),
+    [onSend],
+  );
+
+  const handleCloseLightbox = useCallback(() => setLightboxSrc(null), []);
+
+  return (
+    <div className="input-area">
+      <TodoPanel onSend={handleTodoSend} isProcessing={isProcessing} />
+      <GoalBanner />
+      <QueuedMessagesTray
+        isProcessing={isProcessing}
+        disabled={disabled}
+        onSendQueuedNow={handleFallbackSendQueuedNow}
+      />
+      <ImageLightbox src={lightboxSrc} onClose={handleCloseLightbox} />
+      <div className="input-container" style={{ position: 'relative' }}>
         {pendingImages.length > 0 && (
           <div className="input-image-strip">
             {pendingImages.map((img) => (
@@ -558,35 +937,18 @@ export const ChatInput = memo(function ChatInput({
             Current model does not support images — they will not be sent to the model.
           </div>
         )}
-        <div className="chat-input-editor">
-          <pre
-            ref={overlayRef}
-            className="highlight-overlay"
-            aria-hidden="true"
-          >
-            {highlightedTokens.map((tok, i) =>
-              tok.type === 'mention'
-                ? <span key={i} className="mention-token">{tok.value}</span>
-                : tok.value
-            )}
-            <br />
-          </pre>
-          <textarea
-            ref={textareaRef}
-            className="chat-input"
-            value={input}
-            onChange={onChange}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            onCompositionStart={onCompositionStart}
-            onCompositionEnd={onCompositionEnd}
-            onScroll={handleScroll}
-            autoFocus={!disabled}
-            placeholder={disabled ? (disabledMessage || 'Chat is disabled') : isProcessing ? 'Type to steer the agent... (⏎ to inject mid-run)' : 'Ask the agent...  Type @ for files, / for commands'}
-            rows={1}
-            disabled={disabled}
-          />
-        </div>
+        <ComposerEditor
+          ref={editorRef}
+          activeSessionId={activeSessionId}
+          activeProjectId={activeProjectId}
+          effectiveWorkspacePath={effectiveWorkspacePath}
+          isProcessing={isProcessing}
+          disabled={disabled}
+          disabledMessage={disabledMessage}
+          onHasTextChange={setHasInputText}
+          onSubmit={handleSend}
+          onPaste={handlePaste}
+        />
         <input
           ref={fileInputRef}
           type="file"
@@ -597,149 +959,77 @@ export const ChatInput = memo(function ChatInput({
         />
         {!disabled && (
           <div className="input-actions">
-          <div className="input-actions-left">
-            <AddContextMenu
-              onPickFiles={() => void handlePickContextFiles()}
-              onPickImages={() => fileInputRef.current?.click()}
-              onPickFolder={() => void handlePickContextFolder()}
-              onInsertMention={() => triggerComposerAutocomplete('@')}
-              onInsertAction={() => triggerComposerAutocomplete('/')}
-            />
-            <ModelSelector currentModel={currentModel} />
-          </div>
-          <div className="input-actions-right">
-            <ModeSelector />
-            <PermissionSelector />
-            <ContextUsagePopover />
-            {isProcessing ? (
-              <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
-                {pendingSteerCount > 0 && (
-                  <div
-                    className="steer-pending-badge"
-                    onClick={() => setShowSteerQueue((s) => !s)}
-                    title={`${pendingSteerCount} steering message(s) queued`}
-                  >
-                    <ClockIcon size={11} />
-                    <span>{pendingSteerCount} queued</span>
-                  </div>
-                )}
-                {showSteerQueue && pendingSteerCount > 0 && (
-                  <div className="steer-queue-preview">
-                    {steerQueue.filter((s) => s.status === 'pending').map((s) => (
-                      <div key={s.steerId} className="steer-queue-item">
-                        <span className="steer-queue-item-text">{s.text}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {onSteer && input.trim() && (
+            <div className="input-actions-left">
+              <AddContextMenu
+                onPickFiles={handlePickContextFiles}
+                onPickImages={handlePickImages}
+                onPickFolder={handlePickContextFolder}
+                onInsertMention={handleInsertMention}
+                onInsertAction={handleInsertAction}
+              />
+              <ModelSelector currentModel={currentModel} />
+            </div>
+            <div className="input-actions-right">
+              <ModeSelector />
+              <PermissionSelector />
+              <ContextUsagePopover />
+              {isProcessing ? (
+                <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                  {pendingSteerCount > 0 && (
+                    <div
+                      className="steer-pending-badge"
+                      onClick={() => setShowSteerQueue((s) => !s)}
+                      title={`${pendingSteerCount} steering message(s) queued`}
+                    >
+                      <ClockIcon size={11} />
+                      <span>{pendingSteerCount} queued</span>
+                    </div>
+                  )}
+                  {showSteerQueue && pendingSteerCount > 0 && <SteerQueuePopover />}
+                  {(hasInputText || pendingImages.length > 0) && (
+                    <button
+                      type="button"
+                      className="send-btn queue-send-btn"
+                      onClick={handleSend}
+                      aria-label={t('chat.composer.queueButtonAria', {
+                        defaultValue: 'Queue message — sends after current reply',
+                      })}
+                    >
+                      <ArrowRightIcon size={15} aria-hidden="true" />
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="send-btn steer-send-btn"
-                    onClick={() => { onSteer(input.trim()); clearDraft(); }}
-                    title="Steer — inject this message mid-run"
-                    aria-label="Steer — inject this message mid-run"
+                    className="send-btn stop-btn"
+                    onClick={onAbort}
+                    title="Stop (Esc)"
+                    aria-label="Stop"
                   >
-                    <ArrowRightIcon size={15} />
+                    <SquareIcon size={11} fill="currentColor" />
                   </button>
-                )}
+                </div>
+              ) : (
                 <button
                   type="button"
-                  className="send-btn stop-btn"
-                  onClick={handleAbort}
-                  title="Stop (Esc)"
-                  aria-label="Stop"
+                  className="send-btn"
+                  onClick={handleSend}
+                  disabled={!hasInputText && pendingImages.length === 0}
+                  aria-label="Send message"
                 >
-                  <SquareIcon size={11} fill="currentColor" />
+                  <ArrowRightIcon size={15} />
                 </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="send-btn"
-                onClick={handleSend}
-                disabled={!input.trim() && pendingImages.length === 0}
-                aria-label="Send message"
-              >
-                <ArrowRightIcon size={15} />
-              </button>
-            )}
+              )}
+            </div>
           </div>
-        </div>
         )}
       </div>
 
       {!disabled && (
-      <div className="input-footer">
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          {isIsolatedSession && (
-            <button
-              type="button"
-              className="isolated-workspace-pill"
-              onClick={() =>
-                window.dispatchEvent(
-                  new CustomEvent('open-right-sidebar', { detail: { tab: 'review' } }),
-                )
-              }
-              title={activeSession?.cwd || undefined}
-            >
-              {activeSession?.isolation_kind === 'git_worktree' ? (
-                <GitBranchIcon size={10} />
-              ) : (
-                <LayersIcon size={10} />
-              )}
-              <span>
-                {activeSession?.isolation_kind === 'git_worktree'
-                  ? `Worktree · ${activeSession.worktree_branch || 'isolated'}`
-                  : 'Isolated Snapshot'}
-              </span>
-            </button>
-          )}
-          {!(activeProjectId === '__adhoc_chat__') && isGitRepo && !isIsolatedSession && (
-            <div ref={branchDropdownRef} style={{ position: 'relative' }}>
-              <span
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '4px',
-                  cursor: 'pointer',
-                  color: branchError ? 'var(--danger)' : undefined,
-                }}
-                onClick={() => setShowBranchDropdown((s) => !s)}
-                title={branchError || undefined}
-              >
-                <GitBranchIcon size={10} />
-                {activeBranch || 'none'}
-                {showBranchDropdown ? <ChevronUpIcon size={10} /> : <ChevronDownIcon size={10} />}
-              </span>
-              {showBranchDropdown && (
-                <div
-                  className="dropdown-menu dropdown-menu-up"
-                  style={{ bottom: '24px', left: 0, minWidth: '180px', maxHeight: '240px', overflowY: 'auto' }}
-                >
-                  {branches.length === 0 && (
-                    <div className="dropdown-item" style={{ color: 'var(--text-tertiary)', cursor: 'default' }}>
-                      {branchError ? 'Not a git repo' : 'No branches'}
-                    </div>
-                  )}
-                  {branches.map((branch) => (
-                    <div
-                      key={branch}
-                      className={`dropdown-item ${activeBranch === branch ? 'dropdown-item-active' : ''}`}
-                      onClick={() => handleSwitchBranch(branch)}
-                    >
-                      <GitBranchIcon size={12} />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{branch}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          <ChatStats />
-        </div>
-        <div>{isProcessing ? 'Press Esc to stop' : 'Type @ for files, / for commands'}</div>
-      </div>
+        <ComposerFooter
+          activeProjectId={activeProjectId}
+          effectiveWorkspacePath={effectiveWorkspacePath}
+          isProcessing={isProcessing}
+        />
       )}
     </div>
   );

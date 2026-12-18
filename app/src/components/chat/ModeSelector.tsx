@@ -1,10 +1,11 @@
-import { memo, useState, useRef, useEffect, useCallback, useId } from 'react';
+import { memo, useState, useEffect, useCallback, useId } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import MessageCircleIcon from 'lucide-react/dist/esm/icons/message-circle.mjs';
 import ClipboardListIcon from 'lucide-react/dist/esm/icons/clipboard-list.mjs';
 import WrenchIcon from 'lucide-react/dist/esm/icons/wrench.mjs';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
+import { useDropdownMenu } from '../../hooks/useDropdownMenu';
 
 export type AgentMode = 'ask' | 'plan' | 'build';
 
@@ -38,11 +39,19 @@ const MODES: ModeOption[] = [
 
 const ModeSelector = memo(function ModeSelector() {
   const [mode, setMode] = useState<AgentMode>('build');
-  const [open, setOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const openedByKeyboardRef = useRef(false);
+  const {
+    open,
+    close,
+    toggle,
+    wrapRef: containerRef,
+    triggerRef,
+    menuRef,
+    handleTriggerKeyDown,
+    handleMenuKeyDown,
+  } = useDropdownMenu({
+    itemSelector: '[role="menuitemradio"]',
+    initialFocusSelector: '[role="menuitemradio"][aria-checked="true"]',
+  });
   const triggerId = useId();
   const menuId = useId();
 
@@ -52,97 +61,16 @@ const ModeSelector = memo(function ModeSelector() {
       .catch(() => setMode('build'));
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const handleClick = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleFocusOut = (e: FocusEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleClick);
-    document.addEventListener('focusin', handleFocusOut);
-    return () => {
-      document.removeEventListener('mousedown', handleClick);
-      document.removeEventListener('focusin', handleFocusOut);
-    };
-  }, [open]);
-
-  useEffect(() => {
-    if (!open || !openedByKeyboardRef.current) return;
-    openedByKeyboardRef.current = false;
-    requestAnimationFrame(() => {
-      const checked = menuRef.current?.querySelector<HTMLButtonElement>(
-        '[role="menuitemradio"][aria-checked="true"]',
-      );
-      const first = menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
-      (checked ?? first)?.focus({ preventScroll: true });
-    });
-  }, [open]);
-
   const handleSelect = useCallback(
     (newMode: AgentMode) => {
-      setOpen(false);
-      triggerRef.current?.focus({ preventScroll: true });
+      close(true);
       if (newMode === mode) return;
       invoke('set_mode', { mode: newMode })
         .then(() => setMode(newMode))
         .catch((e) => console.error('Failed to set mode:', e));
     },
-    [mode],
+    [close, mode],
   );
-
-  const handleTriggerKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLButtonElement>) => {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        openedByKeyboardRef.current = true;
-        setOpen(true);
-      } else if (e.key === 'Enter' || e.key === ' ') {
-        openedByKeyboardRef.current = !open;
-      } else if (e.key === 'Escape' && open) {
-        e.preventDefault();
-        setOpen(false);
-      }
-    },
-    [open],
-  );
-
-  const handleMenuKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      setOpen(false);
-      triggerRef.current?.focus({ preventScroll: true });
-      return;
-    }
-    if (e.key === 'Tab') {
-      setOpen(false);
-      return;
-    }
-    const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? [],
-    );
-    if (items.length === 0) return;
-    const idx = items.findIndex((el) => el === document.activeElement);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      items[(idx + 1) % items.length]?.focus({ preventScroll: true });
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      items[(idx - 1 + items.length) % items.length]?.focus({ preventScroll: true });
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      items[0]?.focus({ preventScroll: true });
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      items[items.length - 1]?.focus({ preventScroll: true });
-    }
-  }, []);
 
   const current = MODES.find((m) => m.mode === mode) ?? MODES[2];
   const IconComponent = current.icon;
@@ -154,10 +82,7 @@ const ModeSelector = memo(function ModeSelector() {
         ref={triggerRef}
         type="button"
         className={`mode-selector-trigger${open ? ' is-open' : ''}`}
-        onClick={() => {
-          openedByKeyboardRef.current = false;
-          setOpen((v) => !v);
-        }}
+        onClick={toggle}
         onKeyDown={handleTriggerKeyDown}
         aria-haspopup="menu"
         aria-expanded={open}

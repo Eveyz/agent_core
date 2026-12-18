@@ -4,7 +4,8 @@ import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
 import WrapTextIcon from 'lucide-react/dist/esm/icons/wrap-text.mjs';
 import { getToolIcon } from './toolIcons';
-import { highlightCode } from './codeHighlighting';
+import { useCopyFeedback } from '../../hooks/useCopyFeedback';
+import { getCachedHighlightedCode, highlightCodeCancellable } from './codeHighlighting';
 import {
   CollapsibleRegion,
   handleDisclosureKeyDown,
@@ -167,7 +168,30 @@ const ShellOutputBody = memo(function ShellOutputBody({
   maxLines: number | null;
   onShowAll?: () => void;
 }) {
-  if (sections.length === 0) {
+  // Memoize line splitting and tone classification separately from `wrapLines`
+  // so toggling line-wrap never re-splits or re-runs 8 regexes per line.
+  const classifiedSections = useMemo(
+    () =>
+      sections.map((section) => {
+        const allLines = section.text.split('\n');
+        const hiddenCount =
+          maxLines !== null && allLines.length > maxLines
+            ? allLines.length - maxLines
+            : 0;
+        const visibleLines = hiddenCount > 0 ? allLines.slice(hiddenCount) : allLines;
+        return {
+          stream: section.stream,
+          hiddenCount,
+          lines: visibleLines.map((line) => ({
+            line,
+            tone: classifyOutputLine(line, section.stream),
+          })),
+        };
+      }),
+    [sections, maxLines],
+  );
+
+  if (classifiedSections.length === 0) {
     return (
       <pre className={`bash-details-output ${wrapLines ? 'bash-details-output-wrap' : 'bash-details-output-scroll'}`} />
     );
@@ -175,48 +199,36 @@ const ShellOutputBody = memo(function ShellOutputBody({
 
   return (
     <>
-      {sections.map((section, idx) => {
-        const allLines = section.text.split('\n');
-        const hiddenCount =
-          maxLines !== null && allLines.length > maxLines
-            ? allLines.length - maxLines
-            : 0;
-        const visibleLines = hiddenCount > 0 ? allLines.slice(hiddenCount) : allLines;
-
-        return (
-          <div key={`${section.stream}-${idx}`} className={`bash-stream bash-stream-${section.stream}`}>
-            {sections.length > 1 && (
-              <div className="bash-stream-label">{section.stream}</div>
-            )}
-            {hiddenCount > 0 && onShowAll && (
-              <button
-                type="button"
-                className="progress-expand-btn"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onShowAll();
-                }}
-                style={{ marginBottom: 4 }}
-              >
-                Show {hiddenCount} earlier lines
-              </button>
-            )}
-            <pre
-              className={`bash-details-output ${wrapLines ? 'bash-details-output-wrap' : 'bash-details-output-scroll'}`}
+      {classifiedSections.map((section, idx) => (
+        <div key={`${section.stream}-${idx}`} className={`bash-stream bash-stream-${section.stream}`}>
+          {classifiedSections.length > 1 && (
+            <div className="bash-stream-label">{section.stream}</div>
+          )}
+          {section.hiddenCount > 0 && onShowAll && (
+            <button
+              type="button"
+              className="progress-expand-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onShowAll();
+              }}
+              style={{ marginBottom: 4 }}
             >
-              {visibleLines.map((line, lineIdx) => {
-                const tone = classifyOutputLine(line, section.stream);
-                return (
-                  <span key={hiddenCount + lineIdx} className={`bash-line bash-line-${tone}`}>
-                    {line}
-                    {'\n'}
-                  </span>
-                );
-              })}
-            </pre>
-          </div>
-        );
-      })}
+              Show {section.hiddenCount} earlier lines
+            </button>
+          )}
+          <pre
+            className={`bash-details-output ${wrapLines ? 'bash-details-output-wrap' : 'bash-details-output-scroll'}`}
+          >
+            {section.lines.map(({ line, tone }, lineIdx) => (
+              <span key={section.hiddenCount + lineIdx} className={`bash-line bash-line-${tone}`}>
+                {line}
+                {lineIdx < section.lines.length - 1 ? '\n' : null}
+              </span>
+            ))}
+          </pre>
+        </div>
+      ))}
     </>
   );
 });
@@ -235,10 +247,10 @@ const BashWidget = memo(function BashWidget({
   name?: string;
 }) {
   const [collapsed, setCollapsed] = useState(!active);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(2000);
   const [wrapLines, setWrapLines] = useState(false);
   const [showAllLines, setShowAllLines] = useState(false);
-  const [commandHtml, setCommandHtml] = useState('');
+  const [asyncCommandHtml, setAsyncCommandHtml] = useState<{ key: string; html: string } | null>(null);
   const bodyPresence = useCollapsiblePresence(!collapsed);
   const showDetails = bodyPresence.mounted;
 
@@ -274,44 +286,65 @@ const BashWidget = memo(function BashWidget({
   );
 
   const toolName = name || 'shell';
-  let command = (args as Record<string, unknown> | undefined)?.command as string || '';
-
-  let customLabel: React.ReactNode = null;
-
-  if (!command) {
-    if (toolName === 'grep_search' || toolName === 'grep') {
-      const q = ((args as Record<string, unknown> | undefined)?.Query || (args as Record<string, unknown> | undefined)?.query || (args as Record<string, unknown> | undefined)?.pattern || '') as string;
-      const p = ((args as Record<string, unknown> | undefined)?.SearchPath || (args as Record<string, unknown> | undefined)?.search_path || (args as Record<string, unknown> | undefined)?.path || '') as string;
-      command = `grep "${q}" ${p}`;
-      const basename = p ? p.split('/').pop() : 'files';
-      customLabel = <>{active ? 'Searching' : 'Searched'} <span className="bash-command">{basename}</span></>;
-    } else if (toolName.includes('glob') || toolName.includes('find')) {
-      const pat = ((args as Record<string, unknown> | undefined)?.Pattern || (args as Record<string, unknown> | undefined)?.pattern || '') as string;
-      const p = ((args as Record<string, unknown> | undefined)?.SearchPath || (args as Record<string, unknown> | undefined)?.search_path || (args as Record<string, unknown> | undefined)?.path || (args as Record<string, unknown> | undefined)?.dir || '') as string;
-      command = `find ${p} -name "${pat}"`;
-      const basename = p ? p.split('/').pop() : 'directory';
-      customLabel = <>{active ? 'Exploring' : 'Explored'} <span className="bash-command">{basename}</span></>;
-    } else {
-      command = typeof args === 'string' ? args : JSON.stringify(args);
+  const { command, customLabel } = useMemo(() => {
+    const rec = args as Record<string, unknown> | undefined;
+    let cmd = (rec?.command as string) || '';
+    let label: React.ReactNode = null;
+    if (!cmd) {
+      if (toolName === 'grep_search' || toolName === 'grep') {
+        const q = (rec?.Query || rec?.query || rec?.pattern || '') as string;
+        const p = (rec?.SearchPath || rec?.search_path || rec?.path || '') as string;
+        cmd = `grep "${q}" ${p}`;
+        const basename = p ? p.split('/').pop() : 'files';
+        label = (
+          <>
+            {active ? 'Searching' : 'Searched'} <span className="bash-command">{basename}</span>
+          </>
+        );
+      } else if (toolName.includes('glob') || toolName.includes('find')) {
+        const pat = (rec?.Pattern || rec?.pattern || '') as string;
+        const p = (rec?.SearchPath || rec?.search_path || rec?.path || rec?.dir || '') as string;
+        cmd = `find ${p} -name "${pat}"`;
+        const basename = p ? p.split('/').pop() : 'directory';
+        label = (
+          <>
+            {active ? 'Exploring' : 'Explored'} <span className="bash-command">{basename}</span>
+          </>
+        );
+      } else {
+        cmd = typeof args === 'string' ? args : JSON.stringify(args) ?? '';
+      }
     }
-  }
+    return { command: cmd, customLabel: label };
+  }, [args, toolName, active]);
 
   const shellLang = useMemo(() => detectShellLanguage(command), [command]);
   const shellLabel = shellLang === 'powershell' ? 'PowerShell' : 'Bash';
   const shellPrompt = shellLang === 'powershell' ? 'PS> ' : '$ ';
 
+  const highlightKey = `${shellLang}:${command}`;
+  const cachedCommandHtml = useMemo(
+    () => (showDetails && command ? getCachedHighlightedCode(command, shellLang) : undefined),
+    [showDetails, command, shellLang],
+  );
+  const commandHtml =
+    cachedCommandHtml ??
+    (asyncCommandHtml?.key === highlightKey ? asyncCommandHtml.html : '');
+
   useEffect(() => {
-    if (!showDetails || !command) {
+    if (!showDetails || !command || cachedCommandHtml !== undefined) {
       return;
     }
     let mounted = true;
-    highlightCode(command, shellLang).then((html) => {
-      if (mounted) setCommandHtml(html);
+    const job = highlightCodeCancellable(command, shellLang);
+    job.promise.then((html) => {
+      if (mounted) setAsyncCommandHtml({ key: highlightKey, html });
     });
     return () => {
       mounted = false;
+      job.cancel();
     };
-  }, [showDetails, command, shellLang]);
+  }, [showDetails, command, shellLang, cachedCommandHtml, highlightKey]);
 
   const displayCommand = command.length > 50 ? command.substring(0, 50) + '...' : command;
 
@@ -320,24 +353,14 @@ const BashWidget = memo(function BashWidget({
 
   const toggleCollapsed = useCallback(() => setCollapsed((c) => !c), []);
 
-  const handleCopy = useCallback(async (e: React.MouseEvent) => {
+  const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
-    try {
-      const text = !showDetails || (active && !showAllLines && (result?.length ?? 0) > LIVE_TAIL_WINDOW_CHARS)
+    const text =
+      !showDetails || (active && !showAllLines && (result?.length ?? 0) > LIVE_TAIL_WINDOW_CHARS)
         ? cleanTerminalOutput(result || '')
         : cleanedResult;
-      await navigator.clipboard.writeText(text || '');
-      setCopied(true);
-    } catch (error) {
-      console.error('Failed to copy:', error);
-    }
-  }, [active, showDetails, result, cleanedResult, showAllLines]);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2000);
-    return () => clearTimeout(timer);
-  }, [copied]);
+    void copy(text || '');
+  };
 
   return (
     <div className="step-block bash-block">

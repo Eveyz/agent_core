@@ -14,7 +14,15 @@ export function getActiveSessionTitle(projectState: RootState['project']): strin
  * and trailing Evidence / Missing / Unresolved / Transcript sections (often
  * empty or only useful to the parent agent).
  */
+const CONTEXT_STATUS_FAST_RE =
+  /context_status|上下文状态|Context status|Evidence\s*:|Missing context\s*:|Unresolved\s*:|Transcript\s*:/i;
+
 export function stripContextStatus(text: string): string {
+  if (!text) return '';
+  if (!CONTEXT_STATUS_FAST_RE.test(text)) {
+    const trimmed = text.trim();
+    return trimmed.includes('\n\n\n') ? trimmed.replace(/\n{3,}/g, '\n\n') : trimmed;
+  }
   let out = text.replace(/<context_status>[\s\S]*?<\/context_status>/gi, '');
   // Models sometimes emit a malformed self-closing attribute form instead of a tag pair.
   out = out.replace(/<context_status\s*=\s*\{[\s\S]*?\}\s*>/gi, '');

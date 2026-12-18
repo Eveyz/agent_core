@@ -1,13 +1,14 @@
-import { useState, useMemo, useEffect, useCallback, type MouseEvent } from 'react';
+import { useState, useMemo, useEffect, useRef, memo, type MouseEvent } from 'react';
 import { useSelector, useStore } from 'react-redux';
-import { invoke } from '@tauri-apps/api/core';
 import { RootState } from '../../store';
+import { openRightSidebar } from '../../features/ui/uiSlice';
 import { selectStructureRevision } from '../../features/chat/selectors';
-import type { ChatEntry } from '../../features/chat/types';
+import type { ChatEntry, FrontendPrompt, PlanDetail, PromptHeader } from '../../features/chat/types';
 import type { SessionArtifact } from '../../features/project/projectSlice';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import { viewSubagent } from '../../features/chat/chatSlice';
 import type { SubagentEntry, TodoItem } from '../../features/chat/types';
+import { extractModifiedFiles } from './sessionFileActivity';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import BotIcon from 'lucide-react/dist/esm/icons/bot.mjs';
@@ -20,7 +21,7 @@ import ImageIcon from 'lucide-react/dist/esm/icons/image.mjs';
 import FileIcon from 'lucide-react/dist/esm/icons/file.mjs';
 import { basename } from '../chat/turnHelpers';
 import { MarkdownContent } from '../chat/MarkdownContent';
-import { getFileIcon } from '../layout/FileTree';
+import { getFileIcon } from '../../utils/fileIcons';
 import { formatTime } from '../../utils/format';
 import {
   groupSubagentsByPrompt,
@@ -40,20 +41,12 @@ import {
   providerLabel,
   type MapFeature,
 } from '../chat/mapSources';
+import { openExternalUrl } from '../../utils/openExternalUrl';
 import GlobeIcon from 'lucide-react/dist/esm/icons/globe.mjs';
 import MapPinIcon from 'lucide-react/dist/esm/icons/map-pin.mjs';
 import RouteIcon from 'lucide-react/dist/esm/icons/route.mjs';
 
 type SectionKey = 'subagent' | 'files_changed' | 'todos' | 'artifacts' | 'web' | 'maps';
-
-async function openExternalUrl(url: string) {
-  try {
-    const { openUrl } = await import('@tauri-apps/plugin-opener');
-    await openUrl(url);
-  } catch {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
-}
 
 function SubagentStatusIcon({ status }: { status: SubagentEntry['status'] }) {
   if (status === 'working') {
@@ -92,18 +85,38 @@ function todoItemStatusClass(status: TodoItem['status'] | string): string {
 
 const EMPTY_ENTRIES: ChatEntry[] = [];
 const EMPTY_SUBAGENTS: Record<string, SubagentEntry> = {};
+const EMPTY_SESSION_ARTIFACTS: SessionArtifact[] = [];
+const EMPTY_PROMPTS: FrontendPrompt[] = [];
+const EMPTY_HEADERS: PromptHeader[] = [];
+const EMPTY_PLANS: PlanDetail[] = [];
 
-export function OverviewTab() {
+interface OverviewTabProps {
+  focusSectionRequest?: { section: string; seq: number } | null;
+  sessionArtifacts?: SessionArtifact[];
+}
+
+export const OverviewTab = memo(function OverviewTab({
+  focusSectionRequest = null,
+  sessionArtifacts = EMPTY_SESSION_ARTIFACTS,
+}: OverviewTabProps) {
   const dispatch = useAppDispatch();
   const store = useStore<RootState>();
-  const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
-  const projects = useSelector((state: RootState) => state.project.projects);
-  const activeProject = projects.find((p) => p.id === activeProjectId);
+  const hasActiveProject = useSelector((state: RootState) => {
+    const id = state.project.activeProjectId;
+    return Boolean(id && state.project.projects.some((p) => p.id === id));
+  });
   const activeSessionId = useSelector((state: RootState) => state.project.activeSessionId);
   const structureRevision = useSelector(selectStructureRevision);
-  const allPrompts = useSelector((state: RootState) => state.chat.allPrompts);
-  const promptHeaders = useSelector((state: RootState) => state.chat.promptHeaders);
-  const plansBySession = useSelector((state: RootState) => state.chat.plans);
+  // Narrow per-session selectors so unrelated sessions never re-render OverviewTab.
+  const loadedPrompts = useSelector((state: RootState) =>
+    activeSessionId ? state.chat.allPrompts[activeSessionId] ?? EMPTY_PROMPTS : EMPTY_PROMPTS,
+  );
+  const headers = useSelector((state: RootState) =>
+    activeSessionId ? state.chat.promptHeaders?.[activeSessionId] ?? EMPTY_HEADERS : EMPTY_HEADERS,
+  );
+  const sessionPlans = useSelector((state: RootState) =>
+    activeSessionId ? state.chat.plans[activeSessionId] ?? EMPTY_PLANS : EMPTY_PLANS,
+  );
 
   const entries = useMemo(
     () => (activeSessionId ? store.getState().chat.entries[activeSessionId] ?? EMPTY_ENTRIES : EMPTY_ENTRIES),
@@ -118,20 +131,23 @@ export function OverviewTab() {
   );
 
   const [expanded, setExpanded] = useState<Set<SectionKey>>(
-    new Set(['files_changed', 'todos'])
+    () => new Set(['files_changed', 'todos'])
   );
+  const autoExpandedRef = useRef<Set<SectionKey>>(new Set());
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [expandedSubagentId, setExpandedSubagentId] = useState<string | null>(null);
   const [expandedPlanId, setExpandedPlanId] = useState<string | null>(null);
 
+  useEffect(() => {
+    autoExpandedRef.current.clear();
+  }, [activeSessionId]);
+
   const prompts = useMemo(() => {
-    if (!activeSessionId) return [];
-    const loaded = allPrompts[activeSessionId] || [];
-    const headers = promptHeaders?.[activeSessionId] || [];
-    if (headers.length === 0 || headers.length <= loaded.length) {
-      return loaded;
+    if (!activeSessionId) return EMPTY_PROMPTS;
+    if (headers.length === 0 || headers.length <= loadedPrompts.length) {
+      return loadedPrompts;
     }
-    const loadedById = new Map(loaded.map((p) => [p.id, p]));
+    const loadedById = new Map(loadedPrompts.map((p) => [p.id, p]));
     const merged = headers.map((h) => loadedById.get(h.id) ?? ({
       id: h.id,
       session_id: h.session_id,
@@ -145,11 +161,11 @@ export function OverviewTab() {
       messages: h.user_preview ? [{ role: 'user', content: h.user_preview }] : [],
     }));
     const headerIds = new Set(headers.map((h) => h.id));
-    for (const p of loaded) {
+    for (const p of loadedPrompts) {
       if (!headerIds.has(p.id)) merged.push(p);
     }
     return merged;
-  }, [allPrompts, promptHeaders, activeSessionId]);
+  }, [loadedPrompts, headers, activeSessionId]);
 
   const subagentGroups = useMemo(
     () => groupSubagentsByPrompt(prompts, sessionSubagents, entries),
@@ -161,11 +177,6 @@ export function OverviewTab() {
     [subagentGroups]
   );
 
-  const sessionPlans = useMemo(() => {
-    if (!activeSessionId) return [];
-    return plansBySession[activeSessionId] || [];
-  }, [plansBySession, activeSessionId]);
-
   const todoGroups = useMemo(
     () => groupPlansByPrompt(sessionPlans, prompts),
     [sessionPlans, prompts]
@@ -173,26 +184,24 @@ export function OverviewTab() {
 
   const todoItemCount = useMemo(() => countPlanItems(sessionPlans), [sessionPlans]);
 
-  // Auto-expand Subagents section when the session has any
-  useEffect(() => {
-    if (subagentCount === 0) return;
+  // Auto-expand each dynamic section ONCE per session so manual user collapses stick.
+  const autoExpandOnce = (key: SectionKey) => {
+    if (autoExpandedRef.current.has(key)) return;
+    autoExpandedRef.current.add(key);
     setExpanded((prev) => {
-      if (prev.has('subagent')) return prev;
+      if (prev.has(key)) return prev;
       const next = new Set(prev);
-      next.add('subagent');
+      next.add(key);
       return next;
     });
+  };
+
+  useEffect(() => {
+    if (subagentCount > 0) autoExpandOnce('subagent');
   }, [subagentCount]);
 
-  // Auto-expand Todos when plans exist
   useEffect(() => {
-    if (todoItemCount === 0) return;
-    setExpanded((prev) => {
-      if (prev.has('todos')) return prev;
-      const next = new Set(prev);
-      next.add('todos');
-      return next;
-    });
+    if (todoItemCount > 0) autoExpandOnce('todos');
   }, [todoItemCount]);
 
   const webSources = useMemo(
@@ -207,48 +216,30 @@ export function OverviewTab() {
 
   // Focus Web / Maps section when chip opens Overview
   useEffect(() => {
-    const handleOpen = (e: Event) => {
-      const detail = (e as CustomEvent<{ tab?: string; section?: string }>).detail;
-      if (detail?.tab !== 'overview') return;
-      if (detail.section !== 'web' && detail.section !== 'maps') return;
-      const section = detail.section;
-      setExpanded((prev) => {
-        if (prev.has(section)) return prev;
-        const next = new Set(prev);
-        next.add(section);
-        return next;
-      });
-      // Scroll into view after expand paints
-      requestAnimationFrame(() => {
-        document.getElementById(`overview-section-${section}`)?.scrollIntoView({
-          behavior: 'smooth',
-          block: 'nearest',
-        });
-      });
-    };
-    window.addEventListener('open-right-sidebar', handleOpen);
-    return () => window.removeEventListener('open-right-sidebar', handleOpen);
-  }, []);
-
-  // Auto-expand Web when the session has sources
-  useEffect(() => {
-    if (webSources.length === 0) return;
+    if (!focusSectionRequest) return;
+    const section = focusSectionRequest.section;
+    if (section !== 'web' && section !== 'maps') return;
     setExpanded((prev) => {
-      if (prev.has('web')) return prev;
+      if (prev.has(section)) return prev;
       const next = new Set(prev);
-      next.add('web');
+      next.add(section);
       return next;
     });
+    const raf = requestAnimationFrame(() => {
+      document.getElementById(`overview-section-${section}`)?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'nearest',
+      });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [focusSectionRequest]);
+
+  useEffect(() => {
+    if (webSources.length > 0) autoExpandOnce('web');
   }, [webSources.length]);
 
   useEffect(() => {
-    if (mapFeatures.length === 0) return;
-    setExpanded((prev) => {
-      if (prev.has('maps')) return prev;
-      const next = new Set(prev);
-      next.add('maps');
-      return next;
-    });
+    if (mapFeatures.length > 0) autoExpandOnce('maps');
   }, [mapFeatures.length]);
 
   const toggleSection = (key: SectionKey) => {
@@ -260,82 +251,23 @@ export function OverviewTab() {
     });
   };
 
-  const toggleSubagentRow = useCallback((id: string) => {
+  const toggleSubagentRow = (id: string) => {
     setExpandedSubagentId((prev) => (prev === id ? null : id));
-  }, []);
+  };
 
-  const togglePlanRow = useCallback((id: string) => {
+  const togglePlanRow = (id: string) => {
     setExpandedPlanId((prev) => (prev === id ? null : id));
-  }, []);
+  };
 
-  const handleViewDetails = useCallback(
-    (sa: SubagentEntry, e: MouseEvent) => {
-      e.stopPropagation();
-      if (!activeSessionId) return;
-      const name = sa.role_name || sa.id;
-      dispatch(viewSubagent({ sessionId: activeSessionId, id: sa.id, name }));
-    },
-    [dispatch, activeSessionId]
-  );
+  const handleViewDetails = (sa: SubagentEntry, e: MouseEvent) => {
+    e.stopPropagation();
+    if (!activeSessionId) return;
+    const name = sa.role_name || sa.id;
+    dispatch(viewSubagent({ sessionId: activeSessionId, id: sa.id, name }));
+  };
 
-  // Extract modified files
-  const modifiedFiles = useMemo(() => {
-    const files = new Map<string, string>();
-    const getParsedArgs = (rawArgs: unknown) => {
-      if (typeof rawArgs === 'string') {
-        try {
-          return JSON.parse(rawArgs);
-        } catch {
-          return {};
-        }
-      }
-      return rawArgs || {};
-    };
-
-    for (const entry of entries) {
-      if (entry.type !== 'turn' || !entry.blocks) continue;
-      for (const block of entry.blocks) {
-        if (block.type === 'tool' && !block.is_error && block.result) {
-          const name = block.name;
-          if (
-            name === 'edit_file' ||
-            name === 'replace_file_content' ||
-            name === 'multi_replace_file_content' ||
-            name === 'write_to_file' ||
-            name === 'edit' ||
-            name === 'write_file'
-          ) {
-            const args = getParsedArgs(block.args);
-            const path = args?.file_path || args?.TargetFile || args?.path;
-            if (path && !files.has(path)) {
-              files.set(path, basename(path));
-            }
-          }
-        }
-      }
-    }
-    return Array.from(files.entries()).map(([path, name]) => ({ path, name }));
-  }, [entries]);
-
-  const [backendArtifacts, setBackendArtifacts] = useState<SessionArtifact[]>([]);
-
-  useEffect(() => {
-    if (!activeSessionId) {
-      setBackendArtifacts([]);
-      return;
-    }
-    let cancelled = false;
-    void invoke<SessionArtifact[]>('list_session_artifacts', { sessionId: activeSessionId })
-      .then((list) => {
-        if (!cancelled) setBackendArtifacts(Array.isArray(list) ? list : []);
-      })
-      .catch(() => {
-        if (!cancelled) setBackendArtifacts([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSessionId, entries.length]);
+  // Extract modified files via shared cached extractor
+  const modifiedFiles = useMemo(() => extractModifiedFiles(entries), [entries]);
 
   // Merge backend-indexed + disk-discovered session artifacts with in-flight
   // tool writes so both planning docs and shell-created deliverables appear.
@@ -344,7 +276,7 @@ export function OverviewTab() {
     const systemDocs = ['plan.md', 'implementation_plan.md', 'walkthrough.md', 'task.md'];
     const mediaExts = ['png', 'jpg', 'jpeg', 'webp', 'gif'];
 
-    for (const item of backendArtifacts) {
+    for (const item of sessionArtifacts) {
       const nameLower = item.name.toLowerCase();
       const dedupeKey = systemDocs.includes(nameLower) ? `sys:${nameLower}` : item.path;
       if (!byKey.has(dedupeKey)) {
@@ -404,34 +336,26 @@ export function OverviewTab() {
       }
     }
     return Array.from(byKey.values());
-  }, [backendArtifacts, entries]);
+  }, [sessionArtifacts, entries]);
 
-  const handleOpenModifiedFile = useCallback((filePath: string) => {
-    window.dispatchEvent(
-      new CustomEvent('open-right-sidebar', {
-        detail: { tab: 'review', filePath },
-      }),
-    );
-  }, []);
+  const handleOpenModifiedFile = (filePath: string) => {
+    dispatch(openRightSidebar({ tab: 'review', filePath }));
+  };
 
-  const handleOpenArtifact = useCallback((file: { path: string; name: string; kind: string }) => {
+  const handleOpenArtifact = (file: { path: string; name: string; kind: string }) => {
     const lower = file.name.toLowerCase();
     if (file.kind === 'plan' || lower === 'plan.md' || lower === 'implementation_plan.md') {
-      window.dispatchEvent(new CustomEvent('open-right-sidebar', { detail: { tab: 'plan' } }));
+      dispatch(openRightSidebar({ tab: 'plan' }));
       return;
     }
     if (file.kind === 'walkthrough' || lower === 'walkthrough.md') {
-      window.dispatchEvent(
-        new CustomEvent('open-right-sidebar', { detail: { tab: 'walkthrough' } }),
-      );
+      dispatch(openRightSidebar({ tab: 'walkthrough' }));
       return;
     }
-    window.dispatchEvent(
-      new CustomEvent('open-right-sidebar', {
-        detail: { tab: 'artifact', artifactPath: file.path, artifactName: file.name },
-      }),
+    dispatch(
+      openRightSidebar({ tab: 'artifact', artifactPath: file.path, artifactName: file.name }),
     );
-  }, []);
+  };
 
   const getArtifactDetails = (name: string) => {
     const nameLower = name.toLowerCase();
@@ -638,7 +562,7 @@ export function OverviewTab() {
   return (
     <div className="overview-tab-container">
       <div className="overview-body">
-        {!activeProject ? (
+        {!hasActiveProject ? (
           <div className="empty-message">No active project</div>
         ) : (
           <div className="overview-sections">
@@ -871,7 +795,7 @@ export function OverviewTab() {
       </div>
     </div>
   );
-}
+});
 
 function OverviewWebRow({ source }: { source: WebSource }) {
   const when = formatRelativePublishedAt(source.publishedAt);

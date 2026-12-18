@@ -1,9 +1,11 @@
-import { memo, useState, useCallback, useEffect, useMemo, useId } from 'react';
+import { memo, useState, useCallback, useEffect, useMemo, useId, useRef } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
+import './OnboardingView.css';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
+import ExternalLinkIcon from 'lucide-react/dist/esm/icons/external-link.mjs';
 import EyeIcon from 'lucide-react/dist/esm/icons/eye.mjs';
 import EyeOffIcon from 'lucide-react/dist/esm/icons/eye-off.mjs';
 import GlobeIcon from 'lucide-react/dist/esm/icons/globe.mjs';
@@ -40,8 +42,20 @@ import {
   hasConfiguredProvider,
   isUntouchedDefaultScaffold,
 } from '../../features/settings/providerReadiness';
+import {
+  discoveredModelToEntry,
+  manualModelToEntry,
+  pickInitialDiscoveredIds,
+  resolveProviderApiKey,
+  resolveProviderApiMode,
+  synthesizeFallbackModels,
+  uniqueProviderKey,
+  type ModelFilterMode,
+} from '../../features/settings/providerUtils';
 import { createProject } from '../../features/project/projectSlice';
 import type { AppearanceMode } from '../../features/settings/themePresets';
+import { openExternalUrl } from '../../utils/openExternalUrl';
+import { DiscoveredModelPicker } from '../settings/provider/DiscoveredModelPicker';
 
 const FEATURED_PRESET_IDS = [
   'openai',
@@ -55,48 +69,7 @@ const FEATURED_PRESET_IDS = [
 ];
 
 const CUSTOM_ID = '__custom__';
-
 const ONBOARDING_PERMISSION_IDS = new Set(['developer', 'standard', 'strict', 'permissive']);
-
-function formatTokensCompact(tokens?: number): string | null {
-  if (!tokens || tokens <= 0) return null;
-  if (tokens >= 1_000_000) {
-    const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
-  }
-  if (tokens >= 1_000) {
-    return `${Math.round(tokens / 1_000)}K`;
-  }
-  return String(tokens);
-}
-
-function uniqueProviderKey(base: string, existing: Record<string, ProviderConfig>): string {
-  const clean = base.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-') || 'custom';
-  if (!existing[clean]) return clean;
-  let i = 2;
-  while (existing[`${clean}-${i}`]) i += 1;
-  return `${clean}-${i}`;
-}
-
-function discoveredToEntry(model: DiscoveredModel): ProviderModelEntry {
-  const defaultEffort =
-    model.supports_thinking && model.effort_levels.length > 0
-      ? model.effort_levels.includes('medium')
-        ? 'medium'
-        : model.effort_levels[0]
-      : undefined;
-  return {
-    model_id: model.model_id,
-    display_name: model.display_name !== model.suggested_key ? model.display_name : undefined,
-    max_context_tokens: model.context_tokens || undefined,
-    max_tokens: model.max_output_tokens || undefined,
-    thinking_enabled: model.supports_thinking,
-    reasoning_effort: defaultEffort,
-    supports_images: model.supports_images,
-    supports_thinking: model.supports_thinking,
-    effort_levels: model.effort_levels.length > 0 ? model.effort_levels : undefined,
-  };
-}
 
 export const OnboardingView = memo(function OnboardingView() {
   const { t, i18n } = useTranslation();
@@ -121,6 +94,8 @@ export const OnboardingView = memo(function OnboardingView() {
   const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[]>([]);
   const [selectedModelIds, setSelectedModelIds] = useState<Set<string>>(new Set());
   const [defaultModelId, setDefaultModelId] = useState<string>('');
+  const [modelFilter, setModelFilter] = useState<ModelFilterMode>('chat');
+  const [modelSearchQuery, setModelSearchQuery] = useState('');
   const [statusMsg, setStatusMsg] = useState<{ kind: 'error' | 'ok'; text: string } | null>(null);
   const [savingProvider, setSavingProvider] = useState(false);
 
@@ -132,12 +107,20 @@ export const OnboardingView = memo(function OnboardingView() {
   const customNameId = useId();
   const manualModelIdInput = useId();
   const statusId = useId();
+  const discoverySeqRef = useRef(0);
 
   useEffect(() => {
     if (presets.length === 0) {
       void dispatch(fetchProviderPresets());
     }
   }, [dispatch, presets.length]);
+
+  useEffect(
+    () => () => {
+      discoverySeqRef.current += 1;
+    },
+    [],
+  );
 
   const { featuredPresets, extraPresets } = useMemo(() => {
     const byId = new Map<string, ProviderPresetInfo>();
@@ -153,18 +136,40 @@ export const OnboardingView = memo(function OnboardingView() {
   }, [presets]);
 
   const activePreset = useMemo(
-    () => (selectedPresetId === CUSTOM_ID ? null : presets.find((p) => p.id === selectedPresetId) ?? null),
+    () =>
+      selectedPresetId === CUSTOM_ID
+        ? null
+        : presets.find((p) => p.id === selectedPresetId) ?? null,
     [presets, selectedPresetId],
   );
 
-  // Sync baseUrl when selecting a preset
+  // Sync baseUrl once presets hydrate asynchronously if user hasn't switched to custom.
+  const presetHydratedRef = useRef(presets.length > 0);
+  useEffect(() => {
+    if (!presetHydratedRef.current && presets.length > 0) {
+      presetHydratedRef.current = true;
+      if (selectedPresetId !== CUSTOM_ID) {
+        const hit = presets.find((p) => p.id === selectedPresetId);
+        if (hit) {
+          setBaseUrl(hit.regional_urls[0]?.base_url ?? hit.default_base_url);
+        }
+      }
+    }
+  }, [presets, selectedPresetId]);
+
   const handleSelectPreset = useCallback(
     (id: string) => {
+      discoverySeqRef.current += 1;
       setSelectedPresetId(id);
+      setDiscovering(false);
       setStatusMsg(null);
+      setApiKey('');
+      setShowKey(false);
       setDiscoveredModels([]);
       setSelectedModelIds(new Set());
       setDefaultModelId('');
+      setModelFilter('chat');
+      setModelSearchQuery('');
       setManualModelId('');
       if (id === CUSTOM_ID) {
         setBaseUrl('');
@@ -172,16 +177,21 @@ export const OnboardingView = memo(function OnboardingView() {
       }
       const preset = presets.find((p) => p.id === id);
       if (preset) {
-        setBaseUrl(preset.default_base_url);
+        setBaseUrl(preset.regional_urls[0]?.base_url ?? preset.default_base_url);
       }
     },
     [presets],
   );
 
   const runDiscovery = useCallback(
-    async (overrideBaseUrl?: string) => {
-      const urlToUse = (overrideBaseUrl ?? baseUrl).trim();
+    async (overrides?: { baseUrl?: string; apiKey?: string }) => {
+      if (selectedPresetId !== CUSTOM_ID && !activePreset) return;
+      const urlToUse = (overrides?.baseUrl ?? baseUrl).trim();
       const requiresKey = activePreset ? activePreset.requires_api_key : false;
+      const keyToSend =
+        activePreset && !activePreset.requires_api_key
+          ? ''
+          : (overrides?.apiKey ?? apiKey).trim();
       if (!urlToUse) {
         setStatusMsg({
           kind: 'error',
@@ -191,7 +201,7 @@ export const OnboardingView = memo(function OnboardingView() {
         });
         return;
       }
-      if (requiresKey && !apiKey.trim()) {
+      if (requiresKey && !keyToSend) {
         setStatusMsg({
           kind: 'error',
           text: t('onboarding.step1.missingApiKey', {
@@ -201,32 +211,31 @@ export const OnboardingView = memo(function OnboardingView() {
         return;
       }
 
+      const reqSeq = ++discoverySeqRef.current;
       setDiscovering(true);
       setStatusMsg(null);
       try {
         const res = await invoke<DiscoverModelsResponse>('discover_provider_models', {
           request: {
             base_url: urlToUse,
-            api_key: apiKey.trim(),
+            api_key: keyToSend,
             preset_id: activePreset?.id,
-            api_mode: activePreset?.default_api_mode,
+            api_mode: resolveProviderApiMode(undefined, activePreset),
             refresh_catalog: false,
           },
         });
-        const chatModels = res.models.filter((m) => m.is_chat_model);
-        const list = chatModels.length > 0 ? chatModels : res.models;
-        setDiscoveredModels(list);
+        if (reqSeq !== discoverySeqRef.current) return;
+        setDiscoveredModels(res.models);
 
-        if (list.length > 0) {
-          const recommended = list.filter((m) => m.recommended).slice(0, 4);
-          const picks = recommended.length > 0 ? recommended : list.slice(0, 3);
-          setSelectedModelIds(new Set(picks.map((m) => m.model_id)));
-          setDefaultModelId(picks[0].model_id);
+        if (res.models.length > 0) {
+          const initialIds = pickInitialDiscoveredIds(res.models);
+          setSelectedModelIds(new Set(initialIds));
+          setDefaultModelId(initialIds[0] ?? '');
           setStatusMsg({
             kind: 'ok',
             text: t('onboarding.step1.foundModels', {
-              count: list.length,
-              defaultValue: `Connected · found ${list.length} models`,
+              count: res.models.length,
+              defaultValue: `Connected · found ${res.models.length} models`,
             }),
           });
         } else {
@@ -239,7 +248,7 @@ export const OnboardingView = memo(function OnboardingView() {
           });
         }
       } catch (err) {
-        // Fallback to preset's curated recommended models if available so users aren't dead-ended
+        if (reqSeq !== discoverySeqRef.current) return;
         const errStr = String(err);
         setStatusMsg({
           kind: 'error',
@@ -249,16 +258,21 @@ export const OnboardingView = memo(function OnboardingView() {
           }),
         });
       } finally {
-        setDiscovering(false);
+        if (reqSeq === discoverySeqRef.current) {
+          setDiscovering(false);
+        }
       }
     },
-    [activePreset, apiKey, baseUrl, t],
+    [activePreset, apiKey, baseUrl, selectedPresetId, t],
   );
 
-  // Auto-scan local Ollama / LM Studio once selected
+  // Auto-scan local Ollama / LM Studio once selected (explicitly passing empty apiKey).
   useEffect(() => {
     if (activePreset && !activePreset.requires_api_key && discoveredModels.length === 0) {
-      void runDiscovery(activePreset.default_base_url);
+      void runDiscovery({
+        baseUrl: activePreset.regional_urls[0]?.base_url ?? activePreset.default_base_url,
+        apiKey: '',
+      });
     }
     // Only trigger when switching to a no-key local preset
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -266,23 +280,11 @@ export const OnboardingView = memo(function OnboardingView() {
 
   const handleUseRecommendedFallback = useCallback(() => {
     if (!activePreset || activePreset.recommended_models.length === 0) return;
-    const synthesized: DiscoveredModel[] = activePreset.recommended_models.map((rm) => ({
-      model_id: rm.model_id,
-      suggested_key: rm.key,
-      display_name: rm.label,
-      context_tokens: 128_000,
-      supports_thinking: false,
-      always_thinking: false,
-      effort_levels: [],
-      supports_images: true,
-      context_presets: [],
-      is_chat_model: true,
-      recommended: true,
-      source: 'fallback',
-    }));
+    const synthesized = synthesizeFallbackModels(activePreset);
     setDiscoveredModels(synthesized);
-    setSelectedModelIds(new Set(synthesized.slice(0, 3).map((m) => m.model_id)));
-    setDefaultModelId(synthesized[0].model_id);
+    const initialIds = synthesized.slice(0, 3).map((m) => m.model_id);
+    setSelectedModelIds(new Set(initialIds));
+    setDefaultModelId(initialIds[0] ?? '');
     setStatusMsg({
       kind: 'ok',
       text: t('onboarding.step1.usingRecommended', {
@@ -305,12 +307,35 @@ export const OnboardingView = memo(function OnboardingView() {
     });
   }, []);
 
+  const handleSelectManyModels = useCallback((ids: string[], select: boolean) => {
+    setSelectedModelIds((prev) => {
+      const next = new Set(prev);
+      if (select) {
+        for (const id of ids) next.add(id);
+      } else {
+        for (const id of ids) {
+          if (next.size <= 1) break;
+          next.delete(id);
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (selectedModelIds.size === 0) return;
+    if (!defaultModelId || !selectedModelIds.has(defaultModelId)) {
+      setDefaultModelId(selectedModelIds.values().next().value ?? '');
+    }
+  }, [defaultModelId, selectedModelIds]);
+
   const canSaveStep1 = useMemo(() => {
     if (savingProvider || !config) return false;
+    if (selectedPresetId !== CUSTOM_ID && !activePreset) return false;
     if (!baseUrl.trim()) return false;
     if (activePreset?.requires_api_key && !apiKey.trim()) return false;
     return selectedModelIds.size > 0 || manualModelId.trim().length > 0;
-  }, [activePreset, apiKey, baseUrl, config, manualModelId, savingProvider, selectedModelIds.size]);
+  }, [activePreset, apiKey, baseUrl, config, manualModelId, savingProvider, selectedModelIds.size, selectedPresetId]);
 
   const handleSaveProviderAndContinue = useCallback(async () => {
     if (!config || !canSaveStep1) return;
@@ -324,16 +349,18 @@ export const OnboardingView = memo(function OnboardingView() {
         }
       }
 
-      const rawName =
-        activePreset?.id ?? (customName.trim() || 'custom');
+      const rawName = activePreset?.id ?? (customName.trim() || 'custom');
       const providerKey = uniqueProviderKey(rawName, cleanedProviders);
       const modelsMap: Record<string, ProviderModelEntry> = {};
       let chosenDefaultKey = '';
 
       for (const m of discoveredModels) {
         if (!selectedModelIds.has(m.model_id)) continue;
-        const entryKey = m.suggested_key || m.model_id;
-        modelsMap[entryKey] = discoveredToEntry(m);
+        let entryKey = m.suggested_key || m.model_id;
+        if (modelsMap[entryKey]) {
+          entryKey = m.model_id;
+        }
+        modelsMap[entryKey] = discoveredModelToEntry(m);
         if (m.model_id === defaultModelId || !chosenDefaultKey) {
           chosenDefaultKey = entryKey;
         }
@@ -341,12 +368,9 @@ export const OnboardingView = memo(function OnboardingView() {
 
       const manual = manualModelId.trim();
       if (manual) {
-        const key = manual.includes('/') ? manual.slice(manual.lastIndexOf('/') + 1) : manual;
+        const { key, entry } = manualModelToEntry(manual);
         if (!modelsMap[key]) {
-          modelsMap[key] = {
-            model_id: manual,
-            thinking_enabled: false,
-          };
+          modelsMap[key] = entry;
         }
         if (!chosenDefaultKey) chosenDefaultKey = key;
       }
@@ -365,9 +389,9 @@ export const OnboardingView = memo(function OnboardingView() {
       const newProvider: ProviderConfig = {
         name: activePreset?.display_name ?? (customName.trim() || providerKey),
         base_url: baseUrl.trim(),
-        api_key: apiKey.trim(),
+        api_key: resolveProviderApiKey(apiKey, activePreset),
         preset_id: activePreset?.id,
-        api_mode: (activePreset?.default_api_mode ?? 'chat_completions') as ApiMode,
+        api_mode: (resolveProviderApiMode(undefined, activePreset) ?? 'chat_completions') as ApiMode,
         max_context_tokens: 128_000,
         react_enabled: true,
         max_iterations: 100,
@@ -679,7 +703,19 @@ export const OnboardingView = memo(function OnboardingView() {
                       {t('onboarding.step1.apiKeyLabel', { defaultValue: 'API Key' })}
                     </label>
                     {activePreset?.key_url && (
-                      <span className="onboarding-hint-link">{activePreset.key_url}</span>
+                      <a
+                        href={activePreset.key_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="onboarding-hint-link"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          void openExternalUrl(activePreset.key_url);
+                        }}
+                      >
+                        <span>{t('onboarding.step1.getApiKey', { defaultValue: 'Get API key' })}</span>
+                        <ExternalLinkIcon size={11} aria-hidden="true" />
+                      </a>
                     )}
                   </div>
                   <div className="onboarding-input-row">
@@ -783,52 +819,20 @@ export const OnboardingView = memo(function OnboardingView() {
                       defaultValue: `Models to enable (${selectedModelIds.size} selected)`,
                     })}
                   </span>
-                  <div className="onboarding-model-list">
-                    {discoveredModels.slice(0, 24).map((m) => {
-                      const checked = selectedModelIds.has(m.model_id);
-                      const isDefault = defaultModelId === m.model_id;
-                      const ctx = formatTokensCompact(m.context_tokens);
-                      return (
-                        <div
-                          key={m.model_id}
-                          className={`onboarding-model-row${checked ? ' is-checked' : ''}`}
-                          onClick={() => handleToggleModel(m.model_id)}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => handleToggleModel(m.model_id)}
-                            onClick={(e) => e.stopPropagation()}
-                            aria-label={m.display_name || m.model_id}
-                          />
-                          <div className="onboarding-model-info">
-                            <span className="onboarding-model-name">
-                              {m.display_name || m.suggested_key}
-                            </span>
-                            <span className="onboarding-model-sub">
-                              {[m.model_id, ctx ? `${ctx} ctx` : null]
-                                .filter(Boolean)
-                                .join(' · ')}
-                            </span>
-                          </div>
-                          {checked && (
-                            <button
-                              type="button"
-                              className={`onboarding-default-btn${isDefault ? ' is-default' : ''}`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setDefaultModelId(m.model_id);
-                              }}
-                            >
-                              {isDefault
-                                ? t('onboarding.step1.defaultBadge', { defaultValue: 'Default' })
-                                : t('onboarding.step1.setDefault', { defaultValue: 'Set default' })}
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <DiscoveredModelPicker
+                    models={discoveredModels}
+                    selectedIds={selectedModelIds}
+                    onToggleId={handleToggleModel}
+                    onSelectMany={handleSelectManyModels}
+                    filter={modelFilter}
+                    onFilterChange={setModelFilter}
+                    query={modelSearchQuery}
+                    onQueryChange={setModelSearchQuery}
+                    defaultModelId={defaultModelId}
+                    onSetDefaultModelId={setDefaultModelId}
+                    defaultBadgeLabel={t('onboarding.step1.defaultBadge', { defaultValue: 'Default' })}
+                    setDefaultLabel={t('onboarding.step1.setDefault', { defaultValue: 'Set default' })}
+                  />
                 </div>
               )}
 

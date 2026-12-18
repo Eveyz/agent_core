@@ -10,6 +10,7 @@ import {
 } from './CollapsiblePanel';
 import { useTranslation } from 'react-i18next';
 import { getToolIcon } from './toolIcons';
+import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 import { parseMcpToolName, progressiveToolVerbKey, basename as pathBasename } from './turnHelpers';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
@@ -130,41 +131,48 @@ function todoStatusIcon(status: string) {
   }
 }
 
-function MemorySearchResults({ result }: { result: string }) {
+const MemorySearchResults = memo(function MemorySearchResults({ result }: { result: string }) {
   const { t } = useTranslation();
-  try {
-    const parsed = JSON.parse(result);
-    const results: MemoryResult[] = parsed.results || [];
-    if (results.length === 0) return <div style={{ color: 'var(--text-muted)' }}>{t('chat.tools.noResults')}</div>;
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-        {results.map((r, idx: number) => (
-          <div key={r.id || idx} style={{ padding: '10px', background: 'var(--bg-secondary)', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--text-muted)', marginBottom: '8px', borderBottom: '1px solid var(--border-color)', paddingBottom: '4px' }}>
-              <span style={{ fontWeight: 600, textTransform: 'uppercase', color: 'var(--text-secondary)' }}>{r.role ? t(`chat.tools.${r.role.toLowerCase()}`, { defaultValue: r.role }) : t('chat.tools.memory')}</span>
-              <div style={{ display: 'flex', gap: '12px' }}>
-                {r.importance !== undefined && <span>{t('chat.tools.score')}: {typeof r.importance === 'number' ? r.importance.toFixed(2) : r.importance}</span>}
-                {r.created_at && <span>{new Date(r.created_at).toLocaleString()}</span>}
-              </div>
-            </div>
-            <div style={{ color: 'var(--text-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: '1.5' }}>{r.content || r.text || r.message}</div>
-            {r.metadata && <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px', background: 'var(--overlay-0_02)', padding: '6px', borderRadius: '4px', border: '1px solid var(--border-color)', fontFamily: 'monospace', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{r.metadata}</div>}
-          </div>
-        ))}
-      </div>
-    );
-  } catch {
+  const parsedResults = useMemo<MemoryResult[] | null>(() => {
+    try {
+      const parsed = JSON.parse(result);
+      return Array.isArray(parsed?.results) ? (parsed.results as MemoryResult[]) : [];
+    } catch {
+      return null;
+    }
+  }, [result]);
+
+  if (parsedResults === null) {
     return <MarkdownContent content={result} plainText={true} />;
   }
-}
-
-function TodoResultDisplay({ result }: { result: string }) {
-  const { t } = useTranslation();
-  if (result.trim().startsWith("No todo items.")) {
-    return <div className="todo-tool-empty">{t('chat.tools.noTodoItems')}</div>;
+  if (parsedResults.length === 0) {
+    return <div style={{ color: 'var(--text-muted)' }}>{t('chat.tools.noResults')}</div>;
   }
-  const parsed = parseTodoResult(result);
-  if (!parsed) return <MarkdownContent content={result} plainText={true} />;
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+      {parsedResults.map((r, idx: number) => (
+        <div key={r.id || idx} style={{ padding: '10px', background: 'var(--bg-secondary)', borderRadius: '6px', border: '1px solid var(--border-color)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--text-muted)', marginBottom: '8px', borderBottom: '1px solid var(--border-color)', paddingBottom: '4px' }}>
+            <span style={{ fontWeight: 600, textTransform: 'uppercase', color: 'var(--text-secondary)' }}>{r.role ? t(`chat.tools.${r.role.toLowerCase()}`, { defaultValue: r.role }) : t('chat.tools.memory')}</span>
+            <div style={{ display: 'flex', gap: '12px' }}>
+              {r.importance !== undefined && <span>{t('chat.tools.score')}: {typeof r.importance === 'number' ? r.importance.toFixed(2) : r.importance}</span>}
+              {r.created_at && <span>{new Date(r.created_at).toLocaleString()}</span>}
+            </div>
+          </div>
+          <div style={{ color: 'var(--text-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: '1.5' }}>{r.content || r.text || r.message}</div>
+          {r.metadata && <div style={{ fontSize: '11px', color: 'var(--text-muted)', marginTop: '8px', background: 'var(--overlay-0_02)', padding: '6px', borderRadius: '4px', border: '1px solid var(--border-color)', fontFamily: 'monospace', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{r.metadata}</div>}
+        </div>
+      ))}
+    </div>
+  );
+});
+
+const TodoResultDisplay = memo(function TodoResultDisplay({
+  parsed,
+}: {
+  parsed: ParsedTodoResult;
+}) {
+  const { t } = useTranslation();
   const showHeaderNote = Boolean(parsed.headerMessage && !isRedundantTodoUpdateEcho(parsed.headerMessage));
   return (
     <div className="todo-tool-card scrollable-markdown">
@@ -190,7 +198,7 @@ function TodoResultDisplay({ result }: { result: string }) {
       </div>
     </div>
   );
-}
+});
 
 
 const ToolBlockUI = memo(function ToolBlockUI({
@@ -221,7 +229,7 @@ const ToolBlockUI = memo(function ToolBlockUI({
   const isExpandable = !isPreparing && name !== 'write_file' && name !== 'write_to_file';
   const rowActive = Boolean(active || isPreparing);
   const [collapsed, setCollapsed] = useState(true);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(2000);
   const bodyPresence = useCollapsiblePresence(!collapsed && isExpandable);
 
   const toggleCollapsed = useCallback(() => {
@@ -234,21 +242,10 @@ const ToolBlockUI = memo(function ToolBlockUI({
     }
   }, [active, is_error]);
 
-  const handleCopy = useCallback(async (e: React.MouseEvent) => {
+  const handleCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
-    try {
-      await navigator.clipboard.writeText(result || '');
-      setCopied(true);
-    } catch (error) {
-      console.error('Failed to copy:', error);
-    }
-  }, [result]);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2000);
-    return () => clearTimeout(timer);
-  }, [copied]);
+    void copy(result || '');
+  };
 
   const formattedArgs = useMemo(() => {
     if (!bodyPresence.mounted || !args) return '';
@@ -380,10 +377,15 @@ const ToolBlockUI = memo(function ToolBlockUI({
   const isSearch = name === 'tavily_search' || name === 'webfetch';
   const hideInput = isSearch || name.startsWith('todo_') || name.startsWith('skill_') || name === 'archival_memory_search' || name === 'conversation_search';
 
+  const parsedTodo = useMemo(
+    () => (bodyPresence.mounted && result && name.startsWith('todo_') ? parseTodoResult(result) : null),
+    [bodyPresence.mounted, name, result],
+  );
+
   const jsonResult = useMemo(() => {
-    if (!bodyPresence.mounted || !result || isSearch) return null;
+    if (!bodyPresence.mounted || !result || isSearch || parsedTodo) return null;
     return tryFormatJson(result);
-  }, [bodyPresence.mounted, result, isSearch]);
+  }, [bodyPresence.mounted, result, isSearch, parsedTodo]);
 
   const ToolIcon = getToolIcon(name);
   const isSearching = rowActive && (name === 'tavily_search' || name === 'webfetch');
@@ -464,8 +466,8 @@ const ToolBlockUI = memo(function ToolBlockUI({
                       <MemorySearchResults result={result} />
                     </div>
                   </div>
-                ) : name.startsWith('todo_') && parseTodoResult(result) ? (
-                  <TodoResultDisplay result={result} />
+                ) : parsedTodo ? (
+                  <TodoResultDisplay parsed={parsedTodo} />
                 ) : (
                   <div className="tool-io-panel">
                     <div className="tool-io-header">

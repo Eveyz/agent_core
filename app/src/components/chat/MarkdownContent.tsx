@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, memo } from 'react';
 import DOMPurify from 'dompurify';
 import { Marked, type Links, type Token, type TokensList } from 'marked';
 import { CodeBlock } from './CodeBlock';
@@ -10,6 +10,7 @@ import {
   subscribeKatexLoaded,
 } from './markdownMath';
 import { ByteLruCache, hashCacheKey, utf16Bytes } from '../../utils/byteLruCache';
+import { openExternalUrl } from '../../utils/openExternalUrl';
 import { registerMemoryTrimmer } from '../../utils/memoryPressure';
 
 // ── Marked configuration ──────────────────────────────────────────────
@@ -49,14 +50,6 @@ const markdownHtmlCache = new ByteLruCache<{ __html: string }>({
 });
 
 registerMemoryTrimmer((ratio) => markdownHtmlCache.trimToRatio(ratio));
-
-export function getMarkdownCacheStats(): { entries: number; bytes: number; maxBytes: number } {
-  return markdownHtmlCache.stats();
-}
-
-export function clearMarkdownCache(): void {
-  markdownHtmlCache.clear();
-}
 
 function markdownCacheKey(raw: string): string {
   // Include KaTeX readiness in key only when math delimiters are present, so
@@ -446,15 +439,24 @@ function BlockMarkdownContent({
         }
       }
 
-      // Fast path: if streaming a single oversized unbroken paragraph (>2048 chars)
-      // with no blank-line or block-level structural markers, it will render as
-      // `StreamingPlainBlock` anyway — skip O(N) `marked.lexer(tail)` completely!
-      if (
+      // Fast path: if streaming a single oversized unbroken paragraph OR unclosed
+      // fenced code block (>2048 chars), it renders as `StreamingPlainBlock` anyway —
+      // skip O(N) `marked.lexer(tail)` on every frame!
+      const isUnclosedOversizedFence =
         isStreaming
         && tail.length > MAX_ACTIVE_RICH_BLOCK_CHARS
-        && !tail.includes('\n\n')
-        && !BLOCK_STRUCTURE_RE.test(tail)
-        && !LINK_DEF_LINE_RE.test(tail)
+        && /^(?:```|~~~)/.test(tail)
+        && !/\n(?:```|~~~)[ \t]*(?:\n|$)/.test(tail.slice(3));
+
+      if (
+        isUnclosedOversizedFence
+        || (
+          isStreaming
+          && tail.length > MAX_ACTIVE_RICH_BLOCK_CHARS
+          && !tail.includes('\n\n')
+          && !BLOCK_STRUCTURE_RE.test(tail)
+          && !LINK_DEF_LINE_RE.test(tail)
+        )
       ) {
         const syntheticBlock: MarkdownBlock = {
           type: 'paragraph',
@@ -467,6 +469,7 @@ function BlockMarkdownContent({
           chunks: buildRenderChunks(fullChunks, partialCommitted, [syntheticBlock]),
           links: EMPTY_LINKS,
           failed: false,
+          nextPrefix: null as CommittedPrefixState | null,
         };
       }
 
@@ -506,6 +509,7 @@ function BlockMarkdownContent({
       let nextFullChunks = fullChunks;
       let nextPartial = partialCommitted;
       let nextOffset = baseOffset;
+      let nextPrefix: CommittedPrefixState | null = null;
       if (freezeRawEnd > 0) {
         let relPos = 0;
         let alignedEnd = 0;
@@ -535,7 +539,7 @@ function BlockMarkdownContent({
             nextFullChunks = updated.fullChunks;
             nextPartial = updated.partialCommitted;
             nextOffset = baseOffset + relPos;
-            prefixRef.current = {
+            nextPrefix = {
               source: content.slice(0, nextOffset),
               offset: nextOffset,
               fullChunks: nextFullChunks,
@@ -548,7 +552,7 @@ function BlockMarkdownContent({
           freezeRawEnd = 0;
         }
       } else if (baseOffset === 0) {
-        prefixRef.current = {
+        nextPrefix = {
           source: '',
           offset: 0,
           fullChunks: [],
@@ -579,16 +583,23 @@ function BlockMarkdownContent({
         chunks: buildRenderChunks(nextFullChunks, nextPartial, tailBlocks),
         links: hasLinks ? links : EMPTY_LINKS,
         failed: false,
+        nextPrefix,
       };
     } catch {
-      prefixRef.current = createEmptyPrefixState();
       return {
         chunks: [] as MarkdownBlock[][],
         links: EMPTY_LINKS,
         failed: true,
+        nextPrefix: createEmptyPrefixState(),
       };
     }
   }, [content, isStreaming]);
+
+  useLayoutEffect(() => {
+    if (parsed.nextPrefix) {
+      prefixRef.current = parsed.nextPrefix;
+    }
+  }, [parsed.nextPrefix]);
 
   if (parsed.failed) {
     return <StreamingPlainBlock text={content} />;
@@ -627,8 +638,8 @@ export const MarkdownContent = memo(function MarkdownContent({
     const trimmed = content.trimEnd();
     return trimmed.includes('\r') ? trimmed.replace(/\r\n?/g, '\n') : trimmed;
   }, [content]);
-  const maybeHasMath = !plainText && hasPotentialMathDelimiters(normalizedContent);
   const [katexReady, setKatexReady] = useState(() => isKatexLoaded());
+  const maybeHasMath = !plainText && !katexReady && hasPotentialMathDelimiters(normalizedContent);
 
   useEffect(() => {
     if (!maybeHasMath || katexReady) return;
@@ -644,9 +655,7 @@ export const MarkdownContent = memo(function MarkdownContent({
     const a = target.closest('a');
     if (a && a.href) {
       e.preventDefault();
-      import('@tauri-apps/plugin-opener')
-        .then(({ openUrl }) => openUrl(a.href))
-        .catch(console.error);
+      void openExternalUrl(a.href);
     }
   }, []);
 

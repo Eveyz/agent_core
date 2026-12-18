@@ -10,7 +10,6 @@ interface EntryRowProps {
   entryId: string;
   defaultModel: string;
   handleRetry: (id: string, text?: string) => void;
-  isProcessing: boolean;
   onSend?: (msg: string | { text: string }) => void;
 }
 
@@ -18,7 +17,6 @@ export const EntryRow = memo(function EntryRow({
   entryId,
   defaultModel,
   handleRetry,
-  isProcessing,
   onSend,
 }: EntryRowProps) {
   const entry = useSelector((state: RootState) => selectEntryById(state, entryId));
@@ -28,7 +26,7 @@ export const EntryRow = memo(function EntryRow({
     if (entry.isSteer) {
       return <SteerRow entry={entry} />;
     }
-    return <UserRow entry={entry} onRetry={handleRetry} isProcessing={isProcessing} />;
+    return <UserRow entry={entry} onRetry={handleRetry} />;
   } else {
     return (
       <div className="message-row agent-row">

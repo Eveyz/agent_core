@@ -16,15 +16,14 @@ import {
   type PublishedWorkflowReceipt,
   type RunObservation,
   type RunSnapshot,
-  type StreamLogItem,
   type ValidationIssue,
   type ValidationResult,
   type WorkflowDraftSpec,
-  type WorkflowEvent,
   type WorkflowLibraryEntry,
   type WorkflowNodeStreamEvent,
   type WorkflowRuntimeRunSummary,
 } from './types';
+import { workflowStreamStore } from './workflowStreamStore';
 
 // ── Async Thunks ────────────────────────────────────────────────────
 
@@ -42,7 +41,9 @@ export const fetchWorkflowLibrary = createAsyncThunk<
 export const openStudioWorkflow = createAsyncThunk<WorkflowLibraryEntry, string>(
   'workflow/open',
   async (workflowId) => {
-    return invoke<WorkflowLibraryEntry>('get_workflow_library_entry', { workflowId });
+    const entry = await invoke<WorkflowLibraryEntry>('get_workflow_library_entry', { workflowId });
+    workflowStreamStore.clear();
+    return entry;
   },
 );
 
@@ -55,12 +56,14 @@ export const createStudioWorkflow = createAsyncThunk<
     workspace?: string | null;
   }
 >('workflow/createStudio', async ({ draft, scope, projectId, workspace }) => {
-  return invoke<WorkflowLibraryEntry>('create_studio_workflow', {
+  const entry = await invoke<WorkflowLibraryEntry>('create_studio_workflow', {
     draft,
     scope: scope ?? (projectId && workspace ? 'project' : 'user'),
     projectId: projectId ?? null,
     workspace: workspace ?? null,
   });
+  workflowStreamStore.clear();
+  return entry;
 });
 
 export const saveStudioWorkflow = createAsyncThunk<
@@ -79,17 +82,6 @@ export const saveStudioWorkflow = createAsyncThunk<
     scope: scope ?? null,
     projectId: projectId ?? null,
     workspace: workspace ?? null,
-  });
-});
-
-export const renameStudioWorkflow = createAsyncThunk<
-  WorkflowLibraryEntry,
-  { workflowId: string; name: string; description?: string }
->('workflow/renameStudio', async ({ workflowId, name, description }) => {
-  return invoke<WorkflowLibraryEntry>('rename_studio_workflow', {
-    workflowId,
-    name,
-    description: description ?? null,
   });
 });
 
@@ -120,6 +112,7 @@ export const deleteStudioWorkflow = createAsyncThunk<
     workflowId,
     expectedVersion,
   });
+  workflowStreamStore.clear();
   return workflowId;
 });
 
@@ -158,21 +151,33 @@ export const runStudioWorkflow = createAsyncThunk<
     projectId?: string | null;
     workspace?: string | null;
   }
->('workflow/runStudio', async ({ workflowId, draft, input, sessionId, projectId, workspace }) => {
-  const receipt = await invoke<{ run_id: string; created: boolean }>('run_studio_workflow', {
-    workflowId,
-    draft,
-    input,
-    sessionId: sessionId ?? null,
-    projectId: projectId ?? null,
-    workspace: workspace ?? null,
-  });
-  const observation = await invoke<RunObservation>('observe_workflow_run', {
-    runId: receipt.run_id,
-    afterSequence: null,
-  });
-  return { runId: receipt.run_id, observation };
-});
+>(
+  'workflow/runStudio',
+  async ({ workflowId, draft, input, sessionId, projectId, workspace }, { dispatch }) => {
+    workflowStreamStore.clear();
+    const receipt = await invoke<{ run_id: string; created: boolean }>('run_studio_workflow', {
+      workflowId,
+      draft,
+      input,
+      sessionId: sessionId ?? null,
+      projectId: projectId ?? null,
+      workspace: workspace ?? null,
+    });
+    // Bind activeRunId immediately before awaiting `observe_workflow_run` so live stream
+    // events & early approval prompts arriving right after spawn are never dropped.
+    dispatch(workflowRunBound(receipt.run_id));
+    const early = workflowStreamStore.drainEarlyEvents(receipt.run_id);
+    if (early.length > 0) {
+      workflowStreamStore.appendBatch(receipt.run_id, early);
+      dispatch(workflowStreamMetaBatchReceived(early));
+    }
+    const observation = await invoke<RunObservation>('observe_workflow_run', {
+      runId: receipt.run_id,
+      afterSequence: null,
+    });
+    return { runId: receipt.run_id, observation };
+  },
+);
 
 export const cancelWorkflowRun = createAsyncThunk<void, string>(
   'workflow/cancelRun',
@@ -203,10 +208,12 @@ export const resolveWorkflowToolApproval = createAsyncThunk<
 export const hydrateWorkflowRun = createAsyncThunk<RunObservation, string>(
   'workflow/hydrateRun',
   async (runId) => {
-    return invoke<RunObservation>('observe_workflow_run', {
+    const observation = await invoke<RunObservation>('observe_workflow_run', {
       runId,
       afterSequence: null,
     });
+    workflowStreamStore.clear();
+    return observation;
   },
 );
 
@@ -244,13 +251,14 @@ interface WorkflowState {
   draft: WorkflowDraftSpec | null;
   nodes: Node[];
   edges: Edge[];
-  /** Monotonic counter incremented ONLY on structural / step-data edits (never on drag frames). */
+  /** Incremented on step-data / structural edits (never on drag frames). */
   graphStructureVersion: number;
+  /** Incremented ONLY on topology changes (add/delete/rename/kind/edge changes) — never on text edits. */
+  topologyVersion: number;
   dirty: boolean;
 
   // Selection & Inspector
   selectedNodeId: string | null;
-  selectedEdgeId: string | null;
   inspectorTab: InspectorTab;
   validation: ValidationResult | null;
   issuesByNode: Record<string, ValidationIssue[]>;
@@ -263,7 +271,6 @@ interface WorkflowState {
   nodeStatusById: Record<string, NodeStatus>;
   /** Short live activity label per node — only mutated when the label changes, never per token. */
   nodeLiveActivity: Record<string, string>;
-  nodeStreams: Record<string, StreamLogItem[]>;
   pendingToolApprovals: PendingToolApproval[];
   runs: WorkflowRuntimeRunSummary[];
   revisions: PublishedWorkflowReceipt[];
@@ -283,10 +290,10 @@ const initialState: WorkflowState = {
   nodes: [],
   edges: [],
   graphStructureVersion: 0,
+  topologyVersion: 0,
   dirty: false,
 
   selectedNodeId: null,
-  selectedEdgeId: null,
   inspectorTab: 'config',
   validation: null,
   issuesByNode: {},
@@ -296,7 +303,6 @@ const initialState: WorkflowState = {
   runSnapshot: null,
   nodeStatusById: {},
   nodeLiveActivity: {},
-  nodeStreams: {},
   pendingToolApprovals: [],
   runs: [],
   revisions: [],
@@ -347,9 +353,9 @@ function loadEntryIntoStudio(state: WorkflowState, entry: WorkflowLibraryEntry) 
   state.nodes = nodes;
   state.edges = edges;
   state.graphStructureVersion += 1;
+  state.topologyVersion += 1;
   state.dirty = false;
   state.selectedNodeId = nodes[0]?.id ?? null;
-  state.selectedEdgeId = null;
   state.validation = null;
   state.issuesByNode = {};
   state.error = null;
@@ -358,8 +364,32 @@ function loadEntryIntoStudio(state: WorkflowState, entry: WorkflowLibraryEntry) 
   state.runSnapshot = null;
   state.nodeStatusById = {};
   state.nodeLiveActivity = {};
-  state.nodeStreams = {};
   state.pendingToolApprovals = [];
+  state.runs = [];
+  state.revisions = [];
+}
+
+function resetStudioWorkspace(state: WorkflowState) {
+  state.activeWorkflowId = null;
+  state.activeEntry = null;
+  state.draft = null;
+  state.nodes = [];
+  state.edges = [];
+  state.graphStructureVersion += 1;
+  state.topologyVersion += 1;
+  state.dirty = false;
+  state.selectedNodeId = null;
+  state.validation = null;
+  state.issuesByNode = {};
+  state.activeRunId = null;
+  state.isExecuting = false;
+  state.runSnapshot = null;
+  state.nodeStatusById = {};
+  state.nodeLiveActivity = {};
+  state.pendingToolApprovals = [];
+  state.statusBanner = null;
+  state.runs = [];
+  state.revisions = [];
 }
 
 function upsertLibraryEntry(library: WorkflowLibraryEntry[], entry: WorkflowLibraryEntry) {
@@ -376,20 +406,11 @@ const workflowSlice = createSlice({
   initialState,
   reducers: {
     exitToHub(state) {
-      state.activeWorkflowId = null;
-      state.activeEntry = null;
-      state.draft = null;
-      state.nodes = [];
-      state.edges = [];
-      state.graphStructureVersion += 1;
-      state.dirty = false;
-      state.selectedNodeId = null;
-      state.selectedEdgeId = null;
-      state.validation = null;
-      state.issuesByNode = {};
-      state.nodeStatusById = {};
-      state.nodeLiveActivity = {};
-      state.statusBanner = null;
+      resetStudioWorkspace(state);
+    },
+    workflowRunBound(state, action: PayloadAction<string>) {
+      state.activeRunId = action.payload;
+      state.isExecuting = true;
     },
     clearWorkflowError(state) {
       state.error = null;
@@ -400,15 +421,6 @@ const workflowSlice = createSlice({
     },
     setSelectedNodeId(state, action: PayloadAction<string | null>) {
       state.selectedNodeId = action.payload;
-      if (action.payload) {
-        state.selectedEdgeId = null;
-      }
-    },
-    setSelectedEdgeId(state, action: PayloadAction<string | null>) {
-      state.selectedEdgeId = action.payload;
-      if (action.payload) {
-        state.selectedNodeId = null;
-      }
     },
     updateDraftMeta(
       state,
@@ -429,6 +441,7 @@ const workflowSlice = createSlice({
       state.nodes = action.payload.nodes;
       if (action.payload.structural) {
         state.graphStructureVersion += 1;
+        state.topologyVersion += 1;
       }
       if (action.payload.markDirty) {
         state.dirty = true;
@@ -441,6 +454,7 @@ const workflowSlice = createSlice({
       state.edges = action.payload.edges;
       if (action.payload.structural ?? action.payload.markDirty) {
         state.graphStructureVersion += 1;
+        state.topologyVersion += 1;
       }
       if (action.payload.markDirty) {
         state.dirty = true;
@@ -493,10 +507,10 @@ const workflowSlice = createSlice({
       state.nodes.push(newNode);
       state.edges = newEdges;
       state.graphStructureVersion += 1;
+      state.topologyVersion += 1;
       state.dirty = true;
       if (autoSelect) {
         state.selectedNodeId = step.key;
-        state.selectedEdgeId = null;
         state.inspectorTab = 'config';
       }
     },
@@ -508,6 +522,7 @@ const workflowSlice = createSlice({
       const node = state.nodes.find((n) => n.id === prevKey);
       if (!node) return;
       const keyChanged = prevKey !== step.key;
+      const kindChanged = node.type !== step.kind;
       if (keyChanged && state.nodes.some((n) => n.id === step.key)) {
         return;
       }
@@ -553,6 +568,9 @@ const workflowSlice = createSlice({
           state.selectedNodeId = step.key;
         }
       }
+      if (keyChanged || kindChanged) {
+        state.topologyVersion += 1;
+      }
       state.graphStructureVersion += 1;
       state.dirty = true;
     },
@@ -564,6 +582,7 @@ const workflowSlice = createSlice({
         state.selectedNodeId = null;
       }
       state.graphStructureVersion += 1;
+      state.topologyVersion += 1;
       state.dirty = true;
     },
     autoLayoutCanvas(state) {
@@ -578,7 +597,7 @@ const workflowSlice = createSlice({
     },
     workflowStateReceived(
       state,
-      action: PayloadAction<{ snapshot: RunSnapshot; events: WorkflowEvent[] }>,
+      action: PayloadAction<{ snapshot: RunSnapshot }>,
     ) {
       const { snapshot } = action.payload;
       if (!state.activeRunId || snapshot.run_id !== state.activeRunId) return;
@@ -594,11 +613,14 @@ const workflowSlice = createSlice({
         );
       }
     },
-    workflowStreamBatchReceived(state, action: PayloadAction<WorkflowNodeStreamEvent[]>) {
-      if (!state.activeRunId) return;
+    /**
+     * Handles ONLY coarse stream metadata (approval prompts & node activity labels).
+     * High-frequency token text lives in external `workflowStreamStore`.
+     */
+    workflowStreamMetaBatchReceived(state, action: PayloadAction<WorkflowNodeStreamEvent[]>) {
+      if (!state.activeRunId || !state.isExecuting) return;
       for (const ev of action.payload) {
         if (ev.run_id !== state.activeRunId) continue;
-        const list = state.nodeStreams[ev.node_key] ?? [];
 
         if (ev.kind === 'approval_required' && ev.prompt_id) {
           if (!state.pendingToolApprovals.some((a) => a.prompt_id === ev.prompt_id)) {
@@ -623,33 +645,10 @@ const workflowSlice = createSlice({
                 ? 'Streaming response…'
                 : ev.kind === 'tool_end'
                   ? `✓ ${ev.tool_name}`
-                  : ev.content;
+                  : undefined;
         if (nextActivity && state.nodeLiveActivity[ev.node_key] !== nextActivity) {
           state.nodeLiveActivity[ev.node_key] = nextActivity;
         }
-
-        const last = list[list.length - 1];
-        if (
-          last &&
-          (ev.kind === 'thinking' || ev.kind === 'text') &&
-          last.kind === ev.kind
-        ) {
-          last.content += ev.content;
-        } else {
-          list.push({
-            id: `${ev.node_key}-${ev.attempt}-${list.length}-${Date.now()}`,
-            kind: ev.kind,
-            content: ev.content,
-            tool_name: ev.tool_name || undefined,
-            tool_call_id: ev.tool_call_id || undefined,
-            is_error: ev.is_error || undefined,
-            timestamp: Date.now(),
-          });
-          if (list.length > 200) {
-            list.splice(0, list.length - 200);
-          }
-        }
-        state.nodeStreams[ev.node_key] = list;
       }
     },
   },
@@ -710,16 +709,6 @@ const workflowSlice = createSlice({
         state.saving = false;
         state.error = action.error.message ?? 'Failed to save workflow';
       })
-      .addCase(renameStudioWorkflow.fulfilled, (state, action) => {
-        upsertLibraryEntry(state.library, action.payload);
-        if (state.activeWorkflowId === action.payload.workflow_id) {
-          state.activeEntry = action.payload;
-          if (state.draft) {
-            state.draft.name = action.payload.name;
-            state.draft.description = action.payload.description;
-          }
-        }
-      })
       .addCase(duplicateStudioWorkflow.fulfilled, (state, action) => {
         upsertLibraryEntry(state.library, action.payload);
         state.statusBanner = {
@@ -730,12 +719,7 @@ const workflowSlice = createSlice({
       .addCase(deleteStudioWorkflow.fulfilled, (state, action) => {
         state.library = state.library.filter((e) => e.workflow_id !== action.payload);
         if (state.activeWorkflowId === action.payload) {
-          state.activeWorkflowId = null;
-          state.activeEntry = null;
-          state.draft = null;
-          state.nodes = [];
-          state.edges = [];
-          state.dirty = false;
+          resetStudioWorkspace(state);
         }
       })
       .addCase(deleteStudioWorkflow.rejected, (state, action) => {
@@ -788,9 +772,9 @@ const workflowSlice = createSlice({
         state.error = action.error.message ?? 'Publish failed';
       })
       .addCase(runStudioWorkflow.pending, (state) => {
+        state.activeRunId = null;
         state.isExecuting = true;
         state.error = null;
-        state.nodeStreams = {};
         state.nodeLiveActivity = {};
         state.pendingToolApprovals = [];
         state.inspectorTab = 'run';
@@ -831,7 +815,6 @@ const workflowSlice = createSlice({
         state.runSnapshot = action.payload.snapshot;
         syncNodeStatuses(state, action.payload.snapshot);
         state.isExecuting = !TERMINAL_RUN_STATUSES.has(action.payload.snapshot.status);
-        state.nodeStreams = {};
         state.nodeLiveActivity = {};
         state.pendingToolApprovals = [];
         state.inspectorTab = 'run';
@@ -845,10 +828,10 @@ const workflowSlice = createSlice({
 
 export const {
   exitToHub,
+  workflowRunBound,
   clearWorkflowError,
   setInspectorTab,
   setSelectedNodeId,
-  setSelectedEdgeId,
   updateDraftMeta,
   applyCanvasNodes,
   applyCanvasEdges,
@@ -857,7 +840,7 @@ export const {
   deleteStudioStep,
   autoLayoutCanvas,
   workflowStateReceived,
-  workflowStreamBatchReceived,
+  workflowStreamMetaBatchReceived,
 } = workflowSlice.actions;
 
 export default workflowSlice.reducer;

@@ -1,14 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useSelector } from 'react-redux';
 import TerminalIcon from 'lucide-react/dist/esm/icons/terminal.mjs';
 import WorkflowIcon from 'lucide-react/dist/esm/icons/workflow.mjs';
 import BotIcon from 'lucide-react/dist/esm/icons/bot.mjs';
-import ShieldCheckIcon from 'lucide-react/dist/esm/icons/shield-check.mjs';
-import ShieldAlertIcon from 'lucide-react/dist/esm/icons/shield-alert.mjs';
-import LockIcon from 'lucide-react/dist/esm/icons/lock.mjs';
-import CheckCircleIcon from 'lucide-react/dist/esm/icons/check-circle-2.mjs';
-import AlertCircleIcon from 'lucide-react/dist/esm/icons/alert-circle.mjs';
 import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import type { RootState } from '../../store';
 import type { WorkflowLibraryEntry } from '../../features/workflow/types';
@@ -24,18 +19,13 @@ import {
   type SchedulePreview,
 } from '../../features/schedules/schedulesSlice';
 import {
-  CRON_PRESETS,
-  INTERVAL_PRESETS,
-  WEEKDAYS,
   defaultCadenceValueFor,
-  formatLocalDateTime,
-  formatWeeklyValue,
   normalizeCadenceType,
   normalizePermissionProfile,
   normalizeTargetType,
-  parseMonthlyValue,
-  parseWeeklyValue,
 } from './scheduleUtils';
+import { CadenceBuilder } from './CadenceBuilder';
+import { SecurityProfilePicker } from './SecurityProfilePicker';
 
 interface SkillInfo {
   name: string;
@@ -52,17 +42,7 @@ interface ScheduleEditorProps {
   onSubmitUpdate: (job: CronJob) => void;
 }
 
-const CADENCE_MODES: Array<{ id: CadenceType; label: string }> = [
-  { id: 'Interval', label: 'Interval' },
-  { id: 'Hourly', label: 'Hourly' },
-  { id: 'Daily', label: 'Daily' },
-  { id: 'Weekly', label: 'Weekly' },
-  { id: 'Monthly', label: 'Monthly' },
-  { id: 'Once', label: 'One-Time' },
-  { id: 'Custom', label: 'Custom Cron' },
-];
-
-export function ScheduleEditor({
+export const ScheduleEditor = memo(function ScheduleEditor({
   mode,
   initialJob,
   prefill,
@@ -211,24 +191,44 @@ export function ScheduleEditor({
     };
   }, [cadenceType, cadenceValue, timezone]);
 
-  const handleCadenceModeChange = (nextMode: CadenceType) => {
-    setCadenceType(nextMode);
-    setCadenceValue(defaultCadenceValueFor(nextMode));
+  const handleTargetTypeChange = useCallback((nextType: 'prompt' | 'workflow' | 'agent') => {
+    setTargetType(nextType);
+    setTargetId('');
     setFieldErrors((prev) => {
+      if (!prev.targetId && !prev.prompt) return prev;
+      const copy = { ...prev };
+      delete copy.targetId;
+      delete copy.prompt;
+      return copy;
+    });
+  }, []);
+
+  const handleCadenceValueChange = useCallback((nextValue: string) => {
+    setCadenceValue(nextValue);
+    setFieldErrors((prev) => {
+      if (!prev.cadence) return prev;
       const copy = { ...prev };
       delete copy.cadence;
       return copy;
     });
-  };
+  }, []);
+
+  const handleCadenceModeChange = useCallback((nextMode: CadenceType) => {
+    setCadenceType(nextMode);
+    setCadenceValue(defaultCadenceValueFor(nextMode));
+    setFieldErrors((prev) => {
+      if (!prev.cadence) return prev;
+      const copy = { ...prev };
+      delete copy.cadence;
+      return copy;
+    });
+  }, []);
 
   const toggleSkill = (skillName: string) => {
     setSelectedSkills((prev) =>
       prev.includes(skillName) ? prev.filter((s) => s !== skillName) : [...prev, skillName],
     );
   };
-
-  const weeklyParsed = useMemo(() => parseWeeklyValue(cadenceValue), [cadenceValue]);
-  const monthlyParsed = useMemo(() => parseMonthlyValue(cadenceValue), [cadenceValue]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -371,10 +371,7 @@ export function ScheduleEditor({
                   name="target_type"
                   value="prompt"
                   checked={targetType === 'prompt'}
-                  onChange={() => {
-                    setTargetType('prompt');
-                    setTargetId('');
-                  }}
+                  onChange={() => handleTargetTypeChange('prompt')}
                 />
                 <span className="sched-radio-title">
                   <TerminalIcon size={14} aria-hidden="true" />
@@ -391,7 +388,7 @@ export function ScheduleEditor({
                   name="target_type"
                   value="workflow"
                   checked={targetType === 'workflow'}
-                  onChange={() => setTargetType('workflow')}
+                  onChange={() => handleTargetTypeChange('workflow')}
                 />
                 <span className="sched-radio-title">
                   <WorkflowIcon size={14} aria-hidden="true" />
@@ -408,7 +405,7 @@ export function ScheduleEditor({
                   name="target_type"
                   value="agent"
                   checked={targetType === 'agent'}
-                  onChange={() => setTargetType('agent')}
+                  onChange={() => handleTargetTypeChange('agent')}
                 />
                 <span className="sched-radio-title">
                   <BotIcon size={14} aria-hidden="true" />
@@ -433,7 +430,16 @@ export function ScheduleEditor({
                 className="sched-select"
                 value={targetId}
                 aria-invalid={Boolean(fieldErrors.targetId)}
-                onChange={(e) => setTargetId(e.target.value)}
+                onChange={(e) => {
+                  setTargetId(e.target.value);
+                  if (fieldErrors.targetId) {
+                    setFieldErrors((p) => {
+                      const n = { ...p };
+                      delete n.targetId;
+                      return n;
+                    });
+                  }
+                }}
               >
                 <option value="">Select a workflow...</option>
                 {workflows.map((wf) => (
@@ -462,7 +468,16 @@ export function ScheduleEditor({
                 className="sched-select"
                 value={targetId}
                 aria-invalid={Boolean(fieldErrors.targetId)}
-                onChange={(e) => setTargetId(e.target.value)}
+                onChange={(e) => {
+                  setTargetId(e.target.value);
+                  if (fieldErrors.targetId) {
+                    setFieldErrors((p) => {
+                      const n = { ...p };
+                      delete n.targetId;
+                      return n;
+                    });
+                  }
+                }}
               >
                 <option value="">Select an agent...</option>
                 {agents.map((ag) => (
@@ -518,257 +533,14 @@ export function ScheduleEditor({
         </fieldset>
 
         {/* 2. Visual Cadence Builder + Live Next-5 Preview */}
-        <fieldset className="sched-fieldset">
-          <legend className="sched-legend">2. Schedule & Cadence</legend>
-
-          <div className="sched-chip-row" role="group" aria-label="Cadence type">
-            {CADENCE_MODES.map((m) => (
-              <button
-                key={m.id}
-                type="button"
-                className="sched-chip"
-                aria-pressed={cadenceType === m.id}
-                onClick={() => handleCadenceModeChange(m.id)}
-              >
-                {m.label}
-              </button>
-            ))}
-          </div>
-
-          {cadenceType === 'Interval' && (
-            <div className="sched-field">
-              <div className="sched-chip-row">
-                {INTERVAL_PRESETS.map((p) => (
-                  <button
-                    key={p.value}
-                    type="button"
-                    className="sched-chip"
-                    aria-pressed={cadenceValue === p.value}
-                    onClick={() => setCadenceValue(p.value)}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-              <label htmlFor="sched-interval" className="sched-label">
-                Custom Interval (e.g. 15m, 2h, 90s)
-              </label>
-              <input
-                id="sched-interval"
-                name="interval"
-                type="text"
-                className="sched-input"
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                value={cadenceValue}
-                onChange={(e) => setCadenceValue(e.target.value)}
-              />
-            </div>
-          )}
-
-          {cadenceType === 'Hourly' && (
-            <div className="sched-field">
-              <label htmlFor="sched-hourly-min" className="sched-label">
-                Minute past the hour (0–59)
-              </label>
-              <input
-                id="sched-hourly-min"
-                name="hourly_minute"
-                type="number"
-                min={0}
-                max={59}
-                className="sched-input"
-                value={cadenceValue}
-                onChange={(e) => setCadenceValue(e.target.value)}
-              />
-            </div>
-          )}
-
-          {cadenceType === 'Daily' && (
-            <div className="sched-field">
-              <label htmlFor="sched-daily-time" className="sched-label">
-                Run time (24h)
-              </label>
-              <input
-                id="sched-daily-time"
-                name="daily_time"
-                type="time"
-                className="sched-input"
-                value={/^\d{2}:\d{2}$/.test(cadenceValue) ? cadenceValue : '09:00'}
-                onChange={(e) => setCadenceValue(e.target.value)}
-              />
-            </div>
-          )}
-
-          {cadenceType === 'Weekly' && (
-            <div className="sched-field">
-              <span className="sched-label">Days of Week</span>
-              <div className="sched-chip-row" role="group" aria-label="Select weekdays">
-                {WEEKDAYS.map((wd) => {
-                  const active = weeklyParsed.days.includes(wd.key);
-                  return (
-                    <button
-                      key={wd.key}
-                      type="button"
-                      className="sched-chip"
-                      aria-pressed={active}
-                      onClick={() => {
-                        const nextDays = active
-                          ? weeklyParsed.days.filter((d) => d !== wd.key)
-                          : [...weeklyParsed.days, wd.key];
-                        if (nextDays.length === 0) return;
-                        setCadenceValue(formatWeeklyValue(nextDays, weeklyParsed.time));
-                      }}
-                    >
-                      {wd.label}
-                    </button>
-                  );
-                })}
-              </div>
-              <label htmlFor="sched-weekly-time" className="sched-label" style={{ marginTop: 6 }}>
-                Run time (24h)
-              </label>
-              <input
-                id="sched-weekly-time"
-                name="weekly_time"
-                type="time"
-                className="sched-input"
-                value={weeklyParsed.time}
-                onChange={(e) =>
-                  setCadenceValue(formatWeeklyValue(weeklyParsed.days, e.target.value))
-                }
-              />
-            </div>
-          )}
-
-          {cadenceType === 'Monthly' && (
-            <div className="sched-field-row">
-              <div className="sched-field">
-                <label htmlFor="sched-monthly-day" className="sched-label">
-                  Day of Month (1–31)
-                </label>
-                <input
-                  id="sched-monthly-day"
-                  name="monthly_day"
-                  type="number"
-                  min={1}
-                  max={31}
-                  className="sched-input"
-                  value={monthlyParsed.day}
-                  onChange={(e) => {
-                    const d = Math.min(31, Math.max(1, Number.parseInt(e.target.value, 10) || 1));
-                    setCadenceValue(`${d} ${monthlyParsed.time}`);
-                  }}
-                />
-              </div>
-              <div className="sched-field">
-                <label htmlFor="sched-monthly-time" className="sched-label">
-                  Run time (24h)
-                </label>
-                <input
-                  id="sched-monthly-time"
-                  name="monthly_time"
-                  type="time"
-                  className="sched-input"
-                  value={monthlyParsed.time}
-                  onChange={(e) => setCadenceValue(`${monthlyParsed.day} ${e.target.value}`)}
-                />
-              </div>
-            </div>
-          )}
-
-          {cadenceType === 'Once' && (
-            <div className="sched-field">
-              <label htmlFor="sched-once-dt" className="sched-label">
-                Date & Time (auto-disables after running)
-              </label>
-              <input
-                id="sched-once-dt"
-                name="once_datetime"
-                type="datetime-local"
-                className="sched-input"
-                value={cadenceValue}
-                onChange={(e) => setCadenceValue(e.target.value)}
-              />
-            </div>
-          )}
-
-          {cadenceType === 'Custom' && (
-            <div className="sched-field">
-              <div className="sched-chip-row">
-                {CRON_PRESETS.map((preset) => (
-                  <button
-                    key={preset.expr}
-                    type="button"
-                    className="sched-chip"
-                    aria-pressed={cadenceValue === preset.expr}
-                    onClick={() => setCadenceValue(preset.expr)}
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-              </div>
-              <label htmlFor="sched-cron-expr" className="sched-label">
-                Cron Expression (5-field standard or @daily/@hourly/@weekdays)
-              </label>
-              <input
-                id="sched-cron-expr"
-                name="cron_expr"
-                type="text"
-                className="sched-input"
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                placeholder="0 9 * * 1-5"
-                value={cadenceValue}
-                aria-invalid={Boolean(preview && !preview.valid)}
-                onChange={(e) => setCadenceValue(e.target.value)}
-              />
-            </div>
-          )}
-
-          {/* Live Engine Preview */}
-          <div
-            className={`sched-preview-card ${preview && !preview.valid ? 'invalid' : ''}`}
-            aria-live="polite"
-          >
-            {preview ? (
-              preview.valid ? (
-                <>
-                  <div className="sched-preview-head">
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                      <CheckCircleIcon size={14} aria-hidden="true" />
-                      {preview.human_summary}
-                    </span>
-                    <span className="sched-preview-expr">
-                      {preview.normalized_expression} · {preview.timezone_label}
-                    </span>
-                  </div>
-                  {preview.next_runs.length > 0 && (
-                    <ol className="sched-upcoming-list">
-                      {preview.next_runs.map((iso, idx) => (
-                        <li key={iso} className="sched-upcoming-item">
-                          <span className="sched-upcoming-index">#{idx + 1}</span>
-                          <span>{formatLocalDateTime(iso)}</span>
-                        </li>
-                      ))}
-                    </ol>
-                  )}
-                </>
-              ) : (
-                <div className="sched-preview-head">
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <AlertCircleIcon size={14} aria-hidden="true" />
-                    {preview.error || 'Invalid schedule expression'}
-                  </span>
-                </div>
-              )
-            ) : (
-              <span className="sched-hint">Calculating upcoming run schedule...</span>
-            )}
-          </div>
-        </fieldset>
+        <CadenceBuilder
+          cadenceType={cadenceType}
+          cadenceValue={cadenceValue}
+          preview={preview}
+          error={fieldErrors.cadence}
+          onCadenceModeChange={handleCadenceModeChange}
+          onCadenceValueChange={handleCadenceValueChange}
+        />
 
         {/* 3. Workspace, Model & Unattended Security Profile */}
         <fieldset className="sched-fieldset">
@@ -840,61 +612,7 @@ export function ScheduleEditor({
             </div>
           )}
 
-          <div className="sched-field">
-            <span className="sched-label">Unattended Security Profile (Fail-Closed · Zero Popup Deadlocks)</span>
-            <div className="sched-radio-grid" role="radiogroup" aria-label="Security profile">
-              <label className="sched-radio-card">
-                <input
-                  type="radio"
-                  name="permission_level"
-                  value="read_only_safe"
-                  checked={permissionLevel === 'read_only_safe'}
-                  onChange={() => setPermissionLevel('read_only_safe')}
-                />
-                <span className="sched-radio-title">
-                  <ShieldCheckIcon size={14} aria-hidden="true" style={{ color: 'var(--success)' }} />
-                  Read-Only Safe
-                </span>
-                <span className="sched-radio-desc">
-                  Recommended. Ask mode + Read-Only OS sandbox. Cannot modify files or run destructive shell commands.
-                </span>
-              </label>
-
-              <label className="sched-radio-card">
-                <input
-                  type="radio"
-                  name="permission_level"
-                  value="workspace_auto"
-                  checked={permissionLevel === 'workspace_auto'}
-                  onChange={() => setPermissionLevel('workspace_auto')}
-                />
-                <span className="sched-radio-title">
-                  <ShieldAlertIcon size={14} aria-hidden="true" style={{ color: 'var(--warning)' }} />
-                  Workspace Auto (Sandboxed)
-                </span>
-                <span className="sched-radio-desc">
-                  Allows edits & tests inside the workspace with OS write-sandbox & secret env scrubbing enabled.
-                </span>
-              </label>
-
-              <label className="sched-radio-card">
-                <input
-                  type="radio"
-                  name="permission_level"
-                  value="strict"
-                  checked={permissionLevel === 'strict'}
-                  onChange={() => setPermissionLevel('strict')}
-                />
-                <span className="sched-radio-title">
-                  <LockIcon size={14} aria-hidden="true" />
-                  Strict Whitelist
-                </span>
-                <span className="sched-radio-desc">
-                  Developer mode + OS sandbox; any non-whitelisted mutating tool is automatically denied & logged.
-                </span>
-              </label>
-            </div>
-          </div>
+          <SecurityProfilePicker value={permissionLevel} onChange={setPermissionLevel} />
         </fieldset>
 
         {/* 4. Advanced Execution Controls (Progressive Disclosure) */}
@@ -1009,4 +727,4 @@ export function ScheduleEditor({
       </form>
     </div>
   );
-}
+});

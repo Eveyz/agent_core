@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import { useSelector } from 'react-redux';
 import { RootState } from '../../store';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
@@ -13,43 +13,48 @@ import {
 import { PreviewBrowserChrome } from './PreviewBrowserChrome';
 import { NativePreviewSurface } from './NativePreviewSurface';
 
+const EMPTY_LOGS: string[] = [];
+
+const PreviewStartupLogs = memo(function PreviewStartupLogs({ previewId }: { previewId: string }) {
+  const logs = useSelector((state: RootState) => state.preview.logs[previewId] ?? EMPTY_LOGS);
+  const logText = useMemo(() => (logs.length > 0 ? logs.slice(-4).join('\n') : ''), [logs]);
+  if (!logText) return null;
+  return <pre className="preview-logs">{logText}</pre>;
+});
+
 export function PreviewPanel() {
   const dispatch = useAppDispatch();
   const descriptor = useSelector(selectActivePreview);
   const lastError = useSelector((state: RootState) => state.preview.lastError);
-  const logs = useSelector((state: RootState) =>
-    descriptor ? state.preview.logs[descriptor.id] ?? [] : [],
-  );
 
+  const previewId = descriptor?.id ?? null;
   const status = descriptor?.status ?? 'idle';
   const isReady = status === 'ready';
 
   const handleReload = useCallback(() => {
-    if (!descriptor) return;
-    void dispatch(restartPreview(descriptor.id));
-  }, [dispatch, descriptor]);
+    if (!previewId) return;
+    void dispatch(restartPreview(previewId));
+  }, [dispatch, previewId]);
 
   const handlePopout = useCallback(() => {
-    if (!descriptor) return;
-    void dispatch(openPreviewPopout(descriptor.id));
-  }, [dispatch, descriptor]);
+    if (!previewId) return;
+    void dispatch(openPreviewPopout(previewId));
+  }, [dispatch, previewId]);
 
   const handleReopen = useCallback(() => {
-    if (!descriptor) return;
-    void dispatch(showPreviewPanel(descriptor.id));
-  }, [dispatch, descriptor]);
+    if (!previewId) return;
+    void dispatch(showPreviewPanel(previewId));
+  }, [dispatch, previewId]);
 
   const handleHide = useCallback(() => {
-    if (!descriptor) return;
-    void dispatch(hidePreviewPanel(descriptor.id));
-  }, [dispatch, descriptor]);
+    if (!previewId) return;
+    void dispatch(hidePreviewPanel(previewId));
+  }, [dispatch, previewId]);
 
   const handleStop = useCallback(() => {
-    if (!descriptor) return;
-    void dispatch(stopPreview(descriptor.id));
-  }, [dispatch, descriptor]);
-
-  const logText = useMemo(() => logs.slice(-4).join('\n'), [logs]);
+    if (!previewId) return;
+    void dispatch(stopPreview(previewId));
+  }, [dispatch, previewId]);
 
   if (!descriptor) {
     return null;
@@ -126,7 +131,7 @@ export function PreviewPanel() {
         )}
       </div>
 
-      {logText && status !== 'ready' && <pre className="preview-logs">{logText}</pre>}
+      {!isReady && <PreviewStartupLogs previewId={descriptor.id} />}
     </div>
   );
 }

@@ -1,5 +1,7 @@
 import { memo, useState, useEffect, useCallback, useRef } from 'react';
+import { useSelector } from 'react-redux';
 import { invoke } from '@tauri-apps/api/core';
+import type { RootState } from '../../store';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
 import Edit2Icon from 'lucide-react/dist/esm/icons/edit-2.mjs';
 import RotateCwIcon from 'lucide-react/dist/esm/icons/rotate-cw.mjs';
@@ -7,6 +9,7 @@ import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import XIcon from 'lucide-react/dist/esm/icons/x.mjs';
 import type { ChatEntry } from '../../features/chat/chatSlice';
 import { ImageLightbox } from './ImageLightbox';
+import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 import { ByteLruCache, utf16Bytes } from '../../utils/byteLruCache';
 import { registerMemoryTrimmer } from '../../utils/memoryPressure';
 
@@ -32,15 +35,35 @@ function setCachedAttachmentDataUrl(reference: string, dataUrl: string): void {
   attachmentDataUrlCache.set(reference, dataUrl);
 }
 
-export const UserRow = memo(function UserRow({ entry, onRetry, isProcessing, hideActions }: {
+/** Leaf retry button that subscribes to `isProcessing` so historical UserRows never re-render on turn start/end. */
+const UserRetryAction = memo(function UserRetryAction({
+  entryId,
+  onRetry,
+}: {
+  entryId: string;
+  onRetry?: (entryId: string, editedText?: string) => void;
+}) {
+  const isProcessing = useSelector((state: RootState) => {
+    const sid = state.project?.activeSessionId;
+    return sid ? Boolean(state.chat?.processing?.[sid]) : false;
+  });
+  return (
+    <RotateCwIcon
+      size={12}
+      style={{ ...cursorPointer, opacity: isProcessing ? 0.4 : 1 }}
+      onClick={isProcessing ? undefined : () => onRetry?.(entryId)}
+    />
+  );
+});
+
+export const UserRow = memo(function UserRow({ entry, onRetry, hideActions }: {
   entry: ChatEntry;
   onRetry?: (entryId: string, editedText?: string) => void;
-  isProcessing?: boolean;
   hideActions?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState('');
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback(1500);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [resolvedPreviews, setResolvedPreviews] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
@@ -116,18 +139,17 @@ export const UserRow = memo(function UserRow({ entry, onRetry, isProcessing, hid
     setEditing(false);
   };
 
-  const handleCopy = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText(entry.text ?? '');
-      setCopied(true);
-    } catch {}
-  }, [entry.text]);
+  const handleCopy = () => {
+    void copy(entry.text ?? '');
+  };
 
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(timer);
-  }, [copied]);
+  const animateIn = useRef(
+    Boolean(entry.createdAt && Date.now() - entry.createdAt < 1500),
+  ).current;
+
+  const handleCloseLightbox = useCallback(() => {
+    setLightboxSrc(null);
+  }, []);
 
   if (editing) {
     return (
@@ -138,7 +160,7 @@ export const UserRow = memo(function UserRow({ entry, onRetry, isProcessing, hid
           onChange={(e) => setEditText(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); confirmEdit(); }
-            if (e.key === 'Escape') cancelEdit();
+            if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
           }}
           autoFocus
         />
@@ -154,15 +176,11 @@ export const UserRow = memo(function UserRow({ entry, onRetry, isProcessing, hid
     );
   }
 
-  const animateIn = useRef(
-    Boolean(entry.createdAt && Date.now() - entry.createdAt < 1500),
-  ).current;
-
   const images = entry.images ?? [];
 
   return (
     <div className={`message-row user-row${animateIn ? ' message-enter' : ''}`}>
-      <ImageLightbox src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
+      <ImageLightbox src={lightboxSrc} onClose={handleCloseLightbox} />
       <div style={flexColumnEnd}>
         {images.length > 0 && (
           <div className="user-msg-images">
@@ -193,11 +211,7 @@ export const UserRow = memo(function UserRow({ entry, onRetry, isProcessing, hid
           {!hideActions && (
             <>
               <Edit2Icon size={12} style={cursorPointer} onClick={startEdit} />
-              <RotateCwIcon
-                size={12}
-                style={{ ...cursorPointer, opacity: isProcessing ? 0.4 : 1 }}
-                onClick={isProcessing ? undefined : () => onRetry?.(entry.id)}
-              />
+              <UserRetryAction entryId={entry.id} onRetry={onRetry} />
             </>
           )}
         </div>

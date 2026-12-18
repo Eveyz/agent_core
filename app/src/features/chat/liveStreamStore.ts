@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import type { DeltaPayload } from './types';
 
 export type LiveStreamKind = 'assistant' | 'thinking';
@@ -527,10 +527,13 @@ export const liveStreamStore = new LiveStreamStore();
  * Subscribe a single leaf component to live un-committed text appended to its
  * streaming block without subscribing to Redux `entries`.
  */
+const getServerEmptySnapshot = () => '';
+
 export function useLiveStreamText(key: string | null): string {
-  return useSyncExternalStore(
-    (onStoreChange) => liveStreamStore.subscribe(key, onStoreChange),
-    () => liveStreamStore.getText(key),
-    () => '',
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => liveStreamStore.subscribe(key, onStoreChange),
+    [key],
   );
+  const getSnapshot = useCallback(() => liveStreamStore.getText(key), [key]);
+  return useSyncExternalStore(subscribe, getSnapshot, getServerEmptySnapshot);
 }

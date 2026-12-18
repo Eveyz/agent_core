@@ -1,4 +1,4 @@
-import { memo, useState, useCallback, useRef, useEffect, useId, useMemo } from 'react';
+import { memo, useCallback, useId } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
@@ -10,6 +10,7 @@ import SquareSlashIcon from 'lucide-react/dist/esm/icons/square-slash.mjs';
 import PlugIcon from 'lucide-react/dist/esm/icons/plug.mjs';
 import { RootState } from '../../store';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
+import { useDropdownMenu } from '../../hooks/useDropdownMenu';
 import { openSettings, setActiveTab } from '../../features/settings/settingsSlice';
 
 export interface AddContextMenuProps {
@@ -29,110 +30,42 @@ export const AddContextMenu = memo(function AddContextMenu({
 }: AddContextMenuProps) {
   const { t } = useTranslation();
   const dispatch = useAppDispatch();
-  const mcpServers = useSelector((state: RootState) => state.settings.config?.mcp?.servers ?? []);
+  const activeMcpCount = useSelector((state: RootState) => {
+    const servers = state.settings.config?.mcp?.servers;
+    if (!servers || servers.length === 0) return 0;
+    let count = 0;
+    for (let i = 0; i < servers.length; i++) {
+      if (servers[i].enabled !== false) count++;
+    }
+    return count;
+  });
 
-  const [open, setOpen] = useState(false);
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-  const openedByKeyboardRef = useRef(false);
+  const {
+    open,
+    setOpen,
+    toggle,
+    wrapRef: wrapperRef,
+    triggerRef,
+    menuRef,
+    handleTriggerKeyDown,
+    handleMenuKeyDown,
+  } = useDropdownMenu({ itemSelector: '[role="menuitem"]' });
   const triggerId = useId();
   const menuId = useId();
 
-  const activeMcpCount = useMemo(
-    () => mcpServers.filter((s) => s.enabled !== false).length,
-    [mcpServers],
+  const runAction = useCallback(
+    (fn: () => void) => {
+      setOpen(false);
+      fn();
+    },
+    [setOpen],
   );
-
-  useEffect(() => {
-    if (!open) return;
-    const handleOutsideClick = (e: MouseEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleOutsideFocus = (e: FocusEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutsideClick);
-    document.addEventListener('focusin', handleOutsideFocus);
-    return () => {
-      document.removeEventListener('mousedown', handleOutsideClick);
-      document.removeEventListener('focusin', handleOutsideFocus);
-    };
-  }, [open]);
-
-  // Move focus to first menuitem only on keyboard open.
-  useEffect(() => {
-    if (!open || !openedByKeyboardRef.current) return;
-    openedByKeyboardRef.current = false;
-    requestAnimationFrame(() => {
-      menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({
-        preventScroll: true,
-      });
-    });
-  }, [open]);
-
-  const runAction = useCallback((fn: () => void) => {
-    setOpen(false);
-    fn();
-  }, []);
 
   const handleOpenMcp = useCallback(() => {
     setOpen(false);
     dispatch(setActiveTab('mcp'));
     dispatch(openSettings());
-  }, [dispatch]);
-
-  const handleTriggerKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLButtonElement>) => {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        openedByKeyboardRef.current = true;
-        setOpen(true);
-      } else if (e.key === 'Enter' || e.key === ' ') {
-        openedByKeyboardRef.current = !open;
-      } else if (e.key === 'Escape' && open) {
-        e.preventDefault();
-        setOpen(false);
-      }
-    },
-    [open],
-  );
-
-  const handleMenuKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      setOpen(false);
-      triggerRef.current?.focus({ preventScroll: true });
-      return;
-    }
-    if (e.key === 'Tab') {
-      setOpen(false);
-      return;
-    }
-    const items = Array.from(
-      menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
-    );
-    if (items.length === 0) return;
-    const idx = items.findIndex((el) => el === document.activeElement);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      items[(idx + 1) % items.length]?.focus({ preventScroll: true });
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      items[(idx - 1 + items.length) % items.length]?.focus({ preventScroll: true });
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      items[0]?.focus({ preventScroll: true });
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      items[items.length - 1]?.focus({ preventScroll: true });
-    }
-  }, []);
+  }, [dispatch, setOpen]);
 
   return (
     <div className="add-context-wrapper" ref={wrapperRef}>
@@ -141,10 +74,7 @@ export const AddContextMenu = memo(function AddContextMenu({
         ref={triggerRef}
         type="button"
         className={`composer-icon-btn${open ? ' is-open' : ''}`}
-        onClick={() => {
-          openedByKeyboardRef.current = false;
-          setOpen((v) => !v);
-        }}
+        onClick={toggle}
         onKeyDown={handleTriggerKeyDown}
         aria-haspopup="menu"
         aria-expanded={open}

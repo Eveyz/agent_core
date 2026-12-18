@@ -183,9 +183,33 @@ export async function previewCronSchedule(
   });
 }
 
-export const fetchCronDashboard = createAsyncThunk<CronDashboardSnapshot>(
+let dashboardFetchInFlight = false;
+let lastDashboardFetchedAt = 0;
+
+export const fetchCronDashboard = createAsyncThunk<CronDashboardSnapshot, { force?: boolean } | void>(
   'schedules/fetchDashboard',
-  async () => invoke<CronDashboardSnapshot>('get_cron_dashboard'),
+  async () => {
+    dashboardFetchInFlight = true;
+    try {
+      const snap = await invoke<CronDashboardSnapshot>('get_cron_dashboard');
+      lastDashboardFetchedAt = Date.now();
+      return snap;
+    } finally {
+      dashboardFetchInFlight = false;
+    }
+  },
+  {
+    condition: (arg, { getState }) => {
+      if (arg && arg.force) return true;
+      const state = getState() as { schedules?: SchedulesState } | undefined;
+      // Always allow the initial dashboard load on a fresh store.
+      if (!state?.schedules?.dashboard) return true;
+      if (dashboardFetchInFlight) return false;
+      // Coalesce back-to-back thunk + cronjob-event refreshes within 250ms.
+      if (Date.now() - lastDashboardFetchedAt < 250) return false;
+      return true;
+    },
+  },
 );
 
 export const fetchJobRuns = createAsyncThunk<

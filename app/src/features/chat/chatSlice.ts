@@ -7,14 +7,19 @@ import {
   deleteSession,
   setActiveSession,
 } from '../project/projectSlice';
-import { clearSessionDraft } from '../../hooks/sessionDraftStore';
+import { clearSessionDraft } from '../../hooks/useSessionDraft';
 import { clearRunBookkeeping, clearSessionThinkBuffers } from './streamBookkeeping';
 import { liveStreamStore } from './liveStreamStore';
 
 import type {
-  TurnBlock, SubagentEntry, ChatState, RunState, ChatEntry, FrontendMessage, FrontendPrompt,
-  TodoItem, ParkedPlan, PlanDetail,
+  TurnBlock, SubagentEntry, ChatState, ChatEntry, FrontendMessage, FrontendPrompt,
+  TodoItem, ParkedPlan, PlanDetail, QueuedMessage,
 } from './types';
+import type {
+  PendingImage,
+  AgentMentionPayload,
+  WorkflowMentionPayload,
+} from '../../components/chat/imageAttachments';
 import { processSingleEvent, stopDanglingSubagents, clearRecoverableNotices } from './eventHandlers';
 import { hydrateSubagentsFromBlocks } from './hydrateSubagents';
 import { canonicalBlocks } from './canonicalBlocks';
@@ -23,15 +28,16 @@ import { canonicalBlocks } from './canonicalBlocks';
 export {
   selectEntryIds, selectEntryById, selectSubagentById, selectStructureRevision,
   selectPendingApprovalCount, selectHasActivePendingApproval,
-  selectPendingApprovals, selectActivePendingApproval, pendingApprovalEqual,
+  selectPendingApprovals,
   selectHasActivePendingClarification, selectActivePendingClarification,
   pendingClarificationEqual, selectPendingSteerCount,
+  selectActiveQueuedMessages, selectActiveEditingQueuedId,
   selectViewingSubagentPath, selectActiveBtwEntries,
   selectIsResumingActive,
 } from './selectors';
 export type {
   TodoItem, ParkedPlan, TurnBlock, SubagentBlock, SubagentEntry, ChatEntry,
-  ChatState, RunState, RunEventPayload, RunEventType, SteerMessage,
+  ChatState, RunState, RunEventPayload, RunEventType, SteerMessage, QueuedMessage,
   ClarificationQuestion, ClarificationOption, ClarificationAnswers,
 } from './types';
 
@@ -40,7 +46,6 @@ export type {
 function ensureSession(state: ChatState, sessionId: string) {
   if (state.entries[sessionId] === undefined) state.entries[sessionId] = [];
   if (state.subagents[sessionId] === undefined) state.subagents[sessionId] = {};
-  if (state._thinkBuffers[sessionId] === undefined) state._thinkBuffers[sessionId] = {};
   if (state.processing[sessionId] === undefined) state.processing[sessionId] = false;
   if (state.runId[sessionId] === undefined) state.runId[sessionId] = null;
   if (state.lastRunId[sessionId] === undefined) state.lastRunId[sessionId] = null;
@@ -52,16 +57,17 @@ function ensureSession(state: ChatState, sessionId: string) {
   if (state.activePlanId[sessionId] === undefined) state.activePlanId[sessionId] = null;
   if (state.activePlanTitle[sessionId] === undefined) state.activePlanTitle[sessionId] = null;
   if (state.steerQueue[sessionId] === undefined) state.steerQueue[sessionId] = [];
+  if ((state.queuedMessages ??= {})[sessionId] === undefined) state.queuedMessages[sessionId] = [];
+  if ((state.editingQueuedMessageId ??= {})[sessionId] === undefined) state.editingQueuedMessageId[sessionId] = null;
+  if ((state.completedRunNonce ??= {})[sessionId] === undefined) state.completedRunNonce[sessionId] = 0;
+  if ((state.terminalRunNonce ??= {})[sessionId] === undefined) state.terminalRunNonce[sessionId] = 0;
   if (state.allPrompts[sessionId] === undefined) state.allPrompts[sessionId] = [];
   if ((state.promptHeaders ??= {})[sessionId] === undefined) state.promptHeaders[sessionId] = [];
   if ((state.hasMorePrompts ??= {})[sessionId] === undefined) state.hasMorePrompts[sessionId] = false;
   if ((state.oldestTurnIndex ??= {})[sessionId] === undefined) state.oldestTurnIndex[sessionId] = null;
   if ((state.loadingOlderPrompts ??= {})[sessionId] === undefined) state.loadingOlderPrompts[sessionId] = false;
   if (state.visiblePromptsCount[sessionId] === undefined) state.visiblePromptsCount[sessionId] = 1;
-  if (state.isDirty[sessionId] === undefined) state.isDirty[sessionId] = false;
-  if (state.contentRevision[sessionId] === undefined) state.contentRevision[sessionId] = 0;
   if ((state.structureRevision ??= {})[sessionId] === undefined) state.structureRevision[sessionId] = 0;
-  if (state.persistedRevision[sessionId] === undefined) state.persistedRevision[sessionId] = 0;
   if (state._resumedFromBackend[sessionId] === undefined) state._resumedFromBackend[sessionId] = false;
   if (state.goal[sessionId] === undefined) state.goal[sessionId] = null;
   if (state.goalCompleted[sessionId] === undefined) state.goalCompleted[sessionId] = false;
@@ -74,34 +80,6 @@ function ensureSession(state: ChatState, sessionId: string) {
 function bumpStructure(state: ChatState, sessionId: string) {
   ensureSession(state, sessionId);
   state.structureRevision![sessionId] = (state.structureRevision![sessionId] ?? 0) + 1;
-}
-
-function markDirty(state: ChatState, sessionId: string) {
-  ensureSession(state, sessionId);
-  state.contentRevision[sessionId] += 1;
-  state.isDirty[sessionId] = true;
-}
-
-function markPersisted(state: ChatState, sessionId: string) {
-  ensureSession(state, sessionId);
-  state.persistedRevision[sessionId] = state.contentRevision[sessionId];
-  state.isDirty[sessionId] = false;
-}
-
-function payloadEventName(payload: string | Record<string, unknown>): string | undefined {
-  if (typeof payload === 'string') {
-    try {
-      return JSON.parse(payload)?.event;
-    } catch {
-      return undefined;
-    }
-  }
-  return typeof payload.event === 'string' ? payload.event : undefined;
-}
-
-function isTerminalPayload(payload: string | Record<string, unknown>): boolean {
-  const event = payloadEventName(payload);
-  return event === 'run_completed' || event === 'run_cancelled' || event === 'run_failed';
 }
 
 const PERSISTED_STEER_MARKER = '[USER STEER MID-RUN]';
@@ -133,18 +111,18 @@ const initialState: ChatState = {
   activePlanId: {},
   activePlanTitle: {},
   steerQueue: {},
+  queuedMessages: {},
+  editingQueuedMessageId: {},
+  completedRunNonce: {},
+  terminalRunNonce: {},
   allPrompts: {},
   promptHeaders: {},
   hasMorePrompts: {},
   oldestTurnIndex: {},
   loadingOlderPrompts: {},
   visiblePromptsCount: {},
-  isDirty: {},
-  contentRevision: {},
   structureRevision: {},
-  persistedRevision: {},
   _resumedFromBackend: {},
-  _thinkBuffers: {},
   goal: {},
   goalCompleted: {},
   viewingSubagentPath: {},
@@ -156,9 +134,6 @@ const initialState: ChatState = {
   skillsCache: null,
   resyncingByRun: {},
   pendingGapByRun: {},
-  cacheMetricsByRun: {},
-  appliedEventIdsByRun: {},
-  pendingEventsByRun: {},
 };
 
 const MAX_CACHED_SESSIONS = 6;
@@ -179,8 +154,26 @@ function revokeBlobUrlsInEntries(entries?: ChatEntry[]): void {
   }
 }
 
+function revokeBlobUrlsInPendingImages(images?: PendingImage[]): void {
+  if (!images || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  for (const img of images) {
+    if (img.previewUrl && img.previewUrl.startsWith('blob:')) {
+      try {
+        URL.revokeObjectURL(img.previewUrl);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
 function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolean): void {
   revokeBlobUrlsInEntries(state.entries[sessionId]);
+  if (state.queuedMessages?.[sessionId]) {
+    for (const qm of state.queuedMessages[sessionId]) {
+      revokeBlobUrlsInPendingImages(qm.images);
+    }
+  }
   clearSessionThinkBuffers(sessionId);
   liveStreamStore.clearSession(sessionId);
   delete state.entries[sessionId];
@@ -196,18 +189,18 @@ function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolea
   delete state.activePlanId[sessionId];
   delete state.activePlanTitle[sessionId];
   delete state.steerQueue[sessionId];
+  if (state.queuedMessages) delete state.queuedMessages[sessionId];
+  if (state.editingQueuedMessageId) delete state.editingQueuedMessageId[sessionId];
+  if (state.completedRunNonce) delete state.completedRunNonce[sessionId];
+  if (state.terminalRunNonce) delete state.terminalRunNonce[sessionId];
   delete state.allPrompts[sessionId];
   if (state.promptHeaders) delete state.promptHeaders[sessionId];
   if (state.hasMorePrompts) delete state.hasMorePrompts[sessionId];
   if (state.oldestTurnIndex) delete state.oldestTurnIndex[sessionId];
   if (state.loadingOlderPrompts) delete state.loadingOlderPrompts[sessionId];
   delete state.visiblePromptsCount[sessionId];
-  delete state.isDirty[sessionId];
-  delete state.contentRevision[sessionId];
   if (state.structureRevision) delete state.structureRevision[sessionId];
-  delete state.persistedRevision[sessionId];
   delete state._resumedFromBackend[sessionId];
-  delete state._thinkBuffers[sessionId];
   delete state.goal[sessionId];
   delete state.goalCompleted[sessionId];
   delete state.viewingSubagentPath[sessionId];
@@ -215,7 +208,11 @@ function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolea
   delete state.isResuming[sessionId];
   delete state._pendingTurnId[sessionId];
   if (state._sessionLruOrder) {
-    state._sessionLruOrder = state._sessionLruOrder.filter((id) => id !== sessionId);
+    let idx = state._sessionLruOrder.indexOf(sessionId);
+    while (idx !== -1) {
+      state._sessionLruOrder.splice(idx, 1);
+      idx = state._sessionLruOrder.indexOf(sessionId);
+    }
   }
   if (clearRuns) {
     for (const [runId, mappedSid] of Object.entries(state.runIdToSessionId)) {
@@ -226,10 +223,6 @@ function purgeSessionData(state: ChatState, sessionId: string, clearRuns: boolea
       delete state.lastSeqByRun[runId];
       delete state.resyncingByRun[runId];
       delete state.pendingGapByRun[runId];
-      delete state.cacheMetricsByRun[runId];
-      delete state.appliedEventIdsByRun[runId];
-      if (state._appliedEventCountByRun) delete state._appliedEventCountByRun[runId];
-      delete state.pendingEventsByRun[runId];
     }
   }
 }
@@ -243,14 +236,27 @@ function touchSessionLru(state: ChatState, activeSessionId: string): void {
   // Evict oldest idle sessions beyond MAX_CACHED_SESSIONS so multi-session usage
   // keeps JS heap strictly bounded. Backend DB remains the source of truth.
   let scan = 0;
-  while (order.length > MAX_CACHED_SESSIONS && scan < order.length - 1) {
-    const candidate = order[scan];
-    if (candidate === activeSessionId || state.processing[candidate] || state.isResuming[candidate]) {
+  while (
+    state._sessionLruOrder &&
+    state._sessionLruOrder.length > MAX_CACHED_SESSIONS &&
+    scan < state._sessionLruOrder.length - 1
+  ) {
+    const candidate = state._sessionLruOrder[scan];
+    if (
+      candidate === activeSessionId ||
+      state.processing[candidate] ||
+      state.isResuming[candidate] ||
+      (state.queuedMessages?.[candidate]?.length ?? 0) > 0
+    ) {
       scan++;
       continue;
     }
+    const prevLen = state._sessionLruOrder.length;
     // Since candidate is not processing, its completed runs can also be reclaimed.
     purgeSessionData(state, candidate, true);
+    if (!state._sessionLruOrder || state._sessionLruOrder.length >= prevLen) {
+      scan++;
+    }
   }
 }
 
@@ -285,6 +291,8 @@ export const resyncRun = createAsyncThunk<
 
 // ── Skills thunk ───────────────────────────────────────────────────────
 
+const skillsFetchInFlight = new Set<string>();
+
 export const fetchSkills = createAsyncThunk(
   'chat/fetchSkills',
   async (arg: { force?: boolean } | undefined, { getState, dispatch }) => {
@@ -300,14 +308,32 @@ export const fetchSkills = createAsyncThunk(
     ) {
       return cached.skills;
     }
-    const skills = await invoke<import('./types').SkillManifest[]>('get_skills', {
-      sessionId,
-      workspace,
-      force,
-    });
-    dispatch(cacheSkills({ skills, scopeKey }));
-    return skills;
-  }
+    skillsFetchInFlight.add(scopeKey);
+    try {
+      const skills = await invoke<import('./types').SkillManifest[]>('get_skills', {
+        sessionId,
+        workspace,
+        force,
+      });
+      dispatch(cacheSkills({ skills, scopeKey }));
+      return skills;
+    } finally {
+      skillsFetchInFlight.delete(scopeKey);
+    }
+  },
+  {
+    condition: (arg, { getState }) => {
+      if (arg?.force === true) return true;
+      const state = getState() as { chat: ChatState; project?: SkillScopeProjectState };
+      const { scopeKey } = resolveSkillScope(state.project);
+      if (skillsFetchInFlight.has(scopeKey)) return false;
+      const cached = state.chat.skillsCache;
+      if (cached && cached.scopeKey === scopeKey && Date.now() - cached.loadedAt < 25000) {
+        return false;
+      }
+      return true;
+    },
+  },
 );
 
 export const invalidateSkillsCache = createAsyncThunk(
@@ -809,7 +835,6 @@ export const chatSlice = createSlice({
       state.processing[sid] = true;
       state._resumedFromBackend[sid] = false;
       touchSessionLru(state, sid);
-      markDirty(state, sid);
       bumpStructure(state, sid);
       // Keep durable plans across sends — do not wipe todo/parked on user message.
 
@@ -907,40 +932,15 @@ export const chatSlice = createSlice({
         }
       }
     },
-    runStateChanged: (state, action: PayloadAction<{ sessionId: string; runState: RunState }>) => {
-      const { sessionId: sid, runState } = action.payload;
-      ensureSession(state, sid);
-
-      state.runState[sid] = runState;
-      if (runState === 'completed' || runState === 'cancelled' || runState === 'failed') {
-        state.processing[sid] = false;
-      }
-    },
-    agentEventReceived: (state, action: PayloadAction<string | Record<string, unknown>>) => {
-      const sid = processSingleEvent(state, action.payload);
-      if (sid) {
-        if (isTerminalPayload(action.payload)) markPersisted(state, sid);
-        else markDirty(state, sid);
-      }
-    },
     agentEventsBatch: (state, action: PayloadAction<Array<string | Record<string, unknown>>>) => {
-      const dirtySessionIds = new Set<string>();
-      const persistedSessionIds = new Set<string>();
       for (const payload of action.payload) {
-        const sid = processSingleEvent(state, payload);
-        if (sid) {
-          if (isTerminalPayload(payload)) persistedSessionIds.add(sid);
-          else dirtySessionIds.add(sid);
-        }
+        processSingleEvent(state, payload);
       }
-      for (const sid of dirtySessionIds) markDirty(state, sid);
-      for (const sid of persistedSessionIds) markPersisted(state, sid);
     },
     toolApprovalResponded: (state, action: PayloadAction<{ sessionId: string; promptId: string; approved: boolean }>) => {
       const sid = action.payload.sessionId;
       ensureSession(state, sid);
 
-      markDirty(state, sid);
       bumpStructure(state, sid);
       for (const entry of state.entries[sid]) {
         if (entry.type !== 'turn' || !entry.blocks) continue;
@@ -966,7 +966,6 @@ export const chatSlice = createSlice({
     }>) => {
       const sid = action.payload.sessionId;
       ensureSession(state, sid);
-      markDirty(state, sid);
       bumpStructure(state, sid);
       for (const entry of state.entries[sid]) {
         if (entry.type !== 'turn' || !entry.blocks) continue;
@@ -990,40 +989,6 @@ export const chatSlice = createSlice({
       state.plans[sid] = [];
       state.activePlanId[sid] = null;
       state.activePlanTitle[sid] = null;
-      markDirty(state, sid);
-    },
-    clearChat: (state, action: PayloadAction<string>) => {
-      const sid = action.payload;
-      revokeBlobUrlsInEntries(state.entries[sid]);
-      clearSessionThinkBuffers(sid);
-      liveStreamStore.clearSession(sid);
-      state.entries[sid] = [];
-      state.subagents[sid] = {};
-      state.processing[sid] = false;
-      state.goal[sid] = null;
-      state.goalCompleted[sid] = false;
-      markPersisted(state, sid);
-      bumpStructure(state, sid);
-      state._resumedFromBackend[sid] = false;
-      state.todo[sid] = [];
-      state.parkedPlans[sid] = [];
-      state.plans[sid] = [];
-      state.activePlanId[sid] = null;
-      state.activePlanTitle[sid] = null;
-      state.steerQueue[sid] = [];
-      state.allPrompts[sid] = [];
-      if (state.promptHeaders) state.promptHeaders[sid] = [];
-      if (state.hasMorePrompts) state.hasMorePrompts[sid] = false;
-      if (state.oldestTurnIndex) state.oldestTurnIndex[sid] = null;
-      if (state.loadingOlderPrompts) state.loadingOlderPrompts[sid] = false;
-      state.visiblePromptsCount[sid] = 1;
-      state._thinkBuffers[sid] = {};
-      state.viewingSubagentPath[sid] = [];
-      state.btwEntries[sid] = [];
-      state.isResuming[sid] = false;
-      state.lastRunId[sid] = null;
-      state.contextUsageRevision[sid] = 0;
-      state._pendingTurnId[sid] = undefined;
     },
     plansHydrated: (
       state,
@@ -1067,7 +1032,6 @@ export const chatSlice = createSlice({
       } = action.payload;
       ensureSession(state, sid);
       state.contextUsageRevision[sid] += 1;
-      markDirty(state, sid);
       bumpStructure(state, sid);
 
       const entries = state.entries[sid];
@@ -1113,7 +1077,6 @@ export const chatSlice = createSlice({
       ensureSession(state, sid);
 
       state.processing[sid] = false;
-      markDirty(state, sid);
       bumpStructure(state, sid);
       const entries = state.entries[sid];
       const last = entries[entries.length - 1];
@@ -1131,7 +1094,6 @@ export const chatSlice = createSlice({
       ensureSession(state, sid);
       state.processing[sid] = false;
       state.runState[sid] = 'failed';
-      markDirty(state, sid);
       bumpStructure(state, sid);
       const entries = state.entries[sid];
       const lastEntry = entries[entries.length - 1];
@@ -1181,9 +1143,6 @@ export const chatSlice = createSlice({
         scopeKey: action.payload.scopeKey,
       };
     },
-    clearSkillsCache: (state) => {
-      state.skillsCache = null;
-    },
     steerMessageQueued: (state, action: PayloadAction<{ sessionId: string; steerId: string; text: string }>) => {
       const sid = action.payload.sessionId;
       ensureSession(state, sid);
@@ -1204,21 +1163,6 @@ export const chatSlice = createSlice({
         steerStatus: 'pending',
         createdAt: Date.now(),
       });
-      markDirty(state, sid);
-    },
-    steerMessageInjected: (state, action: PayloadAction<{ sessionId: string; steerId: string }>) => {
-      const sid = action.payload.sessionId;
-      ensureSession(state, sid);
-
-      const { steerId } = action.payload;
-      const sq = state.steerQueue[sid].find((s) => s.steerId === steerId);
-      if (sq) sq.status = 'injected';
-      for (const entry of state.entries[sid]) {
-        if (entry.type === 'user' && entry.isSteer && entry.steerId === steerId) {
-          entry.steerStatus = 'injected';
-        }
-      }
-      markDirty(state, sid);
     },
     steerMessageCancelled: (state, action: PayloadAction<{ sessionId: string; steerId: string }>) => {
       const sid = action.payload.sessionId;
@@ -1229,7 +1173,103 @@ export const chatSlice = createSlice({
       state.entries[sid] = state.entries[sid].filter(
         (e) => !(e.type === 'user' && e.isSteer && e.steerId === steerId)
       );
-      markDirty(state, sid);
+    },
+    // ── Follow-up message queue (default while agent is processing) ──
+    messageQueued: (
+      state,
+      action: PayloadAction<{
+        sessionId: string;
+        id?: string;
+        text: string;
+        images?: PendingImage[];
+        agentMentions?: AgentMentionPayload[];
+        workflowMentions?: WorkflowMentionPayload[];
+        createdAt?: number;
+      }>,
+    ) => {
+      const { sessionId: sid, text, images, agentMentions, workflowMentions } = action.payload;
+      if (!text.trim() && !(images && images.length > 0)) return;
+      ensureSession(state, sid);
+      state.queuedMessages[sid].push({
+        id: action.payload.id ?? crypto.randomUUID(),
+        text,
+        images: images?.length ? images : undefined,
+        agentMentions: agentMentions?.length ? agentMentions : undefined,
+        workflowMentions: workflowMentions?.length ? workflowMentions : undefined,
+        createdAt: action.payload.createdAt ?? Date.now(),
+      });
+    },
+    queuedMessagePrepended: (
+      state,
+      action: PayloadAction<{
+        sessionId: string;
+        item: QueuedMessage;
+      }>,
+    ) => {
+      const { sessionId: sid, item } = action.payload;
+      ensureSession(state, sid);
+      if (!state.queuedMessages[sid].some((m) => m.id === item.id)) {
+        state.queuedMessages[sid].unshift(item);
+      }
+    },
+    queuedMessageUpdated: (
+      state,
+      action: PayloadAction<{
+        sessionId: string;
+        id: string;
+        text: string;
+        agentMentions?: AgentMentionPayload[];
+        workflowMentions?: WorkflowMentionPayload[];
+      }>,
+    ) => {
+      const { sessionId: sid, id, text, agentMentions, workflowMentions } = action.payload;
+      ensureSession(state, sid);
+      const target = state.queuedMessages[sid].find((m) => m.id === id);
+      if (!target) return;
+      const trimmed = text.trim();
+      if (!trimmed && !(target.images && target.images.length > 0)) return;
+      target.text = trimmed;
+      if (agentMentions !== undefined) {
+        target.agentMentions = agentMentions.length ? agentMentions : undefined;
+      }
+      if (workflowMentions !== undefined) {
+        target.workflowMentions = workflowMentions.length ? workflowMentions : undefined;
+      }
+      if (state.editingQueuedMessageId?.[sid] === id) {
+        state.editingQueuedMessageId[sid] = null;
+      }
+    },
+    queuedMessageRemoved: (
+      state,
+      action: PayloadAction<{
+        sessionId: string;
+        id: string;
+        keepBlobUrls?: boolean;
+      }>,
+    ) => {
+      const { sessionId: sid, id, keepBlobUrls } = action.payload;
+      ensureSession(state, sid);
+      const list = state.queuedMessages[sid];
+      const idx = list.findIndex((m) => m.id === id);
+      if (idx === -1) return;
+      const [removed] = list.splice(idx, 1);
+      if (!keepBlobUrls && removed.images?.length) {
+        revokeBlobUrlsInPendingImages(removed.images);
+      }
+      if (state.editingQueuedMessageId?.[sid] === id) {
+        state.editingQueuedMessageId[sid] = null;
+      }
+    },
+    queuedMessageEditingSet: (
+      state,
+      action: PayloadAction<{
+        sessionId: string;
+        id: string | null;
+      }>,
+    ) => {
+      const { sessionId: sid, id } = action.payload;
+      ensureSession(state, sid);
+      (state.editingQueuedMessageId ??= {})[sid] = id;
     },
     // ── /btw side-channel ──────────────────────────────────────────
     btwAsked: (state, action: PayloadAction<{ sessionId: string; id: string; question: string }>) => {
@@ -1310,9 +1350,6 @@ export const chatSlice = createSlice({
       state.visiblePromptsCount[sessionId] = Math.min(2, state.allPrompts[sessionId].length);
       rebuildEntries(state, sessionId);
       state._resumedFromBackend[sessionId] = true;
-      state.contentRevision[sessionId] = 0;
-      state.persistedRevision[sessionId] = 0;
-      state.isDirty[sessionId] = false;
       bumpStructure(state, sessionId);
     });
     builder.addCase(fetchOlderPrompts.pending, (state, action) => {
@@ -1369,29 +1406,29 @@ export const chatSlice = createSlice({
 
 export const {
   userMessageSent,
-  agentEventReceived,
   agentEventsBatch,
   toolApprovalResponded,
   clarificationAnswered,
   goalCleared,
-  clearChat,
   plansHydrated,
   sessionCompacted,
   agentAborted,
   loadMorePrompts,
   sendFailed,
   runIdSet,
-  runStateChanged,
   viewSubagent,
   popSubagentView,
   clearSubagentView,
   setResyncing,
   clearPendingGap,
   cacheSkills,
-  clearSkillsCache,
   steerMessageQueued,
-  steerMessageInjected,
   steerMessageCancelled,
+  messageQueued,
+  queuedMessagePrepended,
+  queuedMessageUpdated,
+  queuedMessageRemoved,
+  queuedMessageEditingSet,
   btwAsked,
   btwDelta,
   btwDone,

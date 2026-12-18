@@ -1,7 +1,14 @@
-import React, { memo, useState, useEffect, useCallback, useMemo } from 'react';
+import React, { memo, useState, useEffect, useMemo } from 'react';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
 import CopyIcon from 'lucide-react/dist/esm/icons/copy.mjs';
-import { getCachedHighlightedCode, highlightCodeCancellable, normalizeHighlightSource } from './codeHighlighting';
+import WrapTextIcon from 'lucide-react/dist/esm/icons/wrap-text.mjs';
+import { useCopyFeedback } from '../../hooks/useCopyFeedback';
+import {
+  getCachedHighlightedCode,
+  highlightCodeCancellable,
+  isPlainLanguage,
+  normalizeHighlightSource,
+} from './codeHighlighting';
 
 // Language display name mapping
 const LANGUAGE_NAMES: Record<string, string> = {
@@ -57,6 +64,13 @@ const LANGUAGE_NAMES: Record<string, string> = {
   ini: 'INI',
   cfg: 'INI',
   conf: 'INI',
+  plaintext: 'Plain Text',
+  text: 'Plain Text',
+  txt: 'Plain Text',
+  output: 'Output',
+  terminal: 'Terminal',
+  ansi: 'Terminal',
+  log: 'Log',
 };
 
 interface CodeBlockProps {
@@ -69,25 +83,20 @@ export const CodeBlock: React.FC<CodeBlockProps> = memo(function CodeBlock({ cod
   const displayCode = useMemo(() => normalizeHighlightSource(code), [code]);
   const lang = language.toLowerCase() || 'plaintext';
   const cachedHtml = useMemo(() => getCachedHighlightedCode(displayCode, lang), [displayCode, lang]);
+  const requestKey = `${lang}:${displayCode}`;
 
-  const [highlightedCode, setHighlightedCode] = useState<string>(() => cachedHtml ?? '');
-  const [copied, setCopied] = useState(false);
-  const [loading, setLoading] = useState<boolean>(() => cachedHtml === undefined);
+  const [asyncResult, setAsyncResult] = useState<{ key: string; html: string } | null>(null);
+  const [wrapLines, setWrapLines] = useState(false);
+  const { copied, copy } = useCopyFeedback(2000);
+  const isTerminalOutput = isPlainLanguage(lang);
 
   useEffect(() => {
-    if (cachedHtml !== undefined) {
-      setHighlightedCode(cachedHtml);
-      setLoading(false);
-      return;
-    }
+    if (cachedHtml !== undefined) return;
     let mounted = true;
-    setLoading(true);
-
     const job = highlightCodeCancellable(displayCode, lang);
     job.promise.then((html) => {
       if (mounted) {
-        setHighlightedCode(html);
-        setLoading(false);
+        setAsyncResult({ key: requestKey, html });
       }
     });
 
@@ -95,35 +104,56 @@ export const CodeBlock: React.FC<CodeBlockProps> = memo(function CodeBlock({ cod
       mounted = false;
       job.cancel();
     };
-  }, [cachedHtml, displayCode, lang]);
+  }, [cachedHtml, displayCode, lang, requestKey]);
 
-  const handleCopy = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText(displayCode);
-      setCopied(true);
-    } catch (error) {
-      console.error('Failed to copy:', error);
-    }
-  }, [displayCode]);
+  const highlightedCode =
+    cachedHtml ?? (asyncResult?.key === requestKey ? asyncResult.html : null);
+  const loading = highlightedCode === null;
 
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 2000);
-    return () => clearTimeout(timer);
-  }, [copied]);
+  const handleCopy = () => {
+    void copy(displayCode);
+  };
 
   const displayName = LANGUAGE_NAMES[language.toLowerCase()] || language || 'Plain Text';
+  const contentClassName = `code-block-content${wrapLines ? ' is-wrapping' : ''}`;
+
+  const headerActions = (
+    <div className="code-block-actions">
+      <button
+        type="button"
+        className="code-block-copy-btn"
+        onClick={() => setWrapLines((w) => !w)}
+        title={wrapLines ? 'Unwrap lines' : 'Wrap lines'}
+        aria-label={wrapLines ? 'Unwrap lines' : 'Wrap lines'}
+        aria-pressed={wrapLines}
+        data-active={wrapLines || undefined}
+      >
+        <WrapTextIcon size={14} />
+      </button>
+      <button
+        type="button"
+        className="code-block-copy-btn"
+        onClick={handleCopy}
+        title={copied ? 'Copied' : 'Copy'}
+        aria-label={copied ? 'Copied' : 'Copy'}
+      >
+        {copied ? <CheckIcon size={14} color="var(--success)" /> : <CopyIcon size={14} />}
+      </button>
+    </div>
+  );
 
   if (loading) {
     return (
-      <div className={`code-block-wrapper ${className}`} data-highlight-loading="true">
+      <div
+        className={`code-block-wrapper ${className}`}
+        data-highlight-loading="true"
+        data-terminal={isTerminalOutput ? 'true' : undefined}
+      >
         <div className="code-block-header">
           <span className="code-block-language">{displayName}</span>
-          <button className="code-block-copy-btn" onClick={handleCopy}>
-            {copied ? <CheckIcon size={14} color="var(--success)" /> : <CopyIcon size={14} />}
-          </button>
+          {headerActions}
         </div>
-        <div className="code-block-content">
+        <div className={contentClassName}>
           <pre><code>{displayCode}</code></pre>
         </div>
       </div>
@@ -131,15 +161,17 @@ export const CodeBlock: React.FC<CodeBlockProps> = memo(function CodeBlock({ cod
   }
 
   return (
-    <div className={`code-block-wrapper ${className}`} data-highlight-loading="false">
+    <div
+      className={`code-block-wrapper ${className}`}
+      data-highlight-loading="false"
+      data-terminal={isTerminalOutput ? 'true' : undefined}
+    >
       <div className="code-block-header">
         <span className="code-block-language">{displayName}</span>
-        <button className="code-block-copy-btn" onClick={handleCopy}>
-          {copied ? <CheckIcon size={14} color="var(--success)" /> : <CopyIcon size={14} />}
-        </button>
+        {headerActions}
       </div>
-      <div 
-        className="code-block-content"
+      <div
+        className={contentClassName}
         dangerouslySetInnerHTML={{ __html: highlightedCode }}
       />
     </div>

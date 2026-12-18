@@ -1,7 +1,8 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { ModalDialog } from "./ModalDialog";
 
 export interface NewProjectDialogProps {
   open: boolean;
@@ -33,6 +34,7 @@ export const NewProjectDialog = memo(function NewProjectDialog({
   creating = false,
 }: NewProjectDialogProps) {
   const { t } = useTranslation();
+  const titleId = useId();
   const nameRef = useRef<HTMLInputElement>(null);
   const [name, setName] = useState("");
   /** Parent directory chosen by default Documents / Browse. */
@@ -55,6 +57,7 @@ export const NewProjectDialog = memo(function NewProjectDialog({
     setPathOverride(null);
     setError(null);
     let cancelled = false;
+    let focusTimer: ReturnType<typeof setTimeout> | null = null;
     (async () => {
       try {
         const dir = await invoke<string>("get_documents_dir");
@@ -64,10 +67,16 @@ export const NewProjectDialog = memo(function NewProjectDialog({
       } catch {
         if (!cancelled) setParentDir("");
       }
-      setTimeout(() => nameRef.current?.focus(), 50);
+      if (!cancelled) {
+        focusTimer = setTimeout(() => {
+          focusTimer = null;
+          if (!cancelled) nameRef.current?.focus();
+        }, 50);
+      }
     })();
     return () => {
       cancelled = true;
+      if (focusTimer !== null) clearTimeout(focusTimer);
     };
   }, [isOpen]);
 
@@ -115,80 +124,76 @@ export const NewProjectDialog = memo(function NewProjectDialog({
     onCreate(trimmedName, trimmedPath);
   }, [name, path, onCreate, t]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [isOpen, onClose]);
-
   if (!isOpen) return null;
 
   return (
-    <div className="dialog-overlay" onClick={onClose}>
-      <div className="dialog-content new-project-dialog" onClick={(e) => e.stopPropagation()}>
-        <h3 className="dialog-title">{t("sidebar.newProject.title")}</h3>
-        <p className="dialog-message">{t("sidebar.newProject.message")}</p>
+    <ModalDialog
+      open={isOpen}
+      onClose={onClose}
+      variant="dialog"
+      ariaLabelledBy={titleId}
+      className="dialog-content new-project-dialog"
+    >
+      <h3 id={titleId} className="dialog-title">{t("sidebar.newProject.title")}</h3>
+      <p className="dialog-message">{t("sidebar.newProject.message")}</p>
 
-        <label className="new-project-label" htmlFor="new-project-name">
-          {t("sidebar.newProject.nameLabel")}
-        </label>
+      <label className="new-project-label" htmlFor="new-project-name">
+        {t("sidebar.newProject.nameLabel")}
+      </label>
+      <input
+        id="new-project-name"
+        ref={nameRef}
+        className="dialog-input"
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") handleSubmit();
+        }}
+        placeholder={t("sidebar.newProject.namePlaceholder")}
+        disabled={creating}
+      />
+
+      <label className="new-project-label" htmlFor="new-project-path">
+        {t("sidebar.newProject.pathLabel")}
+      </label>
+      <div className="new-project-path-row">
         <input
-          id="new-project-name"
-          ref={nameRef}
+          id="new-project-path"
           className="dialog-input"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
+          value={path}
+          onChange={(e) => {
+            setPathOverride(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (e.key === "Enter") handleSubmit();
           }}
-          placeholder={t("sidebar.newProject.namePlaceholder")}
           disabled={creating}
         />
-
-        <label className="new-project-label" htmlFor="new-project-path">
-          {t("sidebar.newProject.pathLabel")}
-        </label>
-        <div className="new-project-path-row">
-          <input
-            id="new-project-path"
-            className="dialog-input"
-            value={path}
-            onChange={(e) => {
-              setPathOverride(e.target.value);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") handleSubmit();
-            }}
-            disabled={creating}
-          />
-          <button
-            type="button"
-            className="btn-cancel new-project-browse"
-            onClick={handleBrowse}
-            disabled={creating}
-          >
-            {t("sidebar.newProject.browse")}
-          </button>
-        </div>
-
-        {error && <div className="new-project-error">{error}</div>}
-
-        <div className="dialog-actions">
-          <button className="btn-cancel" onClick={onClose} disabled={creating}>
-            {t("sidebar.actions.cancel")}
-          </button>
-          <button
-            className="btn-confirm btn-allow"
-            onClick={handleSubmit}
-            disabled={creating}
-          >
-            {creating ? t("sidebar.newProject.creating") : t("sidebar.newProject.create")}
-          </button>
-        </div>
+        <button
+          type="button"
+          className="btn-cancel new-project-browse"
+          onClick={handleBrowse}
+          disabled={creating}
+        >
+          {t("sidebar.newProject.browse")}
+        </button>
       </div>
-    </div>
+
+      {error && <div className="new-project-error">{error}</div>}
+
+      <div className="dialog-actions">
+        <button type="button" className="btn-cancel" onClick={onClose} disabled={creating}>
+          {t("sidebar.actions.cancel")}
+        </button>
+        <button
+          type="button"
+          className="btn-confirm btn-allow"
+          onClick={handleSubmit}
+          disabled={creating}
+        >
+          {creating ? t("sidebar.newProject.creating") : t("sidebar.newProject.create")}
+        </button>
+      </div>
+    </ModalDialog>
   );
 });

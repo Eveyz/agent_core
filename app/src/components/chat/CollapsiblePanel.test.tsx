@@ -6,6 +6,11 @@ import { COLLAPSE_FALLBACK_MS, CollapsiblePanel } from './CollapsiblePanel';
 import BashWidget from './BashWidget';
 
 vi.mock('./codeHighlighting', () => ({
+  getCachedHighlightedCode: vi.fn().mockReturnValue(undefined),
+  highlightCodeCancellable: vi.fn(() => ({
+    promise: Promise.resolve('<pre><code>echo hi</code></pre>'),
+    cancel: vi.fn(),
+  })),
   highlightCode: vi.fn().mockResolvedValue('<pre><code>echo hi</code></pre>'),
 }));
 

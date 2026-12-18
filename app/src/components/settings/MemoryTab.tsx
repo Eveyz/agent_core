@@ -1,9 +1,12 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { useSelector, useDispatch } from 'react-redux';
+import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useSelector } from 'react-redux';
 import { invoke } from '@tauri-apps/api/core';
-import { RootState, AppDispatch } from '../../store';
+import { RootState } from '../../store';
+import { useAppDispatch } from '../../hooks/useAppDispatch';
 import { saveConfig, type MemoryConfig } from '../../features/settings/settingsSlice';
 import { parseMarkdown } from '../chat/MarkdownContent';
+import { useConfirmDialog } from '../ui/DialogManager';
+import { ModelPickerPopover } from '../ui/ModelPickerPopover';
 import DatabaseIcon from 'lucide-react/dist/esm/icons/database.mjs';
 import BrainIcon from 'lucide-react/dist/esm/icons/brain.mjs';
 import LayersIcon from 'lucide-react/dist/esm/icons/layers.mjs';
@@ -11,10 +14,7 @@ import TypeIcon from 'lucide-react/dist/esm/icons/type.mjs';
 import MergeIcon from 'lucide-react/dist/esm/icons/merge.mjs';
 import ZapIcon from 'lucide-react/dist/esm/icons/zap.mjs';
 import CheckIcon from 'lucide-react/dist/esm/icons/check.mjs';
-import ChevronDownIcon from 'lucide-react/dist/esm/icons/chevron-down.mjs';
 import SearchIcon from 'lucide-react/dist/esm/icons/search.mjs';
-import StarIcon from 'lucide-react/dist/esm/icons/star.mjs';
-import ServerIcon from 'lucide-react/dist/esm/icons/server.mjs';
 import FileTextIcon from 'lucide-react/dist/esm/icons/file-text.mjs';
 import RefreshIcon from 'lucide-react/dist/esm/icons/refresh-cw.mjs';
 import PlayIcon from 'lucide-react/dist/esm/icons/play.mjs';
@@ -100,7 +100,8 @@ function resolveProactiveRecall(memory: MemoryConfig): boolean {
 
 export default function MemoryTab() {
   const config = useSelector((state: RootState) => state.settings.config);
-  const dispatch = useDispatch<AppDispatch>();
+  const dispatch = useAppDispatch();
+  const { confirm, dialogElement } = useConfirmDialog();
 
   const [agverseContent, setAgverseContent] = useState<string>('');
   const [loadingMd, setLoadingMd] = useState(true);
@@ -157,11 +158,29 @@ export default function MemoryTab() {
     await Promise.all([loadReflectionStatus(), loadHistoryData(), loadAgverseMd()]);
   }, [loadReflectionStatus, loadHistoryData, loadAgverseMd]);
 
+  const memoryMode = (config?.memory?.mode ?? 'standard').toLowerCase();
+  const shouldPollReflection = Boolean(
+    config?.memory && memoryMode !== 'stateless' && resolveReflectionEnabled(config.memory),
+  );
+
   useEffect(() => {
     refreshAll();
-    const timer = window.setInterval(loadReflectionStatus, 10_000);
+  }, [refreshAll]);
+
+  useEffect(() => {
+    if (!shouldPollReflection) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadReflectionStatus();
+      }
+    }, 10_000);
     return () => window.clearInterval(timer);
-  }, [refreshAll, loadReflectionStatus]);
+  }, [shouldPollReflection, loadReflectionStatus]);
+
+  const parsedAgverseHtml = useMemo(
+    () => (agverseContent ? parseMarkdown(agverseContent) : null),
+    [agverseContent],
+  );
 
   const validModelKeys = useMemo(() => {
     const set = new Set<string>();
@@ -326,11 +345,13 @@ export default function MemoryTab() {
 
   const handleSkipBacklog = async () => {
     const pending = reflectionStatus?.pending_messages ?? 0;
-    if (
-      !window.confirm(
-        `Skip ${pending} pending message(s) in the reflection backlog? Existing durable facts and chat history are kept; only the reflection cursor advances to now.`
-      )
-    ) {
+    const ok = await confirm({
+      title: 'Skip reflection backlog',
+      message: `Skip ${pending} pending message(s) in the reflection backlog? Existing durable facts and chat history are kept; only the reflection cursor advances to now.`,
+      confirmLabel: 'Skip Backlog',
+      danger: true,
+    });
+    if (!ok) {
       return;
     }
     try {
@@ -392,7 +413,12 @@ export default function MemoryTab() {
   };
 
   const handleRestorePreviousAgverseMd = async () => {
-    if (!window.confirm('Restore the previous agverse.md backup before the last AI Reorganize?')) {
+    const ok = await confirm({
+      title: 'Restore previous backup',
+      message: 'Restore the previous agverse.md backup before the last AI Reorganize?',
+      confirmLabel: 'Restore',
+    });
+    if (!ok) {
       return;
     }
     setAgverseNotice(null);
@@ -427,7 +453,7 @@ export default function MemoryTab() {
               padding: '12px',
               borderRadius: '8px',
               border: `2px solid ${!isStateless ? 'var(--accent)' : 'var(--border-color)'}`,
-              background: !isStateless ? 'var(--accent-bg, rgba(99, 102, 241, 0.1))' : 'var(--bg-tertiary)',
+              background: !isStateless ? 'var(--accent-subtle)' : 'var(--bg-elevated, var(--bg-secondary))',
               cursor: saving ? 'wait' : 'pointer',
               display: 'flex',
               flexDirection: 'column',
@@ -453,7 +479,7 @@ export default function MemoryTab() {
               padding: '12px',
               borderRadius: '8px',
               border: `2px solid ${isStateless ? 'var(--accent)' : 'var(--border-color)'}`,
-              background: isStateless ? 'var(--accent-bg, rgba(99, 102, 241, 0.1))' : 'var(--bg-tertiary)',
+              background: isStateless ? 'var(--accent-subtle)' : 'var(--bg-elevated, var(--bg-secondary))',
               cursor: saving ? 'wait' : 'pointer',
               display: 'flex',
               flexDirection: 'column',
@@ -541,11 +567,31 @@ export default function MemoryTab() {
 
             {reflectionEnabled && (
               <div style={{ marginTop: '12px' }}>
-                <ReflectionModelSelector
+                <div
+                  style={{
+                    fontSize: '11px',
+                    fontWeight: 600,
+                    color: 'var(--text-secondary)',
+                    marginBottom: '6px',
+                  }}
+                >
+                  Reflection Model
+                </div>
+                <ModelPickerPopover
                   config={config}
-                  currentModel={configuredReflectionModel}
-                  isModelMissing={isModelMissing}
+                  value={configuredReflectionModel}
+                  isMissing={isModelMissing}
                   onChange={handleReflectionModelChange}
+                  defaultOptionLabel={`Follow Default Model (${
+                    config.default_model
+                      ? config.default_model.includes('/')
+                        ? config.default_model.slice(config.default_model.indexOf('/') + 1)
+                        : config.default_model
+                      : 'Default'
+                  })`}
+                  fullWidth
+                  placement="down"
+                  ariaLabel="Reflection Model"
                 />
               </div>
             )}
@@ -640,7 +686,7 @@ export default function MemoryTab() {
                     style={{
                       padding: '10px',
                       borderRadius: '6px',
-                      background: 'var(--bg-tertiary)',
+                      background: 'var(--bg-elevated, var(--bg-secondary))',
                       border: '1px solid var(--border-color)',
                       fontSize: '12px',
                     }}
@@ -813,7 +859,7 @@ export default function MemoryTab() {
                       style={{
                         padding: '9px 10px',
                         borderRadius: '6px',
-                        background: 'var(--bg-tertiary)',
+                        background: 'var(--bg-elevated, var(--bg-secondary))',
                         border: '1px solid var(--border-color)',
                         opacity: entry.undone ? 0.55 : 1,
                         fontSize: '12px',
@@ -894,7 +940,7 @@ export default function MemoryTab() {
                     style={{
                       padding: '8px 10px',
                       borderRadius: '6px',
-                      background: 'var(--bg-tertiary)',
+                      background: 'var(--bg-elevated, var(--bg-secondary))',
                       border: `1px solid ${fact.pinned ? 'var(--accent)' : 'var(--border-color)'}`,
                       display: 'flex',
                       alignItems: 'flex-start',
@@ -974,7 +1020,13 @@ export default function MemoryTab() {
                     </button>
                     <button
                       onClick={async () => {
-                        if (!window.confirm('Clear legacy Pending Notes from agverse.md?')) return;
+                        const ok = await confirm({
+                          title: 'Clear legacy Pending Notes',
+                          message: 'Clear legacy Pending Notes from agverse.md?',
+                          confirmLabel: 'Clear',
+                          danger: true,
+                        });
+                        if (!ok) return;
                         try {
                           await invoke<number>('clear_agverse_pending_notes');
                           await loadAgverseMd();
@@ -1054,11 +1106,11 @@ export default function MemoryTab() {
               <div className="settings-empty" style={{ padding: '20px 0', fontSize: '13px' }}>
                 Loading...
               </div>
-            ) : agverseContent ? (
+            ) : parsedAgverseHtml ? (
               <div
                 className="agverse-md-view assistant-msg"
                 style={{ fontSize: '12px', lineHeight: '1.5', padding: '8px 0' }}
-                dangerouslySetInnerHTML={parseMarkdown(agverseContent)}
+                dangerouslySetInnerHTML={parsedAgverseHtml}
               />
             ) : (
               <div className="settings-empty" style={{ padding: '20px 0', fontSize: '13px' }}>
@@ -1068,6 +1120,7 @@ export default function MemoryTab() {
           </div>
         </>
       )}
+      {dialogElement}
     </div>
   );
 }
@@ -1087,174 +1140,9 @@ const miniBtnStyle: React.CSSProperties = {
 
 function ReflectionMetric({ label, value }: { label: string; value: number }) {
   return (
-    <div style={{ padding: '8px', borderRadius: '6px', background: 'var(--bg-tertiary)', border: '1px solid var(--border-color)' }}>
+    <div style={{ padding: '8px', borderRadius: '6px', background: 'var(--bg-elevated, var(--bg-secondary))', border: '1px solid var(--border-color)' }}>
       <div style={{ fontSize: '16px', fontWeight: 600 }}>{value}</div>
       <div style={{ fontSize: '10px', color: 'var(--text-secondary)', marginTop: '2px' }}>{label}</div>
-    </div>
-  );
-}
-
-// ── Reflection Model Dropdown ────────────────────────────────────────
-
-function ReflectionModelSelector({
-  config,
-  currentModel,
-  isModelMissing,
-  onChange,
-}: {
-  config: NonNullable<ReturnType<typeof useSelector<RootState, any>>>;
-  currentModel: string;
-  isModelMissing: boolean;
-  onChange: (key: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState('');
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
-        setOpen(false);
-        setSearch('');
-      }
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [open]);
-
-  useEffect(() => {
-    if (open && searchInputRef.current) {
-      searchInputRef.current.focus();
-    }
-  }, [open]);
-
-  const groupedModels = useMemo(() => {
-    const map = new Map<string, { key: string; displayName: string }[]>();
-    if (!config) return map;
-    Object.entries(config.providers).forEach(([providerKey, provider]: [string, any]) => {
-      const items: { key: string; displayName: string }[] = [];
-      Object.entries(provider.models ?? {}).forEach(([modelKey]: [string, any]) => {
-        items.push({
-          key: `${providerKey}/${modelKey}`,
-          displayName: modelKey,
-        });
-      });
-      if (items.length > 0) {
-        map.set(provider.name || providerKey, items);
-      }
-    });
-    return map;
-  }, [config]);
-
-  const filteredGroups = useMemo(() => {
-    if (!search.trim()) return groupedModels;
-    const q = search.toLowerCase();
-    const result = new Map<string, { key: string; displayName: string }[]>();
-    groupedModels.forEach((models, provider) => {
-      const matched = models.filter(
-        (m) => m.displayName.toLowerCase().includes(q) || m.key.toLowerCase().includes(q)
-      );
-      if (matched.length > 0) result.set(provider, matched);
-    });
-    return result;
-  }, [groupedModels, search]);
-
-  const handleSelect = useCallback(
-    (key: string) => {
-      setOpen(false);
-      setSearch('');
-      onChange(key);
-    },
-    [onChange]
-  );
-
-  const defaultDisplay = config.default_model
-    ? config.default_model.includes('/')
-      ? config.default_model.slice(config.default_model.indexOf('/') + 1)
-      : config.default_model
-    : 'Default';
-
-  return (
-    <div>
-      <div style={{ fontSize: '11px', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: '6px' }}>
-        Reflection Model
-      </div>
-      <div ref={dropdownRef} className="model-selector-wrapper" style={{ position: 'relative' }}>
-        <button
-          className="model-selector"
-          onClick={() => setOpen(!open)}
-          style={{
-            width: '100%',
-            justifyContent: 'space-between',
-            padding: '6px 10px',
-            borderColor: isModelMissing ? 'var(--danger, #ef4444)' : undefined,
-          }}
-        >
-          <span className="model-selector-text">
-            {!currentModel ? (
-              <span className="model-selector-name">Follow Default Model ({defaultDisplay})</span>
-            ) : isModelMissing ? (
-              <span style={{ color: 'var(--danger, #ef4444)' }}>Missing: {currentModel}</span>
-            ) : (
-              <span className="model-selector-name">{currentModel}</span>
-            )}
-          </span>
-          <ChevronDownIcon size={12} className={`model-selector-chevron ${open ? 'open' : ''}`} />
-        </button>
-
-        {open && (
-          <div
-            className="model-dropdown"
-            style={{ position: 'absolute', bottom: 'auto', top: 'calc(100% + 6px)', width: '100%', zIndex: 101 }}
-          >
-            <div className="model-dropdown-search">
-              <SearchIcon size={14} />
-              <input
-                ref={searchInputRef}
-                className="model-dropdown-search-input"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search models..."
-              />
-            </div>
-
-            <div className="model-dropdown-list">
-              <button
-                className={`model-dropdown-item ${!currentModel ? 'selected' : ''}`}
-                onClick={() => handleSelect('')}
-              >
-                <span className="model-dropdown-item-key">
-                  Follow Default Model ({defaultDisplay})
-                </span>
-                {!currentModel && <StarIcon size={12} className="model-dropdown-item-star" />}
-              </button>
-
-              {Array.from(filteredGroups.entries()).map(([provider, models]) => (
-                <div key={provider} className="model-dropdown-group">
-                  <div className="model-dropdown-group-header">
-                    <ServerIcon size={12} />
-                    <span>{provider}</span>
-                  </div>
-                  {models.map((model) => (
-                    <button
-                      key={model.key}
-                      className={`model-dropdown-item ${model.key === currentModel ? 'selected' : ''}`}
-                      onClick={() => handleSelect(model.key)}
-                    >
-                      <span className="model-dropdown-item-key">{model.displayName}</span>
-                      {model.key === currentModel && (
-                        <StarIcon size={12} className="model-dropdown-item-star" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
     </div>
   );
 }

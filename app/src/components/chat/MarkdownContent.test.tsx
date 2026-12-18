@@ -207,4 +207,22 @@ describe('MarkdownContent streaming rendering', () => {
     const children = container.querySelector('.assistant-msg')?.children;
     expect(children?.[1]?.classList.contains('md-block-reveal')).toBe(true);
   });
+
+  it('marks plaintext/terminal fenced blocks with data-terminal and toggles line wrapping', () => {
+    render('```\n=== A* (Manhattan h) ===\n... .#. #*\n### .#.##.*\n```', false);
+    const wrapper = container.querySelector('.code-block-wrapper');
+    expect(wrapper?.getAttribute('data-terminal')).toBe('true');
+    expect(wrapper?.querySelector('.code-block-language')?.textContent).toBe('Plain Text');
+
+    const contentEl = wrapper?.querySelector('.code-block-content');
+    expect(contentEl?.classList.contains('is-wrapping')).toBe(false);
+
+    const wrapBtn = wrapper?.querySelector<HTMLButtonElement>('button[aria-label="Wrap lines"]');
+    expect(wrapBtn).not.toBeNull();
+    act(() => {
+      wrapBtn!.click();
+    });
+    expect(contentEl?.classList.contains('is-wrapping')).toBe(true);
+    expect(wrapBtn!.getAttribute('aria-pressed')).toBe('true');
+  });
 });

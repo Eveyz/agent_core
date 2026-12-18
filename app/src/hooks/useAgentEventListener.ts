@@ -139,7 +139,7 @@ export function routeAgentEventFrame(
       if (sessionId && hasText !== hasThinking) {
         const kind: LiveStreamKind = hasThinking ? 'thinking' : 'assistant';
         const chunk = (hasThinking ? delta!.Thinking! : delta!.Text!) as string;
-        const thinkKey = ev.subagent_id ? ev.message_id : ev.message_id;
+        const thinkKey = ev.message_id;
         // Any `<` in assistant Text may open/close inline `<think>` tags — route to Redux state machine.
         const safeTextChunk =
           kind === 'thinking' ||
@@ -222,8 +222,8 @@ export function routeAgentEventFrame(
 }
 
 /**
- * Subscribe to the backend `agent-event-batch`, `agent-event`, and `btw-event`
- * streams and route updates coalesced to at most one frame pass per rAF.
+ * Subscribe to the backend `agent-event-batch` and `btw-event` streams
+ * and route updates coalesced to at most one frame pass per rAF.
  */
 export function useAgentEventListener(): void {
   const dispatch = useAppDispatch();
@@ -231,7 +231,6 @@ export function useAgentEventListener(): void {
 
   useEffect(() => {
     let isMounted = true;
-    let unlistenSingle: (() => void) | undefined;
     let unlistenBatch: (() => void) | undefined;
     let btwUnlisten: (() => void) | undefined;
     let buffer: Array<string | Record<string, unknown>> = [];
@@ -281,17 +280,6 @@ export function useAgentEventListener(): void {
         unlistenBatch = batchFn;
       }
 
-      const fn = await listen<unknown>('agent-event', (event) => {
-        if (!isMounted) return;
-        buffer.push(event.payload as string | Record<string, unknown>);
-        scheduleFlush();
-      });
-      if (!isMounted) {
-        fn();
-      } else {
-        unlistenSingle = fn;
-      }
-
       const btwFn = await listen<{ btw_id: string; event_type: string; text: string; session_id?: string }>('btw-event', (event) => {
         if (!isMounted) return;
         const e = event.payload;
@@ -307,9 +295,17 @@ export function useAgentEventListener(): void {
           }
           scheduleFlush();
         } else if (e.event_type === 'done') {
+          if (rafId !== null) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+          }
           flush();
           dispatch(btwDone({ sessionId, id: e.btw_id }));
         } else if (e.event_type === 'error') {
+          if (rafId !== null) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+          }
           flush();
           dispatch(btwError({ sessionId, id: e.btw_id, text: e.text }));
         }
@@ -338,7 +334,6 @@ export function useAgentEventListener(): void {
         btwDeltaBuffer.clear();
       }
       if (unlistenBatch) unlistenBatch();
-      if (unlistenSingle) unlistenSingle();
       if (btwUnlisten) btwUnlisten();
     };
   }, [dispatch, store]);

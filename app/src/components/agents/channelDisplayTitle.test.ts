@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { channelDisplayTitle } from "./channelDisplayTitle";
+import { channelDisplayTitle } from "./channelHelpers";
 
 const agents = new Map([["coder", { name: "Coder" }]]);
 

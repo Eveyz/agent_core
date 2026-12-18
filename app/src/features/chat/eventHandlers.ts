@@ -467,20 +467,6 @@ export function handleCacheInfo(
   }
 }
 
-export function handleCacheSummary(
-  state: ChatState,
-  runId: string,
-  metrics: { total_turns: number; total_hit_tokens: number; total_miss_tokens: number; turns_with_hits: number; cumulative_hit_rate: number }
-): void {
-  state.cacheMetricsByRun[runId] = {
-    total_turns: metrics.total_turns,
-    total_hit_tokens: metrics.total_hit_tokens,
-    total_miss_tokens: metrics.total_miss_tokens,
-    turns_with_hits: metrics.turns_with_hits,
-    cumulative_hit_rate: metrics.cumulative_hit_rate,
-  };
-}
-
 export function handleGenerationMetrics(
   state: ChatState,
   sessionId: string,
@@ -957,9 +943,6 @@ function cleanupCompletedRunKeys(state: ChatState, sessionId: string, finishedRu
   // events still drop cleanly, and reclaim `lastSeqByRun` for all superseded runs.
   delete state.resyncingByRun[finishedRunId];
   delete state.pendingGapByRun[finishedRunId];
-  delete state.appliedEventIdsByRun[finishedRunId];
-  if (state._appliedEventCountByRun) delete state._appliedEventCountByRun[finishedRunId];
-  delete state.pendingEventsByRun[finishedRunId];
 
   // Keep only the latest runId mapped for this session (`lastRunId[sessionId]`)
   // and reclaim older runIds so long active sessions stay O(1) in Redux.
@@ -967,7 +950,6 @@ function cleanupCompletedRunKeys(state: ChatState, sessionId: string, finishedRu
   for (const [rid, mappedSid] of Object.entries(state.runIdToSessionId ?? {})) {
     if (mappedSid !== sessionId || rid === keepRunId || rid === state.runId?.[sessionId]) continue;
     delete state.runIdToSessionId[rid];
-    delete state.cacheMetricsByRun[rid];
     delete state.lastSeqByRun[rid];
   }
 }
@@ -1030,6 +1012,10 @@ function processOneEvent(
   (state.activePlanId ??= {})[sessionId] ??= null;
   (state.activePlanTitle ??= {})[sessionId] ??= null;
   (state.steerQueue ??= {})[sessionId] ??= [];
+  (state.queuedMessages ??= {})[sessionId] ??= [];
+  (state.editingQueuedMessageId ??= {})[sessionId] ??= null;
+  (state.completedRunNonce ??= {})[sessionId] ??= 0;
+  (state.terminalRunNonce ??= {})[sessionId] ??= 0;
   (state.processing ??= {})[sessionId] ??= false;
   (state.runId ??= {})[sessionId] ??= null;
   (state.lastRunId ??= {})[sessionId] ??= ev.run_id;
@@ -1094,6 +1080,10 @@ function processOneEvent(
     state.processing[sessionId] = false;
     state.runId[sessionId] = null;
     handleAgentEnd(state, sessionId);
+    if (ev.event === 'run_completed') {
+      state.completedRunNonce![sessionId] = (state.completedRunNonce![sessionId] ?? 0) + 1;
+    }
+    state.terminalRunNonce![sessionId] = (state.terminalRunNonce![sessionId] ?? 0) + 1;
     clearRunBookkeeping(ev.run_id);
     liveStreamStore.clearRunTracking(ev.run_id);
     cleanupCompletedRunKeys(state, sessionId, ev.run_id);
@@ -1101,6 +1091,7 @@ function processOneEvent(
     state.processing[sessionId] = false;
     state.runId[sessionId] = null;
     handleError(state, sessionId, ev.error ?? 'run failed');
+    state.terminalRunNonce![sessionId] = (state.terminalRunNonce![sessionId] ?? 0) + 1;
     clearSessionThinkBuffers(sessionId);
     clearRunBookkeeping(ev.run_id);
     liveStreamStore.clearRunTracking(ev.run_id);
@@ -1122,13 +1113,6 @@ function processOneEvent(
       handleCacheInfo(state, sessionId, ev.status, ev.hit_rate);
       break;
     case 'cache_summary':
-      handleCacheSummary(state, ev.run_id, {
-        total_turns: ev.total_turns ?? 0,
-        total_hit_tokens: ev.total_hit_tokens ?? 0,
-        total_miss_tokens: ev.total_miss_tokens ?? 0,
-        turns_with_hits: ev.turns_with_hits ?? 0,
-        cumulative_hit_rate: ev.cumulative_hit_rate ?? 0,
-      });
       break;
     case 'generation_metrics':
       handleGenerationMetrics(

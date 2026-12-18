@@ -76,7 +76,6 @@ describe('LazyEntry measured placeholders', () => {
           entryId="old-entry"
           defaultModel="mock"
           handleRetry={vi.fn()}
-          isProcessing={false}
           scrollRef={{ current: container }}
           forceVisible={forceVisible}
           onReady={onReady}

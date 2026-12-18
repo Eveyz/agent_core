@@ -7,6 +7,7 @@ import LoaderIcon from 'lucide-react/dist/esm/icons/loader-2.mjs';
 import PauseCircleIcon from 'lucide-react/dist/esm/icons/pause-circle.mjs';
 import ShieldAlertIcon from 'lucide-react/dist/esm/icons/shield-alert.mjs';
 import { useAppSelector } from '../../hooks/useAppDispatch';
+import { useWorkflowNodeStream } from '../../features/workflow/workflowStreamStore';
 import type { DraftStep } from '../../features/workflow/types';
 
 interface ProjectOption {
@@ -39,9 +40,8 @@ interface TestRunSandboxProps {
 }
 
 /**
- * Isolated leaf subscriber for 60fps LLM streaming chunks.
- * Only this tiny log container re-renders on token arrivals, and ONLY when
- * the Test & Run tab is active.
+ * Isolated leaf subscriber for 30-60fps LLM streaming chunks via external
+ * `workflowStreamStore` (`useSyncExternalStore`) — zero Redux churn.
  */
 const FocusedNodeStream = memo(function FocusedNodeStream({
   nodeKey,
@@ -50,10 +50,8 @@ const FocusedNodeStream = memo(function FocusedNodeStream({
   nodeKey: string;
   isActive: boolean;
 }) {
-  const stream = useAppSelector((s) =>
-    isActive ? s.workflow.nodeStreams[nodeKey] : undefined,
-  );
-  if (!stream || stream.length === 0) return null;
+  const stream = useWorkflowNodeStream(nodeKey, isActive);
+  if (stream.length === 0) return null;
 
   return (
     <div className="wf-stream-log">
@@ -159,6 +157,15 @@ export const TestRunSandbox = memo(function TestRunSandbox({
   const finalOutputText = useMemo(
     () => (runSnapshot ? unwrapOutputForDisplay(runSnapshot.output) : ''),
     [runSnapshot],
+  );
+  const focusedOutputText = useMemo(
+    () => (focusedNode?.output != null ? unwrapOutputForDisplay(focusedNode.output) : ''),
+    [focusedNode?.output],
+  );
+  const [stateOpen, setStateOpen] = useState(false);
+  const serializedRunState = useMemo(
+    () => (stateOpen && runSnapshot?.state ? JSON.stringify(runSnapshot.state, null, 2) : ''),
+    [stateOpen, runSnapshot?.state],
   );
 
   return (
@@ -406,7 +413,7 @@ export const TestRunSandbox = memo(function TestRunSandbox({
                 <div className="wf-field">
                   <span className="wf-label">Step Output</span>
                   <pre className="wf-output-pre">
-                    {unwrapOutputForDisplay(focusedNode.output)}
+                    {focusedOutputText}
                   </pre>
                 </div>
               )}
@@ -442,15 +449,18 @@ export const TestRunSandbox = memo(function TestRunSandbox({
 
           {/* Shared Session State Blackboard */}
           {Object.keys(runSnapshot.state ?? {}).length > 0 && (
-            <details className="wf-details">
+            <details
+              className="wf-details"
+              onToggle={(e) => setStateOpen(e.currentTarget.open)}
+            >
               <summary>
                 Shared Session State ({Object.keys(runSnapshot.state).length} keys)
               </summary>
-              <div className="wf-details-body">
-                <pre className="wf-output-pre">
-                  {JSON.stringify(runSnapshot.state, null, 2)}
-                </pre>
-              </div>
+              {stateOpen && (
+                <div className="wf-details-body">
+                  <pre className="wf-output-pre">{serializedRunState}</pre>
+                </div>
+              )}
             </details>
           )}
         </>

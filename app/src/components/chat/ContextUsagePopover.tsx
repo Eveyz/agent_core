@@ -3,6 +3,7 @@ import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { invoke } from '@tauri-apps/api/core';
 import { RootState } from '../../store';
+import { useDropdownMenu } from '../../hooks/useDropdownMenu';
 import { formatContextLabel, effectiveContextTokens } from '../../utils/modelCapabilities';
 import '../../styles/context-usage.css';
 
@@ -78,18 +79,9 @@ export const ContextUsagePopover = memo(function ContextUsagePopover() {
     const sid = state.project.activeSessionId;
     return sid ? !!state.chat.processing[sid] : false;
   });
-  const defaultModel = useSelector(
-    (state: RootState) => state.settings.config?.default_model
-  );
-  const config = useSelector((state: RootState) => state.settings.config);
-
-  const [open, setOpen] = useState(false);
-  const [snapshot, setSnapshot] = useState<ContextUsageSnapshot | null>(null);
-  const [loading, setLoading] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const usageRequestIdRef = useRef(0);
-
-  const resolvedMax = (() => {
+  const resolvedMax = useSelector((state: RootState) => {
+    const config = state.settings.config;
+    const defaultModel = config?.default_model;
     if (!config || !defaultModel) return 128_000;
     const slash = defaultModel.indexOf('/');
     if (slash < 0) return 128_000;
@@ -99,13 +91,28 @@ export const ContextUsagePopover = memo(function ContextUsagePopover() {
     return effectiveContextTokens(
       entry.model_id,
       entry.max_context_tokens,
-      provider.max_context_tokens
+      provider.max_context_tokens,
     );
-  })();
+  });
 
-  const fetchUsage = useCallback(async () => {
+  const { open, setOpen, toggle, wrapRef, triggerRef } = useDropdownMenu({
+    closeOnFocusOut: false,
+  });
+  const openRef = useRef(false);
+  openRef.current = open;
+  const [snapshot, setSnapshot] = useState<ContextUsageSnapshot | null>(null);
+  const [loading, setLoading] = useState(false);
+  const usageRequestIdRef = useRef(0);
+  const lastFetchedAtRef = useRef(0);
+
+  const fetchUsage = useCallback(async (force = false) => {
+    const now = Date.now();
+    // Coalesce back-to-back turn-end signals (revision bump + isProcessing=false).
+    if (!force && now - lastFetchedAtRef.current < 150) return;
+    lastFetchedAtRef.current = now;
     const requestId = ++usageRequestIdRef.current;
-    setLoading(true);
+    const trackLoading = openRef.current;
+    if (trackLoading) setLoading(true);
     try {
       const snap = await invoke<ContextUsageSnapshot>('get_context_usage', {
         sessionId: activeSessionId ?? null,
@@ -120,7 +127,7 @@ export const ContextUsagePopover = memo(function ContextUsagePopover() {
         setSnapshot(emptySnapshot(resolvedMax));
       }
     } finally {
-      if (requestId === usageRequestIdRef.current) {
+      if (requestId === usageRequestIdRef.current && trackLoading) {
         setLoading(false);
       }
     }
@@ -134,50 +141,37 @@ export const ContextUsagePopover = memo(function ContextUsagePopover() {
     const revisionChanged = prevRevisionRef.current !== contextUsageRevision;
     prevRevisionRef.current = contextUsageRevision;
     if (revisionChanged) {
-      void fetchUsage();
+      void fetchUsage(false);
       return;
     }
     const timer = window.setTimeout(() => {
-      void fetchUsage();
+      void fetchUsage(true);
     }, 150);
     return () => window.clearTimeout(timer);
   }, [fetchUsage, contextUsageRevision]);
 
-  // Track prior processing so we can force a final refresh when a run ends
-  // (interval alone can miss the post-completion snapshot by up to ~4s, and
-  // relying only on runId→null is easy to miss if that signal is delayed).
+  // Track prior processing so we can force a final refresh when a run ends.
   const wasProcessingRef = useRef(false);
   useEffect(() => {
     if (isProcessing) {
       wasProcessingRef.current = true;
       const id = setInterval(() => {
         if (document.visibilityState === 'visible') {
-          void fetchUsage();
+          void fetchUsage(false);
         }
       }, 4000);
       return () => clearInterval(id);
     }
     if (wasProcessingRef.current) {
       wasProcessingRef.current = false;
-      void fetchUsage();
+      void fetchUsage(false);
     }
   }, [isProcessing, fetchUsage]);
 
   useEffect(() => {
     if (!open) return;
-    void fetchUsage();
+    void fetchUsage(true);
   }, [open, fetchUsage]);
-
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
-  }, [open]);
 
   const segmentLabel = (key: string, fallback: string) =>
     t(`chat.contextUsage.segments.${key}`, { defaultValue: fallback });
@@ -200,9 +194,11 @@ export const ContextUsagePopover = memo(function ContextUsagePopover() {
   return (
     <div className="context-usage-wrap" ref={wrapRef}>
       <button
+        ref={triggerRef}
         type="button"
         className="context-usage-ring-btn"
-        onClick={() => setOpen((v) => !v)}
+        onClick={toggle}
+        aria-expanded={open}
         title={title}
         aria-label={t('chat.contextUsage.ariaLabel', { pct })}
       >

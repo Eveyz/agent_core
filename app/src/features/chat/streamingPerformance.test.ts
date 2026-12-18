@@ -284,9 +284,6 @@ describe('streaming performance & isolation pipeline', () => {
       );
     }
     const elapsedMs = performance.now() - started;
-
-    // Redux `appliedEventIdsByRun` stays completely empty (zero Immer 4096-key cloning!).
-    expect(Object.keys(store.getState().chat.appliedEventIdsByRun)).toHaveLength(0);
     expect(elapsedMs).toBeLessThan(250);
   });
 

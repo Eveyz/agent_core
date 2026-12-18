@@ -2,15 +2,17 @@ import { useCallback, useEffect, useMemo, useRef, useState, memo } from 'react';
 import ChevronRightIcon from 'lucide-react/dist/esm/icons/chevron-right.mjs';
 import ChevronLeftIcon from 'lucide-react/dist/esm/icons/chevron-left.mjs';
 import { invoke } from '@tauri-apps/api/core';
+import { openExternalUrl } from '../../utils/openExternalUrl';
 import {
   featuredWebSources,
   formatRelativePublishedAt,
   type WebSource,
 } from './webSources';
 
-/** Bounded LRU in-memory cache so scrolling / re-renders don't re-fetch og:image. */
+/** Bounded LRU in-memory cache + in-flight dedup so scrolling & prefetch never fire duplicate IPCs. */
 const MAX_PREVIEW_IMAGE_CACHE = 200;
 const previewImageCache = new Map<string, string | null>();
+const inFlightPreviewImages = new Map<string, Promise<string | null>>();
 
 function setPreviewImageCache(pageUrl: string, value: string | null): void {
   if (previewImageCache.has(pageUrl)) {
@@ -22,30 +24,26 @@ function setPreviewImageCache(pageUrl: string, value: string | null): void {
   previewImageCache.set(pageUrl, value);
 }
 
-async function openExternalUrl(url: string) {
-  try {
-    const { openUrl } = await import('@tauri-apps/plugin-opener');
-    await openUrl(url);
-  } catch {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
-}
-
-async function resolvePreviewImage(pageUrl: string): Promise<string | null> {
+function resolvePreviewImage(pageUrl: string): Promise<string | null> {
   if (previewImageCache.has(pageUrl)) {
     const hit = previewImageCache.get(pageUrl) ?? null;
     previewImageCache.delete(pageUrl);
     previewImageCache.set(pageUrl, hit);
-    return hit;
+    return Promise.resolve(hit);
   }
-  try {
-    const image = await invoke<string | null>('resolve_page_image', { url: pageUrl });
-    setPreviewImageCache(pageUrl, image);
-    return image;
-  } catch {
-    // Do not permanently poison cache on transient IPC / network failure.
-    return null;
-  }
+  const existing = inFlightPreviewImages.get(pageUrl);
+  if (existing) return existing;
+  const req = invoke<string | null>('resolve_page_image', { url: pageUrl })
+    .then((image) => {
+      setPreviewImageCache(pageUrl, image);
+      return image;
+    })
+    .catch(() => null)
+    .finally(() => {
+      inFlightPreviewImages.delete(pageUrl);
+    });
+  inFlightPreviewImages.set(pageUrl, req);
+  return req;
 }
 
 function SourceCard({ source }: { source: WebSource }) {

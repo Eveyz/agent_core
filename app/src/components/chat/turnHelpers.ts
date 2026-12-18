@@ -284,41 +284,42 @@ export function progressiveToolVerbKey(name: string): ProgressiveVerbKey {
   }
 }
 
-/** @deprecated Prefer progressiveToolVerbKey + i18n. English fallback for non-i18n call sites. */
-export function progressiveToolVerb(name: string): string {
-  switch (progressiveToolVerbKey(name)) {
-    case 'editing':
-      return 'Editing';
-    case 'writing':
-      return 'Writing';
-    case 'reading':
-      return 'Reading';
-    case 'running':
-      return 'Running';
-    case 'searching':
-      return 'Searching';
-    case 'exploring':
-      return 'Exploring';
-    case 'fetching':
-      return 'Fetching';
-    case 'updating':
-      return 'Updating';
-    case 'calling':
-      return 'Calling';
-  }
-}
+const hintArgsObjCache = new WeakMap<object, Map<string, Record<string, unknown>>>();
+const hintArgsEmptyCache = new Map<string, Record<string, unknown>>();
 
-/** Normalize preparing-phase path hints into the args shape widgets expect. */
+/** Normalize preparing-phase path hints into the args shape widgets expect.
+ *  Preserves referential stability so `memo(EditFileWidget)` / `memo(ReadFileWidget)` hold. */
 export function argsWithHintPath(
   args: unknown,
   hintPath: string | undefined,
   pathKey: 'path' | 'file_path' = 'path'
 ): unknown {
   if (!hintPath) return args;
-  const obj = args && typeof args === 'object' ? { ...(args as Record<string, unknown>) } : {};
-  const existing = obj.path || obj.file_path || obj.TargetFile;
-  if (!existing) obj[pathKey] = hintPath;
-  return obj;
+  if (args && typeof args === 'object') {
+    const rec = args as Record<string, unknown>;
+    if (rec.path || rec.file_path || rec.TargetFile) {
+      return args;
+    }
+    const cacheKey = `${pathKey}:${hintPath}`;
+    let byHint = hintArgsObjCache.get(rec);
+    const cached = byHint?.get(cacheKey);
+    if (cached) return cached;
+    const merged = { ...rec, [pathKey]: hintPath };
+    if (!byHint) {
+      byHint = new Map();
+      hintArgsObjCache.set(rec, byHint);
+    }
+    byHint.set(cacheKey, merged);
+    return merged;
+  }
+  const emptyKey = `${pathKey}:${hintPath}`;
+  let cached = hintArgsEmptyCache.get(emptyKey);
+  if (!cached) {
+    if (hintArgsEmptyCache.size > 128) hintArgsEmptyCache.clear();
+    cached = { [pathKey]: hintPath };
+    hintArgsEmptyCache.set(emptyKey, cached);
+  }
+  return cached;
 }
 
 export function basename(path: string): string {

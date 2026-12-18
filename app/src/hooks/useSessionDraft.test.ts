@@ -4,7 +4,7 @@ import {
   setSessionDraft,
   clearSessionDraft,
   _resetSessionDraftsForTests,
-} from './sessionDraftStore';
+} from './useSessionDraft';
 
 describe('sessionDraftStore', () => {
   beforeEach(() => {

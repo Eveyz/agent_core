@@ -7,6 +7,7 @@ import { SessionTitle } from './SessionTitle';
 import { useAppDispatch } from '../../hooks/useAppDispatch';
 import { useSelector } from 'react-redux';
 import { createSession } from '../../features/project/projectSlice';
+import { openRightSidebar } from '../../features/ui/uiSlice';
 import { selectDormantPreview, showPreviewPanel } from '../../features/preview/previewSlice';
 
 interface AppHeaderProps {
@@ -38,12 +39,7 @@ export const AppHeader = memo(function AppHeader({
   const reopenPreview = () => {
     if (!dormantPreview) return;
     void dispatch(showPreviewPanel(dormantPreview.id));
-    window.dispatchEvent(
-      new CustomEvent('open-right-sidebar', { detail: { tab: 'preview' } }),
-    );
-    if (!rightSidebarExpanded && onToggleRightSidebar) {
-      onToggleRightSidebar();
-    }
+    dispatch(openRightSidebar({ tab: 'preview' }));
   };
 
   return (

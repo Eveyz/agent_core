@@ -1,6 +1,9 @@
 import { useState } from "react";
 import type { AgentDef } from "../../features/agents/types";
-import { AgentTabs } from "./AgentTabs";
+import { AgentConfigTab } from "./tabs/AgentConfigTab";
+import { AgentMemoryTab } from "./tabs/AgentMemoryTab";
+import { AgentSkillsTab } from "./tabs/AgentSkillsTab";
+import { AgentHistoryTab } from "./tabs/AgentHistoryTab";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { deleteAgent, setSelectedAgent } from "../../features/agents/agentSlice";
 import { useConfirmDialog } from "../ui/DialogManager";
@@ -88,7 +91,10 @@ export function AgentDashboard({ agent, onBackToChat }: AgentDashboardProps) {
       </div>
 
       <div className="agent-dashboard-content">
-        <AgentTabs agent={agent} activeTab={activeTab} />
+        {activeTab === "config" && <AgentConfigTab agent={agent} />}
+        {activeTab === "memory" && <AgentMemoryTab agent={agent} />}
+        {activeTab === "skills" && <AgentSkillsTab agent={agent} />}
+        {activeTab === "history" && <AgentHistoryTab agent={agent} />}
       </div>
       {dialogElement}
     </div>

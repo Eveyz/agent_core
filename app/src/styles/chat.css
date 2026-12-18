@@ -1177,18 +1177,7 @@
   line-height: 1.55;
 }
 
-/* Animations — compositor-only properties (`opacity` & `transform`) to avoid
-   60/120fps main-thread repaints during streaming, opting in under reduced motion. */
-@keyframes pulse {
-  0%, 100% { opacity: 0.55; }
-  50% { opacity: 1; }
-}
-
-@keyframes spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
-}
-
+/* Animations — shared `@keyframes pulse` & `@keyframes spin` live in theme.css. */
 .processing-pulse {
   color: var(--accent);
   @media (prefers-reduced-motion: no-preference) {
@@ -1380,9 +1369,15 @@
   padding-left: 12px;
   margin-bottom: 12px;
   color: var(--text-tertiary);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-family: var(--font-mono);
-  line-height: 1.5;
+  line-height: 1.48;
+  tab-size: 8;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
   white-space: pre-wrap;
   max-height: 200px;
   overflow-y: auto;
@@ -1575,10 +1570,19 @@
 
 .assistant-msg pre {
   background-color: var(--bg-hover);
-  padding: 12px;
+  padding: 12px 14px;
   border-radius: var(--radius-sm);
   overflow-x: auto;
   margin: 12px 0;
+  font-family: var(--font-mono);
+  font-size: calc(0.8125rem * var(--prose-font-scale, 1));
+  line-height: 1.48;
+  tab-size: 4;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
 }
 
 .assistant-msg code {
@@ -1587,11 +1591,18 @@
   background-color: var(--bg-hover);
   padding: 2px 5px;
   border-radius: var(--radius-xs);
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
 }
 .assistant-msg pre code {
+  display: block;
   background-color: transparent;
   padding: 0;
-  font-size: calc(0.8125rem * var(--prose-font-scale, 1));
+  font-size: inherit;
+  line-height: inherit;
 }
 
 /* Code Block Component Styles */
@@ -1612,6 +1623,12 @@
   background-color: transparent;
   border-bottom: 1px solid var(--border-default);
   min-height: 28px;
+}
+
+.code-block-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .code-block-language {
@@ -1636,7 +1653,8 @@
   transition: all var(--transition-fast);
 }
 
-.code-block-copy-btn:hover {
+.code-block-copy-btn:hover,
+.code-block-copy-btn[data-active] {
   background-color: var(--bg-hover);
   color: var(--code-text);
 }
@@ -1651,6 +1669,10 @@
   min-height: 0;
   scrollbar-width: thin; /* Firefox */
   scrollbar-color: var(--code-scrollbar-thumb) var(--code-scrollbar-track);
+}
+
+.code-block-content.is-wrapping {
+  overflow-x: hidden;
 }
 
 .code-block-content::-webkit-scrollbar {
@@ -1673,19 +1695,50 @@
 
 .code-block-content pre {
   margin: 0;
-  padding: 12px;
+  padding: 12px 14px;
   background-color: var(--code-bg);
   color: var(--code-text);
   border-radius: 0;
-  overflow-x: auto;
-  min-width: fit-content;
+  font-family: var(--font-mono);
+  font-size: calc(0.8125rem * var(--prose-font-scale, 1));
+  line-height: 1.48;
+  tab-size: 4;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
+  overflow: visible;
+  width: max-content;
+  min-width: 100%;
   white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.code-block-wrapper[data-terminal="true"] .code-block-content pre {
+  line-height: 1.42;
+  tab-size: 8;
+}
+
+.code-block-content.is-wrapping pre {
+  width: 100%;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .code-block-content code {
-  font-family: var(--font-mono);
-  font-size: calc(0.8125rem * var(--prose-font-scale, 1));
-  line-height: 1.6;
+  display: block;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
   background-color: transparent;
   padding: 0;
 }
@@ -2173,8 +2226,14 @@
   margin: 0;
   padding: 10px 12px;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 0.75rem;
   line-height: 1.5;
+  tab-size: 8;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0, "dlig" 0;
+  font-kerning: none;
+  text-autospace: no-autospace;
+  text-spacing-trim: normal;
   color: var(--text-primary);
   overflow-x: auto;
   max-height: 180px;

@@ -5,13 +5,12 @@ interface LazyEntryProps {
   entryId: string;
   defaultModel: string;
   handleRetry: (id: string, text?: string) => void;
-  isProcessing: boolean;
   scrollRef: RefObject<HTMLElement | null>;
   /** Render without waiting for IntersectionObserver (active bottom entries
    * and the full range participating in an older-history prepend). */
   forceVisible: boolean;
-  /** Last measured height for this entry, retained by the owning chat pane. */
-  estimatedHeight?: number;
+  /** Stable height lookup retained by the owning chat pane (read once on mount). */
+  getInitialHeight?: (entryId: string) => number | undefined;
   /** Reports real layout height without forcing a parent re-render. */
   onHeightChange?: (entryId: string, height: number) => void;
   /** Fires once code highlighting and images in this mounted entry are ready. */
@@ -127,30 +126,46 @@ export const LazyEntry = memo(function LazyEntry({
   entryId,
   defaultModel,
   handleRetry,
-  isProcessing,
   scrollRef,
   forceVisible,
-  estimatedHeight,
+  getInitialHeight,
   onHeightChange,
   onReady,
   onSend,
 }: LazyEntryProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
-  const measuredHeight = useRef(estimatedHeight ?? PLACEHOLDER_MIN_HEIGHT);
+  const measuredHeight = useRef<number | null>(null);
+  if (measuredHeight.current === null) {
+    measuredHeight.current = getInitialHeight?.(entryId) ?? PLACEHOLDER_MIN_HEIGHT;
+  }
   const [nearViewport, setNearViewport] = useState(forceVisible);
   const visible = forceVisible || nearViewport;
 
-  const scrollRoot = scrollRef.current ?? null;
+  const observedRootRef = useRef<Element | null | undefined>(undefined);
+  const unobserveRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const el = wrapperRef.current;
     if (!el) return;
-    return observeIntersection(scrollRoot, el, (isIntersecting) => {
+    // Read scrollRef.current after commit so initial mount joins the .chat-history
+    // observer pool instead of falling back to the window viewport pool, and only
+    // rebind if the actual root DOM node changes (never on fresh ref wrapper objects).
+    const scrollRoot = scrollRef.current ?? null;
+    if (observedRootRef.current === scrollRoot) return;
+    unobserveRef.current?.();
+    observedRootRef.current = scrollRoot;
+    unobserveRef.current = observeIntersection(scrollRoot, el, (isIntersecting) => {
       startTransition(() => {
         setNearViewport(isIntersecting);
       });
     });
-  }, [scrollRoot]);
+  });
+
+  useEffect(() => () => {
+    unobserveRef.current?.();
+    unobserveRef.current = null;
+    observedRootRef.current = undefined;
+  }, []);
 
   useEffect(() => {
     if (!visible || !wrapperRef.current) return;
@@ -241,7 +256,6 @@ export const LazyEntry = memo(function LazyEntry({
           entryId={entryId}
           defaultModel={defaultModel}
           handleRetry={handleRetry}
-          isProcessing={isProcessing}
           onSend={onSend}
         />
       ) : null}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import BotIcon from "lucide-react/dist/esm/icons/bot.mjs";
@@ -7,6 +7,7 @@ import PlusIcon from "lucide-react/dist/esm/icons/plus.mjs";
 import TrashIcon from "lucide-react/dist/esm/icons/trash-2.mjs";
 import type { AgentDef, Channel, ChannelArtifact } from "../../features/agents/types";
 import { useConfirmDialog } from "./DialogManager";
+import { ModalDialog } from "./ModalDialog";
 
 export function ChannelSettingsModal({
   isOpen,
@@ -31,6 +32,7 @@ export function ChannelSettingsModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const titleId = useId();
   const { confirm, dialogElement } = useConfirmDialog();
   const dirty = title !== channel.title || instructions !== channel.instructions;
 
@@ -58,15 +60,6 @@ export function ChannelSettingsModal({
     }
     onClose();
   }, [confirm, dirty, onClose]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const handler = (event: KeyboardEvent) => {
-      if (event.key === "Escape") void requestClose();
-    };
-    document.addEventListener("keydown", handler);
-    return () => document.removeEventListener("keydown", handler);
-  }, [isOpen, requestClose]);
 
   const loadArtifacts = useCallback(async () => {
     try {
@@ -281,15 +274,19 @@ export function ChannelSettingsModal({
   if (!isOpen) return null;
 
   return (
-    <div className="dialog-overlay" onClick={() => void requestClose()}>
-      <div
-        className="dialog-content new-project-dialog channel-settings-dialog"
-        onClick={(event) => event.stopPropagation()}
-      >
-        <h3 className="dialog-title">Channel settings</h3>
-        <p className="dialog-message">
-          Name the room, decide who is here, and manage files in this channel’s workspace.
-        </p>
+    <ModalDialog
+      open={isOpen}
+      onClose={() => void requestClose()}
+      variant="dialog"
+      closedBy={dirty ? "none" : "any"}
+      notifyOnBackdropClick={dirty}
+      ariaLabelledBy={titleId}
+      className="dialog-content new-project-dialog channel-settings-dialog"
+    >
+      <h3 id={titleId} className="dialog-title">Channel settings</h3>
+      <p className="dialog-message">
+        Name the room, decide who is here, and manage files in this channel’s workspace.
+      </p>
 
         <div className="channel-settings-identity">
           <div>
@@ -469,16 +466,15 @@ export function ChannelSettingsModal({
         {status && <div className="new-project-hint">{status}</div>}
         {error && <div className="new-project-error">{error}</div>}
 
-        <div className="dialog-actions">
-          <button className="btn-cancel" onClick={() => void requestClose()} disabled={saving}>
-            Close
-          </button>
-          <button className="btn-confirm btn-allow" onClick={() => void handleSave()} disabled={saving}>
-            {saving ? "Saving…" : "Save"}
-          </button>
-        </div>
-        {dialogElement}
+      <div className="dialog-actions">
+        <button type="button" className="btn-cancel" onClick={() => void requestClose()} disabled={saving}>
+          Close
+        </button>
+        <button type="button" className="btn-confirm btn-allow" onClick={() => void handleSave()} disabled={saving}>
+          {saving ? "Saving…" : "Save"}
+        </button>
       </div>
-    </div>
+      {dialogElement}
+    </ModalDialog>
   );
 }

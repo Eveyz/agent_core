@@ -1,3 +1,4 @@
+import { createSelector } from '@reduxjs/toolkit';
 import type { AppConfig, ProviderConfig } from './settingsSlice';
 
 const LOCAL_HOST_PATTERNS = [
@@ -41,6 +42,22 @@ export function hasConfiguredProvider(config: AppConfig | null | undefined): boo
   if (!config?.providers) return false;
   return Object.values(config.providers).some(isProviderUsable);
 }
+
+/**
+ * Memoized Redux selector for provider readiness. Returns `true` before
+ * config finishes loading so onboarding / setup banners never flash early.
+ */
+export const selectHasUsableProvider = createSelector(
+  [
+    (state: { settings: { config: AppConfig | null } }) => state.settings.config !== null,
+    (state: { settings: { config: AppConfig | null } }) => state.settings.config?.providers,
+  ],
+  (hasConfig, providers): boolean => {
+    if (!hasConfig) return true;
+    if (!providers) return false;
+    return Object.values(providers).some(isProviderUsable);
+  },
+);
 
 /**
  * Detect the untouched initial scaffold entry created by `load_or_init_default`

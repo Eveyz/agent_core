@@ -88,15 +88,14 @@ export type ConversationRenderItem =
       title: string;
       body: string;
       author?: string;
-    }
-  | { type: 'pass_fold'; key: string; count: number; names: string[] };
+    };
 
 /** Latest user bubble, skipping system/card lines that follow it. */
 export function trailingUserContent(items: ConversationRenderItem[]): string | null {
   for (let index = items.length - 1; index >= 0; index -= 1) {
     const item = items[index];
     if (item.type === 'user') return item.message.content ?? null;
-    if (item.type === 'system' || item.type === 'card' || item.type === 'pass_fold') continue;
+    if (item.type === 'system' || item.type === 'card') continue;
     return null;
   }
   return null;
@@ -494,7 +493,7 @@ export function groupChannelEntries(
     }
   }
 
-  return foldPassItems(items);
+  return items;
 }
 
 export function foldPassedTurns(
@@ -503,10 +502,6 @@ export function foldPassedTurns(
   const passed = turns.filter((turn) => turn.status === 'passed');
   if (passed.length === 0) return null;
   return { count: passed.length, names: passed.map((turn) => turn.agent_id) };
-}
-
-function foldPassItems(items: ConversationRenderItem[]): ConversationRenderItem[] {
-  return items;
 }
 
 function toolArgRecord(args: unknown): Record<string, unknown> | null {
@@ -985,9 +980,11 @@ export function applyConversationAgentEvent(
     case 'ToolExecutionUpdate':
     case 'SubagentToolUpdate': {
       const callId = String(payload.tool_call_id ?? payload.call_id ?? '');
-      const partial = capToolPartialResult(String(payload.partial_result ?? payload.partial ?? ''));
+      const chunk = String(payload.partial_result ?? payload.partial ?? '');
       const tool = findMatchingToolBlock(blocks, callId);
-      if (tool) tool.result = partial;
+      if (tool && chunk) {
+        tool.result = capToolPartialResult((tool.result ?? '') + chunk);
+      }
       break;
     }
     case 'SubagentToolEnd':
@@ -1012,13 +1009,6 @@ export function applyConversationAgentEvent(
   }
 
   return next;
-}
-
-export function conversationEventIsTerminal(event: unknown): boolean {
-  const unwrapped = unwrapEvent(event);
-  return unwrapped?.type === 'SubagentEnd'
-    || unwrapped?.type === 'AgentEnd'
-    || unwrapped?.type === 'Aborted';
 }
 
 /** Keep the streaming overlay for the whole run. Drop it after the run ends. */

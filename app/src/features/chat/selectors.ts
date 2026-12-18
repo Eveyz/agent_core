@@ -1,13 +1,13 @@
 import { createSelector } from '@reduxjs/toolkit';
-import type { ChatState, ChatEntry, SubagentEntry, TodoItem, BtwEntry } from './types';
+import type { ChatState, ChatEntry, SubagentEntry, BtwEntry, QueuedMessage } from './types';
 import type { ApprovalBlock } from '../../components/chat/turnHelpers';
 
 const EMPTY_ENTRIES: ChatEntry[] = [];
 const EMPTY_IDS: string[] = [];
-const EMPTY_TODOS: TodoItem[] = [];
 const EMPTY_SUBAGENTS: Record<string, SubagentEntry> = {};
 const EMPTY_PATH: { id: string; name: string }[] = [];
 const EMPTY_BTW: BtwEntry[] = [];
+const EMPTY_QUEUED: QueuedMessage[] = [];
 const entryIndexes = new WeakMap<ChatEntry[], Map<string, ChatEntry>>();
 
 function stringArraysEqual(a: unknown, b: unknown): boolean {
@@ -40,11 +40,6 @@ export function selectStructureRevision(state: Rootish): number {
   return state.chat.structureRevision?.[sessionId] ?? 0;
 }
 
-export const selectActiveSessionTodos = createSelector(
-  [(state: Rootish) => state.chat.todo, sid],
-  (todo, sessionId) => (sessionId ? todo[sessionId] ?? EMPTY_TODOS : EMPTY_TODOS),
-);
-
 export const selectEntryIds = createSelector(
   [selectActiveSessionEntries],
   (entries) => (entries.length > 0 ? entries.map((e) => e.id) : EMPTY_IDS),
@@ -67,6 +62,16 @@ export const selectPendingSteerCount = createSelector(
     }
     return count;
   },
+);
+
+export const selectActiveQueuedMessages = createSelector(
+  [(state: Rootish) => state.chat.queuedMessages, sid],
+  (queuedMessages, sessionId) => (sessionId ? queuedMessages?.[sessionId] ?? EMPTY_QUEUED : EMPTY_QUEUED),
+);
+
+export const selectActiveEditingQueuedId = createSelector(
+  [(state: Rootish) => state.chat.editingQueuedMessageId, sid],
+  (editingMap, sessionId) => (sessionId ? editingMap?.[sessionId] ?? null : null),
 );
 
 export function selectEntryById(state: Rootish, entryId: string): ChatEntry | undefined {
@@ -139,7 +144,7 @@ export const selectHasActivePendingApproval = createSelector(
 );
 
 /** Equality for approval overlay — ignore Immer identity churn when content is unchanged. */
-export function pendingApprovalEqual(
+function pendingApprovalEqual(
   a: ApprovalBlock | null,
   b: ApprovalBlock | null,
 ): boolean {
@@ -200,11 +205,6 @@ export const selectPendingApprovals = createSelector(
       resultEqualityCheck: pendingApprovalArraysEqual,
     },
   },
-);
-
-export const selectActivePendingApproval = createSelector(
-  [selectPendingApprovals],
-  (approvals): ApprovalBlock | null => approvals[0] ?? null,
 );
 
 export type ClarificationBlock = Extract<import('./types').TurnBlock, { type: 'clarification' }>;

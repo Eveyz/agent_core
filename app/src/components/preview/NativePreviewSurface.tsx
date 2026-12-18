@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Webview } from '@tauri-apps/api/webview';
 import { PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi';
@@ -9,7 +9,11 @@ interface NativePreviewSurfaceProps {
   visible: boolean;
 }
 
-export function NativePreviewSurface({ previewId, url, visible }: NativePreviewSurfaceProps) {
+export const NativePreviewSurface = memo(function NativePreviewSurface({
+  previewId,
+  url,
+  visible,
+}: NativePreviewSurfaceProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [useIframeFallback, setUseIframeFallback] = useState(false);
   const webviewLabel = `preview-${previewId}`;
@@ -18,9 +22,12 @@ export function NativePreviewSurface({ previewId, url, visible }: NativePreviewS
     if (!visible || useIframeFallback) return;
 
     let disposed = false;
+    let created = false;
     let webview: Webview | null = null;
+    let creationTimeout: number | null = null;
+    let resizeRafId: number | null = null;
 
-    const syncBounds = async () => {
+    const readBounds = () => {
       const el = containerRef.current;
       if (!el) return null;
       const rect = el.getBoundingClientRect();
@@ -36,28 +43,41 @@ export function NativePreviewSurface({ previewId, url, visible }: NativePreviewS
     const mount = async () => {
       try {
         const appWindow = getCurrentWindow();
-        const bounds = await syncBounds();
+        const bounds = readBounds();
         if (!bounds || disposed) return;
 
-        webview = new Webview(appWindow, webviewLabel, {
+        const instance = new Webview(appWindow, webviewLabel, {
           url,
           x: bounds.x,
           y: bounds.y,
           width: bounds.width,
           height: bounds.height,
         });
+        webview = instance;
 
         await new Promise<void>((resolve, reject) => {
-          const timeout = window.setTimeout(() => reject(new Error('webview timeout')), 5000);
-          webview?.once('tauri://created', () => {
-            window.clearTimeout(timeout);
+          creationTimeout = window.setTimeout(() => reject(new Error('webview timeout')), 5000);
+          void instance.once('tauri://created', () => {
+            if (creationTimeout !== null) {
+              window.clearTimeout(creationTimeout);
+              creationTimeout = null;
+            }
+            created = true;
             resolve();
           });
-          webview?.once('tauri://error', (e) => {
-            window.clearTimeout(timeout);
+          void instance.once('tauri://error', (e) => {
+            if (creationTimeout !== null) {
+              window.clearTimeout(creationTimeout);
+              creationTimeout = null;
+            }
             reject(e);
           });
         });
+
+        // If unmounted while awaiting native creation, close cleanly now that it exists.
+        if (disposed) {
+          void instance.close().catch(() => undefined);
+        }
       } catch {
         if (!disposed) {
           setUseIframeFallback(true);
@@ -67,18 +87,26 @@ export function NativePreviewSurface({ previewId, url, visible }: NativePreviewS
 
     void mount();
 
-    const resizeObserver = new ResizeObserver(() => {
+    const syncGeometry = () => {
+      resizeRafId = null;
+      if (disposed || !webview || !created) return;
+      const bounds = readBounds();
+      if (!bounds) return;
       void (async () => {
-        if (!webview) return;
-        const bounds = await syncBounds();
-        if (!bounds) return;
         try {
+          if (disposed || !webview) return;
           await webview.setPosition(new PhysicalPosition(bounds.x, bounds.y));
+          if (disposed || !webview) return;
           await webview.setSize(new PhysicalSize(bounds.width, bounds.height));
         } catch {
           // ignore transient geometry errors
         }
       })();
+    };
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (disposed || resizeRafId !== null) return;
+      resizeRafId = requestAnimationFrame(syncGeometry);
     });
 
     const el = containerRef.current;
@@ -86,8 +114,18 @@ export function NativePreviewSurface({ previewId, url, visible }: NativePreviewS
 
     return () => {
       disposed = true;
+      if (creationTimeout !== null) {
+        window.clearTimeout(creationTimeout);
+        creationTimeout = null;
+      }
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId);
+        resizeRafId = null;
+      }
       resizeObserver.disconnect();
-      void webview?.close().catch(() => undefined);
+      if (created && webview) {
+        void webview.close().catch(() => undefined);
+      }
     };
   }, [previewId, url, visible, useIframeFallback, webviewLabel]);
 
@@ -108,4 +146,4 @@ export function NativePreviewSurface({ previewId, url, visible }: NativePreviewS
       )}
     </div>
   );
-}
+});

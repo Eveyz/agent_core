@@ -26,8 +26,7 @@ export default defineConfig(async () => ({
             return 'react-vendor';
           }
           if (id.includes('/@reduxjs/') || id.includes('/react-redux/')) return 'state-vendor';
-          if (id.includes('/streamdown/node_modules/marked/')) return 'streamdown-marked';
-          if (id.includes('/react-markdown/') || id.includes('/marked/')) return 'markdown-vendor';
+          if (id.includes('/marked/')) return 'markdown-vendor';
           if (id.includes('/katex/')) return 'katex-vendor';
           return undefined;
         },

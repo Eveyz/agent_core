@@ -218,6 +218,7 @@ export interface WorkflowNodeStreamEvent {
 
 export interface StreamLogItem {
   id: string;
+  attempt?: number;
   kind: 'turn_start' | 'thinking' | 'text' | 'tool_start' | 'tool_end' | 'approval_required';
   content: string;
   tool_name?: string;

@@ -166,20 +166,6 @@ export interface ChannelRunView {
   outcome?: RunOutcome | null;
 }
 
-export interface ChannelLiveTurn {
-  turn_id: string;
-  agent_id: string;
-  overlay_revision: number;
-  blocks: unknown[];
-}
-
-export interface PendingAction {
-  kind: string;
-  run_id: string;
-  turn_id?: string | null;
-  prompt: string;
-}
-
 export interface ChannelArtifact {
   relative_path: string;
   size: number;
@@ -221,7 +207,6 @@ export interface AgentConversationView {
     next_sequence: number;
     events: AgentMessageEvent[];
   };
-  swarm?: AgentSwarmSnapshot | null;
   channel?: Channel | null;
   entries?: ChannelEntry[];
   wait_reason?: string | null;
@@ -229,8 +214,7 @@ export interface AgentConversationView {
   pending_messages?: AgentConversationPendingMessage[];
   active_run?: ChannelRunView | null;
   queued_runs?: QueuedRunView[];
-  live_turns?: ChannelLiveTurn[];
-  pending_actions?: PendingAction[];
+  room_board?: RoomBoard | null;
 }
 
 export interface AgentConversationPendingMessage {
@@ -264,28 +248,6 @@ export interface AgentConversationApprovalResolved extends AgentConversationAppr
 export type AgentConversationApproval =
   | AgentConversationApprovalRequired
   | AgentConversationApprovalResolved;
-
-export interface AgentSwarmRun {
-  id: string;
-  goal: string;
-  status: 'running' | 'completing' | 'cancelling' | 'completed' | 'cancelled' | 'needs_attention';
-  max_messages: number;
-  messages_used: number;
-  max_turns: number;
-  turns_used: number;
-  max_hops: number;
-  hops_used: number;
-  summary: string;
-  error: string;
-  completion_task_id?: string | null;
-  completion_turn_id?: string | null;
-}
-
-export interface AgentSwarmSnapshot {
-  run: AgentSwarmRun;
-  participant_agent_ids: string[];
-  messages: Array<{ id: string }>;
-}
 
 interface AgentMessageEventBase {
   sequence: number;

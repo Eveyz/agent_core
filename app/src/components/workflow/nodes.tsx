@@ -14,12 +14,25 @@ import PlusIcon from 'lucide-react/dist/esm/icons/plus.mjs';
 import LayersIcon from 'lucide-react/dist/esm/icons/layers.mjs';
 import { useAppSelector } from '../../hooks/useAppDispatch';
 import { resolveAgentDisplay } from '../../features/workflow/converters';
+import type { AgentDef } from '../../features/agents/types';
 import type {
   DraftStep,
   DraftStepKind,
-  NodeSnapshot,
-  ValidationIssue,
 } from '../../features/workflow/types';
+
+const agentIndexCache = new WeakMap<AgentDef[], Map<string, AgentDef>>();
+
+function getAgentById(agents: AgentDef[], id: string): AgentDef | undefined {
+  let map = agentIndexCache.get(agents);
+  if (!map) {
+    map = new Map<string, AgentDef>();
+    for (let i = 0; i < agents.length; i++) {
+      map.set(agents[i].id, agents[i]);
+    }
+    agentIndexCache.set(agents, map);
+  }
+  return map.get(id);
+}
 
 export interface StudioCanvasActions {
   onQuickAddNext?: (sourceKey: string) => void;
@@ -30,18 +43,6 @@ export const StudioCanvasActionsContext = createContext<StudioCanvasActions>({})
 
 export interface StudioCanvasNodeData {
   step: DraftStep;
-  agentDisplay?: {
-    name: string;
-    model: string;
-    toolsCount: number;
-    color?: string;
-    isInline: boolean;
-  };
-  snapshot?: NodeSnapshot;
-  liveActivity?: string;
-  issues?: ValidationIssue[];
-  onQuickAddNext?: (sourceKey: string) => void;
-  onQuickAddParallel?: (sourceKey: string) => void;
   [key: string]: unknown;
 }
 
@@ -95,25 +96,20 @@ export function StudioNodeCard({ id, data, selected }: NodeProps) {
   const savedAgentId =
     kind === 'agent' && step?.agent?.type === 'saved' ? step.agent.agent_id : null;
   const savedAgent = useAppSelector((s) =>
-    savedAgentId ? s.agents.agents.find((a) => a.id === savedAgentId) : undefined,
+    savedAgentId ? getAgentById(s.agents.agents, savedAgentId) : undefined,
   );
   const canvasActions = useContext(StudioCanvasActionsContext);
 
   const agentDisplay = useMemo(() => {
-    if (d.agentDisplay) return d.agentDisplay;
     if (kind !== 'agent' || !step) return undefined;
     return resolveAgentDisplay(step, savedAgent ? [savedAgent] : []);
-  }, [d.agentDisplay, kind, savedAgent, step]);
+  }, [kind, savedAgent, step]);
 
-  const status = storeStatus ?? d.snapshot?.status;
-  const liveActivity = status === 'running' ? storeLiveActivity ?? d.liveActivity : undefined;
-  const issues = storeIssues ?? d.issues;
-  const onQuickAddNext = isExecuting
-    ? undefined
-    : d.onQuickAddNext ?? canvasActions.onQuickAddNext;
-  const onQuickAddParallel = isExecuting
-    ? undefined
-    : d.onQuickAddParallel ?? canvasActions.onQuickAddParallel;
+  const status = storeStatus;
+  const liveActivity = status === 'running' ? storeLiveActivity : undefined;
+  const issues = storeIssues;
+  const onQuickAddNext = isExecuting ? undefined : canvasActions.onQuickAddNext;
+  const onQuickAddParallel = isExecuting ? undefined : canvasActions.onQuickAddParallel;
 
   const color =
     kind === 'agent' && agentDisplay?.color ? agentDisplay.color : meta.color;
@@ -131,11 +127,8 @@ export function StudioNodeCard({ id, data, selected }: NodeProps) {
       ? step.config.rules.length
       : 0;
 
-  const durationText = formatDuration(latencyMs || d.snapshot?.metrics?.latency_ms || 0);
-  const tokenText = formatTokens(
-    tokenInput || d.snapshot?.metrics?.token_input || 0,
-    tokenOutput || d.snapshot?.metrics?.token_output || 0,
-  );
+  const durationText = formatDuration(latencyMs);
+  const tokenText = formatTokens(tokenInput, tokenOutput);
 
   return (
     <div

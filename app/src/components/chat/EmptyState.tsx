@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback } from 'react';
 import { useSelector } from 'react-redux';
 import { useTranslation } from 'react-i18next';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
@@ -22,7 +22,7 @@ import {
   openSettings,
   setActiveTab,
 } from '../../features/settings/settingsSlice';
-import { hasConfiguredProvider } from '../../features/settings/providerReadiness';
+import { selectHasUsableProvider } from '../../features/settings/providerReadiness';
 import { useGitBranch } from '../../hooks/useGitBranch';
 
 interface QuickChip {
@@ -121,27 +121,25 @@ export const EmptyState = memo(function EmptyState({
 }) {
   const { t } = useTranslation();
   const dispatch = useAppDispatch();
-  const config = useSelector((state: RootState) => state.settings.config);
+  const providerReady = useSelector(selectHasUsableProvider);
   const activeProjectId = useSelector((state: RootState) => state.project.activeProjectId);
-  const projects = useSelector((state: RootState) => state.project.projects);
-  const activeSession = useSelector(selectActiveSessionMeta);
+  const activeProjectName = useSelector((state: RootState) => {
+    const id = state.project.activeProjectId;
+    return id ? state.project.projects.find((p) => p.id === id)?.name : undefined;
+  });
+  const activeProjectPath = useSelector((state: RootState) => {
+    const id = state.project.activeProjectId;
+    return id ? state.project.projects.find((p) => p.id === id)?.path : undefined;
+  });
+  const activeSessionCwd = useSelector((state: RootState) => selectActiveSessionMeta(state)?.cwd);
 
-  const activeProject = useMemo(
-    () => projects.find((p) => p.id === activeProjectId) ?? null,
-    [projects, activeProjectId],
-  );
   const isWorkspaceProject = Boolean(
-    activeProject && activeProjectId && activeProjectId !== '__adhoc_chat__',
+    activeProjectName !== undefined && activeProjectId && activeProjectId !== '__adhoc_chat__',
   );
   const effectivePath = isWorkspaceProject
-    ? activeSession?.cwd || activeProject?.path
+    ? activeSessionCwd || activeProjectPath
     : undefined;
   const { activeBranch, isGitRepo } = useGitBranch(effectivePath);
-
-  const providerReady = useMemo(
-    () => (config ? hasConfiguredProvider(config) : true),
-    [config],
-  );
 
   const greetingKey = getTimeGreetingKey();
   const greetingText = t(`chat.emptyState.greetings.${greetingKey}`, {
@@ -179,10 +177,10 @@ export const EmptyState = memo(function EmptyState({
     <div className="empty-state">
       <div className="empty-state-content">
         <div className="empty-state-eyebrow-row">
-          {isWorkspaceProject && activeProject ? (
+          {isWorkspaceProject && activeProjectName ? (
             <span className="empty-context-pill" title={effectivePath}>
               <FolderIcon size={12} aria-hidden="true" />
-              <span className="empty-context-pill-name">{activeProject.name}</span>
+              <span className="empty-context-pill-name">{activeProjectName}</span>
               {isGitRepo && activeBranch && (
                 <>
                   <span className="empty-context-sep" aria-hidden="true">·</span>
@@ -250,10 +248,10 @@ export const EmptyState = memo(function EmptyState({
         ) : (
           <>
             <p className="empty-state-subtitle">
-              {isWorkspaceProject && activeProject
+              {isWorkspaceProject && activeProjectName
                 ? t('chat.emptyState.subtitleWorkspace', {
-                    project: activeProject.name,
-                    defaultValue: `Ready to collaborate in ${activeProject.name}.`,
+                    project: activeProjectName,
+                    defaultValue: `Ready to collaborate in ${activeProjectName}.`,
                   })
                 : t('chat.emptyState.subtitleGeneral', {
                     defaultValue: 'What would you like to think through or build today?',

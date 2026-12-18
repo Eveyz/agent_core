@@ -1,4 +1,5 @@
 import { useEffect, useRef, memo } from 'react';
+import { escapeHtml } from '../../utils/escapeHtml';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import markerIconUrl from 'leaflet/dist/images/marker-icon.png';
@@ -179,14 +180,6 @@ export const InteractiveMapView = memo(function InteractiveMapView({
   return <LeafletMapView features={features} />;
 });
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function escapeAttr(s: string): string {
-  return escapeHtml(s).replace(/'/g, '&#39;');
+  return escapeHtml(s);
 }
