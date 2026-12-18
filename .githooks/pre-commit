@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Seconds-level pre-commit gate. Heavy checks (cargo test/clippy, tsc, vitest)
+# run in CI (.github/workflows/ci.yml), not here -- a slow hook just teaches
+# everyone to use --no-verify.
+#   1. Block machine-local / backup / secret-bearing paths.
+#   2. Scan staged text for literal api_key values (${ENV} refs allowed).
+#   3. rustfmt --check on staged .rs files only (ratchet: untouched legacy
+#      files are grandfathered; files you touch must be formatted).
+set -u
+
+staged=$(git diff --cached --name-only --diff-filter=ACM)
+[ -z "$staged" ] && exit 0
+
+fail=0
+
+blocked=$(printf '%s\n' "$staged" | grep -E '\.bak$|(^|/)config\.toml$|^\.workbuddy/|^\.antigravitycli/|^\.claude/|^\.cursor/|^\.codebuddy/|^\.kunsdd/|^\.hermes/|\.db(-wal|-shm)?$|(^|/)node_modules/|^target/' || true)
+if [ -n "$blocked" ]; then
+  echo "pre-commit: blocked paths staged (machine-local state, backups, real configs, databases):" >&2
+  printf '%s\n' "$blocked" | sed 's/^/  /' >&2
+  fail=1
+fi
+
+# Secret scan (python3: BSD grep lacks -P portability here)
+if command -v python3 >/dev/null 2>&1; then
+  if ! printf '%s\n' "$staged" | python3 -c '
+import re, sys
+pat = re.compile(r"api_key\s*=\s*\"([^\"]+)\"")
+bad = []
+for path in sys.stdin.read().splitlines():
+    if path == "config.example.toml":
+        continue
+    try:
+        with open(path, "rb") as f:
+            data = f.read(1000000)
+    except OSError:
+        continue
+    if b"\x00" in data:
+        continue
+    for m in pat.finditer(data.decode("utf-8", "ignore")):
+        v = m.group(1)
+        if len(v) >= 8 and not v.startswith("${") and v != "your-api-key-here":
+            bad.append(path)
+            break
+for p in bad:
+    print(p)
+sys.exit(1 if bad else 0)
+'; then
+    echo "pre-commit: literal api_key value(s) in staged file(s) above; use \${ENV} references instead." >&2
+    fail=1
+  fi
+fi
+
+# rustfmt ratchet on staged .rs files
+if command -v rustfmt >/dev/null 2>&1; then
+  for f in $(printf '%s\n' "$staged" | grep -E '\.rs$' || true); do
+    [ -f "$f" ] || continue
+    case "$f" in
+      app/src-tauri/*) edition=2021 ;;
+      *) edition=2024 ;;
+    esac
+    if ! rustfmt --check --edition "$edition" "$f" >/dev/null 2>&1; then
+      echo "pre-commit: $f is not rustfmt-clean. Run 'cargo fmt' and re-stage the file (untouched legacy files are exempt by design)." >&2
+      fail=1
+    fi
+  done
+fi
+
+exit $fail

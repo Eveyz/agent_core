@@ -179,6 +179,12 @@ Tips:
 - CLI builds `agent_core` **without** embeddings (slim). Desktop enables ONNX embeddings by default.
 - Logs: `RUST_LOG=info` / `debug`
 
+### Quality gates
+
+One-time local setup: `git config core.hooksPath .githooks`. The tracked hook (`.githooks/pre-commit`, seconds-level only) blocks machine-local/backup/secret paths, scans staged files for literal `api_key` values, and runs `rustfmt --check` on staged `.rs` files only — legacy unformatted files are grandfathered until touched (ratchet).
+
+CI (`.github/workflows/ci.yml`) runs the heavy checks: `cargo test` for core/cli/gateway, clippy (advisory until warnings reach zero, then per-crate `-D warnings`), the same rustfmt ratchet on changed files, and frontend `tsc --noEmit` + vitest. The Tauri `app` crate needs GTK/WebKit system libraries on Linux runners and is checked locally (`cargo check -p app`) for now.
+
 ### Release builds
 
 ```bash

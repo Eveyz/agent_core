@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-tests:
+    name: Rust tests (core/cli/gateway)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo test
+        run: cargo test -p agent_core -p agent-cli -p agverse-gateway
+      # NOTE: the Tauri `app` crate needs GTK/WebKit system libraries on Linux
+      # runners; it is checked locally (`cargo check -p app`) for now.
+      - name: cargo check (test crates)
+        run: cargo check -p agent_core -p agent-cli -p agverse-gateway
+
+  clippy:
+    name: Clippy (ratchet, non-blocking)
+    # Ratchet plan: advisory until warnings reach zero, then drop
+    # continue-on-error per crate (agent_core first, then cli/gateway).
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy
+        run: cargo clippy -p agent_core -p agent-cli -p agverse-gateway --all-targets
+
+  rustfmt-ratchet:
+    name: rustfmt (changed files only)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting of changed .rs files
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            base="${{ github.event.before }}"
+          else
+            base=$(git rev-parse HEAD~1)
+          fi
+          git cat-file -e "$base" 2>/dev/null || base=$(git rev-parse HEAD~1)
+          fail=0
+          for f in $(git diff --name-only --diff-filter=ACM "$base" HEAD -- '*.rs'); do
+            [ -f "$f" ] || continue
+            case "$f" in
+              app/src-tauri/*) edition=2021 ;;
+              *) edition=2024 ;;
+            esac
+            if ! rustfmt --check --edition "$edition" "$f" >/dev/null 2>&1; then
+              echo "::error file=$f::not rustfmt-clean (ratchet: touched files must be formatted)"
+              fail=1
+            fi
+          done
+          exit $fail
+
+  frontend:
+    name: Frontend (tsc + vitest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test
