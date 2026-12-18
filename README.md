@@ -43,7 +43,7 @@ Most agent CLIs glue a chat UI to an HTTP client. Agverse treats the **model win
 
 ```bash
 mkdir -p ~/.agverse
-cp config.toml ~/.agverse/config.toml
+cp config.example.toml ~/.agverse/config.toml
 # set DEEPSEEK_KEY / OPENAI_API_KEY, or paste keys into the file
 ```
 

@@ -46,3 +46,7 @@ __pycache__
 
 # Node
 node_modules/
+
+# Hygiene: editor backups & root-level npm orphan (app/ has its own lockfile)
+/package-lock.json
+*.bak

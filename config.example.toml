@@ -1,0 +1,56 @@
+# Sample config - copy to ~/.agverse/config.toml and set real keys via ${ENV} refs.
+# Never commit a filled-in config.toml (it is gitignored).
+# =============================================================================
+# Agent Core 配置文件
+# 刚生成模板 — 请填入你的 API Key 后重新运行
+# =============================================================================
+# 语法说明:
+#   api_key = "your-api-key-here"      → 直接写明文
+#   api_key = "${API_KEY}"    → 从环境变量读取 (更安全)
+# =============================================================================
+
+# 默认使用的模型 (必须与下方 [models.xxx] 中的某一个一致)
+default_model = "deepseek"
+
+# ── 记忆系统 (可选，全部可省略使用默认值) ────────────────────────────
+[memory]
+# db_path = "~/.agverse/memory.db"
+# embedding_model = "BAAI/bge-small-en-v1.5"
+# max_core_blocks = 5
+# default_block_max_chars = 2000
+# consolidation_enabled = true
+
+# ── 权限系统 ──────────────────────────────────────────────────────────
+# auto_allow_up_to:
+#   "readonly"  → 只读命令（ls, cat, grep 等）自动批准，其他需确认
+#   "system"    → 所有非破坏性命令自动批准
+#   "readwrite" → 读/写/网络自动批准，仅有害命令需确认
+#   不设此项则全部走内置默认规则
+[permissions]
+auto_allow_up_to = "readonly"
+
+# ── DeepSeek ──────────────────────────────────────────────────────────
+[models.deepseek]
+base_url = "https://api.deepseek.com/v1"
+api_key = "${DEEPSEEK_KEY}"              # 改成你的 key，或用环境变量 DEEPSEEK_KEY
+model_id = "deepseek-chat"
+max_context_tokens = 65536
+# temperature = 0.7
+# max_tokens = 4096
+# react_enabled = true
+# max_iterations = 10
+
+# ── OpenAI GPT-4o ─────────────────────────────────────────────────────
+[models.gpt4o]
+base_url = "https://api.openai.com/v1"
+api_key = "${OPENAI_API_KEY}"
+model_id = "gpt-4o"
+max_context_tokens = 128000
+# temperature = 0.7
+
+# ── 本地 Ollama (本地前缀缓存默认开启，7 段式 frozen system prompt 已保证前缀稳定) ──
+[models.local]
+base_url = "http://localhost:11434/v1"
+api_key = "${LOCAL_API_KEY}"
+model_id = "qwen2.5:7b"
+max_context_tokens = 32768
