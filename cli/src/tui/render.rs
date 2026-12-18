@@ -307,14 +307,14 @@ pub fn rebuild_cache(state: &mut AppState, width: u16) {
     }
 
     let mut streaming_blocks: Vec<CachedBlock> = Vec::new();
-    if let Some(ref streaming) = state.streaming {
-        if !streaming.blocks.is_empty() {
-            for (i, block) in streaming.blocks.iter().enumerate() {
-                if i > 0 {
-                    streaming_blocks.push(CachedBlock::spacing());
-                }
-                blocks::turn_block_to_blocks(block, &mut streaming_blocks, w, 0);
+    if let Some(ref streaming) = state.streaming
+        && !streaming.blocks.is_empty()
+    {
+        for (i, block) in streaming.blocks.iter().enumerate() {
+            if i > 0 {
+                streaming_blocks.push(CachedBlock::spacing());
             }
+            blocks::turn_block_to_blocks(block, &mut streaming_blocks, w, 0);
         }
     }
     state.cache.streaming_blocks = streaming_blocks;
@@ -327,10 +327,7 @@ pub fn rebuild_cache(state: &mut AppState, width: u16) {
     }
     blocks_out.extend(state.cache.streaming_blocks.iter().cloned());
 
-    let streaming_empty = state
-        .streaming
-        .as_ref()
-        .map_or(true, |s| s.blocks.is_empty());
+    let streaming_empty = state.streaming.as_ref().is_none_or(|s| s.blocks.is_empty());
     if state.agent_running && streaming_empty {
         if !blocks_out.is_empty() {
             blocks_out.push(CachedBlock::spacing());

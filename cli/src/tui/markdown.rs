@@ -327,7 +327,7 @@ fn pad_cell(text: &str, max_width: usize) -> String {
             chars += 1;
         }
         let mut s: String = text.chars().take(chars).collect();
-        if w + 1 <= max_width {
+        if w < max_width {
             s.push('…');
         }
         s
@@ -506,7 +506,7 @@ fn find_syntax(language: &str) -> &'static syntect::parsing::SyntaxReference {
         "diff" | "patch" => "Diff",
         "git" => "Git Commit",
         "ini" | "cfg" | "conf" => "INI",
-        _ => &language,
+        _ => language,
     };
     SYNTAX_SET
         .find_syntax_by_token(token)

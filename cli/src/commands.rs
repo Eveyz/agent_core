@@ -827,10 +827,10 @@ fn session_sync(state: &mut CliState, rest: &str) -> CommandOutcome {
                 Ok((true, evicted_ids)) => {
                     state.run_manager.todo_store().remove_session(id);
                     state.run_manager.brain().clear_skill_session(id);
-                    if !evicted_ids.is_empty() {
-                        if let Some(mem) = state.run_manager.brain().memory() {
-                            mem.lock().evict_ids(&evicted_ids);
-                        }
+                    if !evicted_ids.is_empty()
+                        && let Some(mem) = state.run_manager.brain().memory()
+                    {
+                        mem.lock().evict_ids(&evicted_ids);
                     }
                     CommandOutcome::info(format!("Deleted session {id}."))
                 }

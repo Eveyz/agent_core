@@ -115,16 +115,15 @@ pub fn handle_key(key: KeyEvent, state: &mut AppState) -> Result<()> {
                 state.update_autocomplete();
                 return Ok(());
             }
-            if state.autocomplete.active {
-                if let Some((cmd, _)) = state
+            if state.autocomplete.active
+                && let Some((cmd, _)) = state
                     .autocomplete
                     .filtered
                     .get(state.autocomplete.selected_index)
-                {
-                    state.input = (*cmd).to_string();
-                    state.cursor_pos = state.input.len();
-                    state.autocomplete.active = false;
-                }
+            {
+                state.input = (*cmd).to_string();
+                state.cursor_pos = state.input.len();
+                state.autocomplete.active = false;
             }
             let text = state.input.trim().to_string();
             if text.is_empty() {

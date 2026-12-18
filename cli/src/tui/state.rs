@@ -620,20 +620,20 @@ impl AppState {
     pub fn find_subagent(&self, id: &str) -> Option<&SubagentState> {
         if let Some(ref streaming) = self.streaming {
             for b in &streaming.blocks {
-                if let TurnBlock::Subagent(sa) = b {
-                    if sa.id == id {
-                        return Some(sa);
-                    }
+                if let TurnBlock::Subagent(sa) = b
+                    && sa.id == id
+                {
+                    return Some(sa);
                 }
             }
         }
         for entry in &self.entries {
             if let Entry::Turn { blocks, .. } = entry {
                 for b in blocks {
-                    if let TurnBlock::Subagent(sa) = b {
-                        if sa.id == id {
-                            return Some(sa);
-                        }
+                    if let TurnBlock::Subagent(sa) = b
+                        && sa.id == id
+                    {
+                        return Some(sa);
                     }
                 }
             }
@@ -687,12 +687,12 @@ impl AppState {
 
     pub fn open_focused_subagent_detail(&mut self) {
         let ids = self.live_subagent_ids();
-        if let Some(idx) = self.focused_subagent_idx {
-            if let Some(id) = ids.get(idx) {
-                self.subagent_view = Some(id.clone());
-                self.subagent_scroll = 0;
-                self.mark_dirty();
-            }
+        if let Some(idx) = self.focused_subagent_idx
+            && let Some(id) = ids.get(idx)
+        {
+            self.subagent_view = Some(id.clone());
+            self.subagent_scroll = 0;
+            self.mark_dirty();
         }
     }
 
@@ -782,16 +782,16 @@ impl AppState {
             }
             None
         };
-        if let Some(ref s) = self.streaming {
-            if let Some(hit) = find(&s.blocks) {
-                return Some(hit);
-            }
+        if let Some(ref s) = self.streaming
+            && let Some(hit) = find(&s.blocks)
+        {
+            return Some(hit);
         }
         for entry in &self.entries {
-            if let Entry::Turn { blocks, .. } = entry {
-                if let Some(hit) = find(blocks) {
-                    return Some(hit);
-                }
+            if let Entry::Turn { blocks, .. } = entry
+                && let Some(hit) = find(blocks)
+            {
+                return Some(hit);
             }
         }
         None
@@ -1238,13 +1238,13 @@ impl AppState {
     }
 
     fn flush_streaming(&mut self) {
-        if let Some(s) = self.streaming.take() {
-            if !s.blocks.is_empty() {
-                self.entries.push(Entry::Turn {
-                    turn: s.turn,
-                    blocks: s.blocks,
-                });
-            }
+        if let Some(s) = self.streaming.take()
+            && !s.blocks.is_empty()
+        {
+            self.entries.push(Entry::Turn {
+                turn: s.turn,
+                blocks: s.blocks,
+            });
         }
     }
 
@@ -1262,30 +1262,30 @@ impl AppState {
                 if let TurnBlock::Tool {
                     name: n, result: r, ..
                 } = b
+                    && n == name
+                    && r.is_none()
                 {
-                    if n == name && r.is_none() {
-                        *r = Some(ToolResult {
-                            text: result.clone(),
-                            is_error,
-                        });
-                        return true;
-                    }
+                    *r = Some(ToolResult {
+                        text: result.clone(),
+                        is_error,
+                    });
+                    return true;
                 }
             }
             false
         };
         match subagent_id {
             None => {
-                if let Some(s) = &mut self.streaming {
-                    if updater(&mut s.blocks) {
-                        return true;
-                    }
+                if let Some(s) = &mut self.streaming
+                    && updater(&mut s.blocks)
+                {
+                    return true;
                 }
                 for entry in self.entries.iter_mut().rev() {
-                    if let Entry::Turn { blocks, .. } = entry {
-                        if updater(blocks) {
-                            return true;
-                        }
+                    if let Entry::Turn { blocks, .. } = entry
+                        && updater(blocks)
+                    {
+                        return true;
                     }
                 }
                 false
@@ -1305,25 +1305,25 @@ impl AppState {
     fn update_subagent_activity(&mut self, id: &str, activity: String) {
         let updater = |blocks: &mut Vec<TurnBlock>| -> bool {
             for b in blocks {
-                if let TurnBlock::Subagent(sa) = b {
-                    if sa.id == id {
-                        sa.current_activity = activity.clone();
-                        return true;
-                    }
+                if let TurnBlock::Subagent(sa) = b
+                    && sa.id == id
+                {
+                    sa.current_activity = activity.clone();
+                    return true;
                 }
             }
             false
         };
-        if let Some(s) = &mut self.streaming {
-            if updater(&mut s.blocks) {
-                return;
-            }
+        if let Some(s) = &mut self.streaming
+            && updater(&mut s.blocks)
+        {
+            return;
         }
         for entry in &mut self.entries {
-            if let Entry::Turn { blocks, .. } = entry {
-                if updater(blocks) {
-                    return;
-                }
+            if let Entry::Turn { blocks, .. } = entry
+                && updater(blocks)
+            {
+                return;
             }
         }
     }
@@ -1332,33 +1332,33 @@ impl AppState {
         let label = if success { "complete" } else { "incomplete" };
         let finalizer = |blocks: &mut Vec<TurnBlock>| -> bool {
             for b in blocks {
-                if let TurnBlock::Subagent(sa) = b {
-                    if sa.id == id {
-                        let elapsed = sa
-                            .started_at
-                            .map(|t| t.elapsed().as_millis() as u64)
-                            .unwrap_or(0);
-                        sa.done = true;
-                        sa.success = success;
-                        sa.iterations = iterations;
-                        sa.elapsed_ms = elapsed;
-                        sa.current_activity = format_elapsed_activity(label, iterations, elapsed);
-                        return true;
-                    }
+                if let TurnBlock::Subagent(sa) = b
+                    && sa.id == id
+                {
+                    let elapsed = sa
+                        .started_at
+                        .map(|t| t.elapsed().as_millis() as u64)
+                        .unwrap_or(0);
+                    sa.done = true;
+                    sa.success = success;
+                    sa.iterations = iterations;
+                    sa.elapsed_ms = elapsed;
+                    sa.current_activity = format_elapsed_activity(label, iterations, elapsed);
+                    return true;
                 }
             }
             false
         };
-        if let Some(s) = &mut self.streaming {
-            if finalizer(&mut s.blocks) {
-                return;
-            }
+        if let Some(s) = &mut self.streaming
+            && finalizer(&mut s.blocks)
+        {
+            return;
         }
         for entry in &mut self.entries {
-            if let Entry::Turn { blocks, .. } = entry {
-                if finalizer(blocks) {
-                    return;
-                }
+            if let Entry::Turn { blocks, .. } = entry
+                && finalizer(blocks)
+            {
+                return;
             }
         }
     }
@@ -1418,13 +1418,13 @@ impl AppState {
                 true
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.subagent_view.is_none() {
-                    if let Some(sa_id) = self.find_hovered_subagent(mouse.row, main_area) {
-                        self.subagent_view = Some(sa_id);
-                        self.subagent_scroll = 0;
-                        self.hovered_subagent = None;
-                        self.mark_dirty();
-                    }
+                if self.subagent_view.is_none()
+                    && let Some(sa_id) = self.find_hovered_subagent(mouse.row, main_area)
+                {
+                    self.subagent_view = Some(sa_id);
+                    self.subagent_scroll = 0;
+                    self.hovered_subagent = None;
+                    self.mark_dirty();
                 }
                 true
             }
@@ -1463,20 +1463,20 @@ fn find_subagent_children_mut<'a>(
 ) -> Option<&'a mut Vec<TurnBlock>> {
     if let Some(s) = streaming {
         for b in &mut s.blocks {
-            if let TurnBlock::Subagent(sa) = b {
-                if sa.id == id {
-                    return Some(&mut sa.children);
-                }
+            if let TurnBlock::Subagent(sa) = b
+                && sa.id == id
+            {
+                return Some(&mut sa.children);
             }
         }
     }
     for entry in entries {
         if let Entry::Turn { blocks, .. } = entry {
             for b in blocks {
-                if let TurnBlock::Subagent(sa) = b {
-                    if sa.id == id {
-                        return Some(&mut sa.children);
-                    }
+                if let TurnBlock::Subagent(sa) = b
+                    && sa.id == id
+                {
+                    return Some(&mut sa.children);
                 }
             }
         }

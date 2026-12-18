@@ -15,7 +15,7 @@ pub fn estimate_height(input: &str, width: u16) -> u16 {
     let mut rows = 0usize;
     for line in input.lines() {
         let w = line.width().max(1);
-        rows += (w + inner - 1) / inner;
+        rows += w.div_ceil(inner);
     }
     if input.is_empty() || input.ends_with('\n') {
         rows += 1;
