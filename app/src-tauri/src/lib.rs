@@ -1245,6 +1245,7 @@ async fn approve_tool(
 
 #[tauri::command]
 async fn approve_agent_conversation_tool(
+    app: AppHandle,
     state: State<'_, AppState>,
     turn_id: String,
     prompt_id: String,
@@ -1262,29 +1263,45 @@ async fn approve_agent_conversation_tool(
     }
     let approved = choice_enum.is_allowed();
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let updated_run: Option<(String, String)> = tokio::task::spawn_blocking(move || {
         let Some(run_id) = turn_id
             .strip_prefix("user:")
             .and_then(|rest| rest.rsplit_once(':'))
             .map(|(run_id, _)| run_id.to_string())
         else {
-            return Ok(());
+            return Ok::<_, String>(None);
         };
         let Ok(run) = room.store().run(&run_id) else {
-            return Ok(());
+            return Ok(None);
         };
         if run.status != agent_core::ChannelRunStatus::WaitingApproval {
-            return Ok(());
+            return Ok(None);
         }
+        let channel_id = run.channel_id.clone();
+        let run_id = run.id.clone();
         let _ = room.command(agent_core::ChannelCommand::ResolveApproval {
             channel_id: run.channel_id,
             run_id: run.id,
             approved,
         });
-        Ok(())
+        Ok(Some((channel_id, run_id)))
     })
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())??;
+    if let Some((channel_id, run_id)) = updated_run {
+        let payload = serde_json::json!([{
+            "conversation_id": &channel_id,
+            "channel_id": &channel_id,
+            "run_id": &run_id,
+            "run_updated": true,
+        }]);
+        let _ = app.emit("agent-conversation-event-batch", &payload);
+        let _ = app.emit(
+            "channel-list-updated",
+            serde_json::json!({ "channel_id": &channel_id }),
+        );
+    }
+    Ok(())
 }
 
 /// Answer a pending `ask_user` clarification request.
@@ -4561,23 +4578,34 @@ pub fn run() {
                                 }
                                 break;
                             };
+                            const MAX_WORKFLOW_COALESCE_BYTES: usize = 16 * 1024;
                             let urgent = evt.kind == "approval_required";
                             let coalesceable = evt.kind == "text" || evt.kind == "thinking";
+                            let mut coalesced = false;
+                            let mut coalesced_len = 0usize;
                             if coalesceable {
-                                if let Some(existing) = pending.iter_mut().rev().find(|prev| {
+                                // Only coalesce with the MOST RECENT buffered event for this
+                                // (run_id, node_key, attempt) — never jump backwards over a
+                                // tool_start/tool_end/turn_start boundary.
+                                if let Some(last_for_node) = pending.iter_mut().rev().find(|prev| {
                                     prev.run_id == evt.run_id
                                         && prev.node_key == evt.node_key
                                         && prev.attempt == evt.attempt
-                                        && prev.kind == evt.kind
                                 }) {
-                                    existing.content.push_str(&evt.content);
-                                } else {
-                                    pending.push(evt);
+                                    if last_for_node.kind == evt.kind {
+                                        last_for_node.content.push_str(&evt.content);
+                                        coalesced_len = last_for_node.content.len();
+                                        coalesced = true;
+                                    }
                                 }
-                            } else {
+                            }
+                            if !coalesced {
+                                coalesced_len = evt.content.len();
                                 pending.push(evt);
                             }
-                            if urgent && !pending.is_empty() {
+                            if (urgent || coalesced_len >= MAX_WORKFLOW_COALESCE_BYTES)
+                                && !pending.is_empty()
+                            {
                                 let batch = std::mem::take(&mut pending);
                                 let _ = workflow_stream_app.emit("workflow-stream-batch", &batch);
                             }
@@ -4611,12 +4639,11 @@ pub fn run() {
                 agent_core::workflow::runtime::DurableWorkflowRuntime::new_with_listener(
                     workflow_store.clone(),
                     workflow_activities,
-                    Some(Arc::new(move |snapshot, events| {
+                    Some(Arc::new(move |snapshot, _events| {
                         let _ = workflow_state_app.emit(
                             "workflow-state-event",
                             serde_json::json!({
                                 "snapshot": snapshot,
-                                "events": events,
                             }),
                         );
                     })),
@@ -4653,9 +4680,18 @@ pub fn run() {
                 }),
             );
             let recovered_room = channel_room.clone();
+            let recovered_app = app.handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if let Err(error) = recovered_room.recover_interrupted() {
-                    eprintln!("[channel] recover interrupted failed: {error}");
+                match recovered_room.recover_interrupted() {
+                    Ok(_) => {
+                        let _ = recovered_app.emit(
+                            "channel-list-updated",
+                            serde_json::json!({ "recovered": true }),
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("[channel] recover interrupted failed: {error}");
+                    }
                 }
             });
 

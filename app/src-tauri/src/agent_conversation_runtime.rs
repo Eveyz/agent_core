@@ -122,74 +122,270 @@ impl AgentConversationRuntime {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
-            let mut overlay_text = String::new();
-            let mut last_live_sync = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(1))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut live_dirty = false;
-            const LIVE_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+            const BATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(32);
+            const MAX_COALESCED_DELTAS: usize = 32;
+            const MAX_COALESCED_BYTES: usize = 16 * 1024;
+            let mut pending: Vec<agent_core::types::AgentEvent> = Vec::with_capacity(16);
+            let mut coalesced_count: usize = 0;
+            let mut coalesced_bytes: usize = 0;
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
+            let mut saw_terminal = false;
 
-            while let Some(event) = event_rx.recv().await {
-                let mut force_live_sync = false;
-                match &event {
-                    agent_core::types::AgentEvent::MessageUpdate {
-                        delta: agent_core::types::MessageDelta::Text(delta),
-                        ..
-                    } => {
-                        overlay_text.push_str(delta);
-                        live_dirty = true;
-                    }
-                    agent_core::types::AgentEvent::MessageEnd { .. }
-                    | agent_core::types::AgentEvent::AgentEnd { .. }
-                    | agent_core::types::AgentEvent::SubagentEnd { .. }
-                    | agent_core::types::AgentEvent::Aborted { .. } => {
-                        force_live_sync = live_dirty;
-                    }
-                    _ => {}
+            let flush_pending = |pending: &mut Vec<agent_core::types::AgentEvent>,
+                                 coalesced_count: &mut usize,
+                                 coalesced_bytes: &mut usize,
+                                 flush_deadline: &mut Option<tokio::time::Instant>| {
+                if pending.is_empty() {
+                    *coalesced_count = 0;
+                    *coalesced_bytes = 0;
+                    *flush_deadline = None;
+                    return;
                 }
-                if live_dirty && (force_live_sync || last_live_sync.elapsed() >= LIVE_SYNC_INTERVAL) {
-                    if let Some(state) = app_handle.try_state::<crate::AppState>() {
-                        state.channel_room.set_live_turn(
-                            &conversation_id,
-                            agent_core::LiveTurn {
-                                turn_id: turn_id.clone(),
-                                agent_id: agent_id.clone(),
-                                overlay_revision: 0,
-                                blocks: vec![serde_json::json!({ "text": &overlay_text })],
-                            },
+                let batch: Vec<serde_json::Value> = pending
+                    .drain(..)
+                    .map(|ev| {
+                        serde_json::json!({
+                            "conversation_id": &conversation_id,
+                            "agent_id": &agent_id,
+                            "turn_id": &turn_id,
+                            "event": ev,
+                        })
+                    })
+                    .collect();
+                *coalesced_count = 0;
+                *coalesced_bytes = 0;
+                *flush_deadline = None;
+                let _ = app_handle.emit("agent-conversation-event-batch", &batch);
+            };
+
+            loop {
+                let next_event = if let Some(deadline) = flush_deadline {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => None,
+                        recv = event_rx.recv() => Some(recv),
+                    }
+                } else {
+                    Some(event_rx.recv().await)
+                };
+
+                match next_event {
+                    None => {
+                        flush_pending(
+                            &mut pending,
+                            &mut coalesced_count,
+                            &mut coalesced_bytes,
+                            &mut flush_deadline,
                         );
                     }
-                    last_live_sync = std::time::Instant::now();
-                    live_dirty = false;
-                }
-                if matches!(
-                    event,
-                    agent_core::types::AgentEvent::ApprovalRequired { .. }
-                        | agent_core::types::AgentEvent::SubagentApprovalRequired { .. }
-                ) {
-                    if let Some(state) = app_handle.try_state::<crate::AppState>() {
-                        if let Ok(Some(run)) =
-                            state.channel_room.store().active_run(&conversation_id)
+                    Some(None) => {
+                        if !saw_terminal {
+                            pending.push(agent_core::types::AgentEvent::Aborted {
+                                reason: "turn_closed".to_string(),
+                            });
+                        }
+                        flush_pending(
+                            &mut pending,
+                            &mut coalesced_count,
+                            &mut coalesced_bytes,
+                            &mut flush_deadline,
+                        );
+                        break;
+                    }
+                    Some(Some(event)) => {
+                        if matches!(
+                            event,
+                            agent_core::types::AgentEvent::AgentEnd { .. }
+                                | agent_core::types::AgentEvent::SubagentEnd { .. }
+                                | agent_core::types::AgentEvent::Aborted { .. }
+                        ) {
+                            saw_terminal = true;
+                        }
+
+                        let mut waiting_approval_run_id: Option<String> = None;
+                        if matches!(
+                            event,
+                            agent_core::types::AgentEvent::ApprovalRequired { .. }
+                                | agent_core::types::AgentEvent::SubagentApprovalRequired { .. }
+                        ) {
+                            if let Some(state) = app_handle.try_state::<crate::AppState>() {
+                                if let Ok(Some(run)) =
+                                    state.channel_room.store().active_run(&conversation_id)
+                                {
+                                    let _ = state.channel_room.store().set_run_status(
+                                        &run.id,
+                                        agent_core::ChannelRunStatus::WaitingApproval,
+                                        "",
+                                    );
+                                    waiting_approval_run_id = Some(run.id);
+                                }
+                            }
+                        }
+
+                        // Coalesce consecutive streaming text/thinking/tool-output deltas within 32ms
+                        // (including SubagentMessageUpdate / SubagentToolUpdate emitted by CustomAgentRunner)
+                        // so parallel channel agents never flood WKWebView with per-token IPC hops.
+                        let is_batchable = matches!(
+                            event,
+                            agent_core::types::AgentEvent::MessageUpdate { .. }
+                                | agent_core::types::AgentEvent::SubagentMessageUpdate { .. }
+                                | agent_core::types::AgentEvent::ToolExecutionUpdate { .. }
+                                | agent_core::types::AgentEvent::SubagentToolUpdate { .. }
+                        );
+                        let delta_bytes = match &event {
+                            agent_core::types::AgentEvent::MessageUpdate { delta, .. }
+                            | agent_core::types::AgentEvent::SubagentMessageUpdate { delta, .. } => {
+                                match delta {
+                                    agent_core::types::MessageDelta::Text(s)
+                                    | agent_core::types::MessageDelta::Thinking(s) => s.len(),
+                                }
+                            }
+                            agent_core::types::AgentEvent::ToolExecutionUpdate {
+                                partial_result,
+                                ..
+                            }
+                            | agent_core::types::AgentEvent::SubagentToolUpdate {
+                                partial_result,
+                                ..
+                            } => partial_result.len(),
+                            _ => 0,
+                        };
+                        let approval_update = runtime.observe_event(&turn_id, event.clone());
+
+                        let mut coalesced = false;
+                        if is_batchable {
+                            if let Some(prev) = pending.last_mut() {
+                                match (prev, &event) {
+                                    (
+                                        agent_core::types::AgentEvent::MessageUpdate {
+                                            message_id: prev_id,
+                                            delta: agent_core::types::MessageDelta::Text(prev_text),
+                                        },
+                                        agent_core::types::AgentEvent::MessageUpdate {
+                                            message_id: next_id,
+                                            delta: agent_core::types::MessageDelta::Text(next_text),
+                                        },
+                                    ) if prev_id == next_id => {
+                                        prev_text.push_str(next_text);
+                                        coalesced = true;
+                                    }
+                                    (
+                                        agent_core::types::AgentEvent::MessageUpdate {
+                                            message_id: prev_id,
+                                            delta: agent_core::types::MessageDelta::Thinking(prev_text),
+                                        },
+                                        agent_core::types::AgentEvent::MessageUpdate {
+                                            message_id: next_id,
+                                            delta: agent_core::types::MessageDelta::Thinking(next_text),
+                                        },
+                                    ) if prev_id == next_id => {
+                                        prev_text.push_str(next_text);
+                                        coalesced = true;
+                                    }
+                                    (
+                                        agent_core::types::AgentEvent::SubagentMessageUpdate {
+                                            subagent_id: prev_sub,
+                                            message_id: prev_id,
+                                            delta: agent_core::types::MessageDelta::Text(prev_text),
+                                        },
+                                        agent_core::types::AgentEvent::SubagentMessageUpdate {
+                                            subagent_id: next_sub,
+                                            message_id: next_id,
+                                            delta: agent_core::types::MessageDelta::Text(next_text),
+                                        },
+                                    ) if prev_sub == next_sub && prev_id == next_id => {
+                                        prev_text.push_str(next_text);
+                                        coalesced = true;
+                                    }
+                                    (
+                                        agent_core::types::AgentEvent::SubagentMessageUpdate {
+                                            subagent_id: prev_sub,
+                                            message_id: prev_id,
+                                            delta: agent_core::types::MessageDelta::Thinking(prev_text),
+                                        },
+                                        agent_core::types::AgentEvent::SubagentMessageUpdate {
+                                            subagent_id: next_sub,
+                                            message_id: next_id,
+                                            delta: agent_core::types::MessageDelta::Thinking(next_text),
+                                        },
+                                    ) if prev_sub == next_sub && prev_id == next_id => {
+                                        prev_text.push_str(next_text);
+                                        coalesced = true;
+                                    }
+                                    (
+                                        agent_core::types::AgentEvent::ToolExecutionUpdate {
+                                            tool_call_id: prev_id,
+                                            partial_result: prev_out,
+                                            ..
+                                        },
+                                        agent_core::types::AgentEvent::ToolExecutionUpdate {
+                                            tool_call_id: next_id,
+                                            partial_result: next_out,
+                                            ..
+                                        },
+                                    ) if prev_id == next_id => {
+                                        prev_out.push_str(next_out);
+                                        coalesced = true;
+                                    }
+                                    (
+                                        agent_core::types::AgentEvent::SubagentToolUpdate {
+                                            subagent_id: prev_sub,
+                                            tool_call_id: prev_id,
+                                            partial_result: prev_out,
+                                        },
+                                        agent_core::types::AgentEvent::SubagentToolUpdate {
+                                            subagent_id: next_sub,
+                                            tool_call_id: next_id,
+                                            partial_result: next_out,
+                                        },
+                                    ) if prev_sub == next_sub && prev_id == next_id => {
+                                        prev_out.push_str(next_out);
+                                        coalesced = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        if !coalesced {
+                            pending.push(event);
+                        }
+                        coalesced_count += 1;
+                        coalesced_bytes += delta_bytes;
+
+                        let deadline_elapsed =
+                            flush_deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
+                        if !is_batchable
+                            || coalesced_count >= MAX_COALESCED_DELTAS
+                            || coalesced_bytes >= MAX_COALESCED_BYTES
+                            || deadline_elapsed
                         {
-                            let _ = state.channel_room.store().set_run_status(
-                                &run.id,
-                                agent_core::ChannelRunStatus::WaitingApproval,
-                                "",
+                            flush_pending(
+                                &mut pending,
+                                &mut coalesced_count,
+                                &mut coalesced_bytes,
+                                &mut flush_deadline,
+                            );
+                        } else if flush_deadline.is_none() {
+                            flush_deadline = Some(tokio::time::Instant::now() + BATCH_INTERVAL);
+                        }
+
+                        if let Some(update) = approval_update {
+                            let _ = app_handle.emit("agent-conversation-approval", update);
+                        }
+                        if let Some(run_id) = waiting_approval_run_id {
+                            let run_payload = serde_json::json!([{
+                                "conversation_id": &conversation_id,
+                                "channel_id": &conversation_id,
+                                "run_id": run_id,
+                                "run_updated": true,
+                            }]);
+                            let _ = app_handle.emit("agent-conversation-event-batch", &run_payload);
+                            let _ = app_handle.emit(
+                                "channel-list-updated",
+                                serde_json::json!({ "channel_id": &conversation_id }),
                             );
                         }
                     }
-                }
-                let _ = app_handle.emit(
-                    "agent-conversation-event",
-                    serde_json::json!({
-                        "conversation_id": conversation_id,
-                        "agent_id": agent_id,
-                        "turn_id": turn_id,
-                        "event": &event,
-                    }),
-                );
-                if let Some(update) = runtime.observe_event(&turn_id, event) {
-                    let _ = app_handle.emit("agent-conversation-approval", update);
                 }
             }
         });

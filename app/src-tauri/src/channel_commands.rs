@@ -12,7 +12,6 @@ pub struct AgentConversationView {
     pub conversation: agent_core::AgentConversation,
     pub session: FrontendSession,
     pub messaging: agent_core::MessageObservation,
-    pub swarm: Option<agent_core::SwarmSnapshot>,
     pub channel: Option<agent_core::Channel>,
     pub entries: Vec<agent_core::ChannelEntry>,
     pub wait_reason: Option<String>,
@@ -22,10 +21,8 @@ pub struct AgentConversationView {
     pub active_run: Option<agent_core::RunView>,
     #[serde(default)]
     pub queued_runs: Vec<agent_core::QueuedRunView>,
-    #[serde(default)]
-    pub live_turns: Vec<agent_core::LiveTurn>,
-    #[serde(default)]
-    pub pending_actions: Vec<agent_core::PendingAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_board: Option<agent_core::RoomBoard>,
 }
 
 #[derive(serde::Serialize)]
@@ -461,7 +458,6 @@ pub async fn get_agent_history(
 async fn load_agent_conversation_view(
     room: agent_core::ChannelRoom,
     messaging: agent_core::AgentMessaging,
-    swarm_coordinator: agent_core::SwarmCoordinator,
     agent_conversation_runtime: agent_conversation_runtime::AgentConversationRuntime,
     session_manager: Arc<agent_core::SessionManager>,
     conversation: agent_core::AgentConversation,
@@ -475,9 +471,6 @@ async fn load_agent_conversation_view(
         let messaging = messaging
             .observe(&conversation_id, 0)
             .map_err(|error| error.to_string())?;
-        let swarm = swarm_coordinator
-            .latest_for_channel(&conversation.id)
-            .map_err(|error| error.to_string())?;
         let approvals = agent_conversation_runtime.pending_for_conversation(&conversation_id);
         let pending_messages =
             agent_conversation_runtime.pending_messages_for_conversation(&conversation_id);
@@ -487,6 +480,7 @@ async fn load_agent_conversation_view(
             snapshot.active_run.as_ref().map(|view| &view.run),
             snapshot.queued_runs.len(),
         );
+        let room_board = room.store().load_room_board(&conversation.id).ok();
         let session = session_manager
             .resume(&session_id)
             .map_err(|error| error.to_string())?
@@ -495,7 +489,6 @@ async fn load_agent_conversation_view(
             conversation,
             session: to_frontend_session(session),
             messaging,
-            swarm,
             channel: Some(snapshot.channel),
             entries: snapshot.entries,
             wait_reason,
@@ -503,8 +496,7 @@ async fn load_agent_conversation_view(
             pending_messages,
             active_run: snapshot.active_run,
             queued_runs: snapshot.queued_runs,
-            live_turns: snapshot.live_turns,
-            pending_actions: snapshot.pending_actions,
+            room_board,
         })
     })
     .await
@@ -641,6 +633,10 @@ async fn run_agent_conversation_turn(
                         agent_core::ChannelRunStatus::Running,
                         "",
                     );
+                    let _ = app_handle.emit(
+                        "channel-list-updated",
+                        serde_json::json!({ "channel_id": &conversation.id }),
+                    );
                 }
             }
             if let Some(lease) = lease {
@@ -656,6 +652,10 @@ async fn run_agent_conversation_turn(
                         &run.id,
                         agent_core::ChannelRunStatus::WaitingWorkspace,
                         "",
+                    );
+                    let _ = app_handle.emit(
+                        "channel-list-updated",
+                        serde_json::json!({ "channel_id": &conversation.id }),
                     );
                 }
             }
@@ -776,6 +776,7 @@ pub(crate) async fn append_agent_conversation_user_message(
 
 #[tauri::command]
 pub async fn open_agent_conversation(
+    app: AppHandle,
     state: State<'_, AppState>,
     agent_id: String,
     project_id: Option<String>,
@@ -799,6 +800,10 @@ pub async fn open_agent_conversation(
     .await
     .map_err(|error| format!("open agent conversation task failed: {error}"))?
     .map_err(|error: anyhow::Error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": channel_id }),
+    );
     let messaging = state.agent_messaging.clone();
     let conversation = tokio::task::spawn_blocking({
         let messaging = messaging.clone();
@@ -810,7 +815,6 @@ pub async fn open_agent_conversation(
     load_agent_conversation_view(
         room,
         messaging,
-        state.swarm_coordinator.clone(),
         state.agent_conversation_runtime.clone(),
         state.session_manager.clone(),
         conversation,
@@ -834,6 +838,7 @@ pub async fn list_agent_conversations(
 
 #[tauri::command]
 pub async fn create_agent_channel(
+    app: AppHandle,
     state: State<'_, AppState>,
     title: String,
     agent_ids: Vec<String>,
@@ -842,7 +847,7 @@ pub async fn create_agent_channel(
     idempotency_key: Option<String>,
 ) -> Result<agent_core::Channel, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let channel = tokio::task::spawn_blocking(move || {
         let outcome = room.command(agent_core::ChannelCommand::CreateChannel {
             title,
             agent_ids,
@@ -857,17 +862,23 @@ pub async fn create_agent_channel(
     })
     .await
     .map_err(|error| format!("create channel task failed: {error}"))?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": channel.id }),
+    );
+    Ok(channel)
 }
 
 #[tauri::command]
 pub async fn create_direct_channel(
+    app: AppHandle,
     state: State<'_, AppState>,
     agent_id: String,
     project_id: Option<String>,
 ) -> Result<agent_core::Channel, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let channel = tokio::task::spawn_blocking(move || {
         let outcome = room.command(agent_core::ChannelCommand::EnsureDirect {
             agent_id,
             project_id: project_id.unwrap_or_else(|| "__adhoc_chat__".into()),
@@ -882,7 +893,12 @@ pub async fn create_direct_channel(
     })
     .await
     .map_err(|error| format!("create direct channel task failed: {error}"))?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": channel.id }),
+    );
+    Ok(channel)
 }
 
 #[tauri::command]
@@ -905,12 +921,14 @@ pub async fn list_channels(
 
 #[tauri::command]
 pub async fn add_channel_member(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
     agent_id: String,
 ) -> Result<agent_core::Channel, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let emit_channel_id = channel_id.clone();
+    let channel = tokio::task::spawn_blocking(move || {
         room.command(agent_core::ChannelCommand::AddMember {
             channel_id: channel_id.clone(),
             agent_id,
@@ -919,17 +937,24 @@ pub async fn add_channel_member(
     })
     .await
     .map_err(|error| format!("add channel member task failed: {error}"))?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": emit_channel_id }),
+    );
+    Ok(channel)
 }
 
 #[tauri::command]
 pub async fn remove_channel_member(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
     agent_id: String,
 ) -> Result<agent_core::Channel, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let emit_channel_id = channel_id.clone();
+    let channel = tokio::task::spawn_blocking(move || {
         room.command(agent_core::ChannelCommand::RemoveMember {
             channel_id: channel_id.clone(),
             agent_id,
@@ -938,17 +963,24 @@ pub async fn remove_channel_member(
     })
     .await
     .map_err(|error| format!("remove channel member task failed: {error}"))?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": emit_channel_id }),
+    );
+    Ok(channel)
 }
 
 #[tauri::command]
 pub async fn set_channel_lead(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
     agent_id: String,
 ) -> Result<agent_core::Channel, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let emit_channel_id = channel_id.clone();
+    let channel = tokio::task::spawn_blocking(move || {
         room.command(agent_core::ChannelCommand::ChangeLead {
             channel_id: channel_id.clone(),
             agent_id,
@@ -957,7 +989,12 @@ pub async fn set_channel_lead(
     })
     .await
     .map_err(|error| format!("set channel lead task failed: {error}"))?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": emit_channel_id }),
+    );
+    Ok(channel)
 }
 
 #[tauri::command]
@@ -978,13 +1015,15 @@ pub async fn set_channel_collaboration_mode(
 
 #[tauri::command]
 pub async fn update_agent_channel(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
     title: Option<String>,
     instructions: Option<String>,
 ) -> Result<agent_core::Channel, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let emit_channel_id = channel_id.clone();
+    let channel = tokio::task::spawn_blocking(move || {
         room.command(agent_core::ChannelCommand::UpdateSettings {
             channel_id: channel_id.clone(),
             title,
@@ -994,7 +1033,12 @@ pub async fn update_agent_channel(
     })
     .await
     .map_err(|error| format!("update channel task failed: {error}"))?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": emit_channel_id }),
+    );
+    Ok(channel)
 }
 
 #[tauri::command]
@@ -1055,12 +1099,14 @@ pub async fn apply_channel_back(
 
 #[tauri::command]
 pub async fn mark_channel_read(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
     sequence: i64,
 ) -> Result<agent_core::CommandOutcome, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let emit_channel_id = channel_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
         room.command(agent_core::ChannelCommand::MarkRead {
             channel_id,
             sequence,
@@ -1068,18 +1114,25 @@ pub async fn mark_channel_read(
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": emit_channel_id }),
+    );
+    Ok(outcome)
 }
 
 #[tauri::command]
 pub async fn retry_channel_turn(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
     run_id: String,
     turn_id: String,
 ) -> Result<agent_core::CommandOutcome, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let emit_channel_id = channel_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
         room.command(agent_core::ChannelCommand::RetryTurn {
             channel_id,
             run_id,
@@ -1088,7 +1141,12 @@ pub async fn retry_channel_turn(
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": emit_channel_id }),
+    );
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -1107,7 +1165,6 @@ pub async fn open_agent_channel(
     load_agent_conversation_view(
         state.channel_room.clone(),
         messaging,
-        state.swarm_coordinator.clone(),
         state.agent_conversation_runtime.clone(),
         state.session_manager.clone(),
         conversation,
@@ -1297,14 +1354,16 @@ impl agent_core::ChannelEventSink for TauriChannelEventSink {
     }
 
     fn on_run_updated(&self, channel_id: &str, run_id: &str) {
+        let payload = serde_json::json!([{
+            "conversation_id": channel_id,
+            "channel_id": channel_id,
+            "run_id": run_id,
+            "run_updated": true,
+        }]);
+        let _ = self.app.emit("agent-conversation-event-batch", &payload);
         let _ = self.app.emit(
-            "agent-conversation-event",
-            serde_json::json!({
-                "conversation_id": channel_id,
-                "channel_id": channel_id,
-                "run_id": run_id,
-                "run_updated": true,
-            }),
+            "channel-list-updated",
+            serde_json::json!({ "channel_id": channel_id }),
         );
     }
 }
@@ -1327,8 +1386,18 @@ impl agent_core::RoomExecutor for AppDriveExecutor {
                 state.channel_workspace_leases.clone(),
                 Arc::new(TauriChannelEventSink { app: app.clone() }),
             );
-            if let Err(error) = driver.drive_run(room, run_id).await {
+            let run_id_for_err = run_id.clone();
+            if let Err(error) = driver.drive_run(room.clone(), run_id).await {
                 eprintln!("[channel] run failed: {error:#}");
+                let channel_id = room
+                    .store()
+                    .run(&run_id_for_err)
+                    .ok()
+                    .map(|r| r.channel_id);
+                let _ = app.emit(
+                    "channel-list-updated",
+                    serde_json::json!({ "channel_id": channel_id }),
+                );
             }
         });
     }
@@ -1336,6 +1405,7 @@ impl agent_core::RoomExecutor for AppDriveExecutor {
 
 #[tauri::command]
 pub async fn send_agent_conversation_message(
+    app: AppHandle,
     state: State<'_, AppState>,
     conversation_id: String,
     input: String,
@@ -1390,12 +1460,15 @@ pub async fn send_agent_conversation_message(
     let view = load_agent_conversation_view(
         state.channel_room.clone(),
         messaging,
-        state.swarm_coordinator.clone(),
         state.agent_conversation_runtime.clone(),
         state.session_manager.clone(),
         source,
     )
     .await?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": conversation_id }),
+    );
     Ok(AgentConversationSendResult {
         view,
         deliveries: Vec::new(),
@@ -1404,17 +1477,24 @@ pub async fn send_agent_conversation_message(
 
 #[tauri::command]
 pub async fn stop_channel_run(
+    app: AppHandle,
     state: State<'_, AppState>,
     channel_id: String,
     run_id: Option<String>,
 ) -> Result<agent_core::CommandOutcome, String> {
     let room = state.channel_room.clone();
-    tokio::task::spawn_blocking(move || {
+    let emit_channel_id = channel_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
         room.command(agent_core::ChannelCommand::StopRun { channel_id, run_id })
     })
     .await
     .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let _ = app.emit(
+        "channel-list-updated",
+        serde_json::json!({ "channel_id": emit_channel_id }),
+    );
+    Ok(outcome)
 }
 
 /// Run a custom agent standalone (outside of a workflow).
