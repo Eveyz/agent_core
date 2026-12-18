@@ -190,7 +190,9 @@ impl ChannelDriver {
                 )
                 .await?;
             } else {
-                // Parallel read-only speaker wave!
+                // Parallel read-only speaker wave! Signal frontend before spawning so
+                // parallel live turn buckets activate immediately instead of queuing.
+                self.sink.on_run_updated(&channel_id, &run_id);
                 let mut set = JoinSet::new();
                 for turn in batch {
                     let driver = self.clone();

@@ -3851,6 +3851,17 @@ impl SessionManager {
     /// row (including child sessions) so callers holding a `MemoryManager` can
     /// immediately evict them from in-memory BM25 / HNSW indexes.
     pub fn delete_returning_recall_ids(&self, session_id: &str) -> Result<(bool, Vec<String>)> {
+        self.delete_returning_recall_ids_with_agverse_path(
+            session_id,
+            &crate::paths::get_global_agverse_md_path(),
+        )
+    }
+
+    fn delete_returning_recall_ids_with_agverse_path(
+        &self,
+        session_id: &str,
+        agverse_path: &std::path::Path,
+    ) -> Result<(bool, Vec<String>)> {
         // 1. Find child sessions. Drop the lock before recursing —
         //    parking_lot::Mutex is NOT reentrant, so holding it while
         //    calling self.delete() would deadlock.
@@ -3865,7 +3876,9 @@ impl SessionManager {
         // Recurse into children (each gets its own transaction)
         let mut evicted_recall_ids = Vec::new();
         for child_id in &child_ids {
-            if let Ok((_, child_recall_ids)) = self.delete_returning_recall_ids(child_id) {
+            if let Ok((_, child_recall_ids)) =
+                self.delete_returning_recall_ids_with_agverse_path(child_id, agverse_path)
+            {
                 evicted_recall_ids.extend(child_recall_ids);
             }
         }
@@ -3897,117 +3910,124 @@ impl SessionManager {
             stmt.query_map(rusqlite::params![session_id], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let mut agverse_edit = crate::memory::reflection::remove_facts_from_agverse(
+        let mut agverse_edit = crate::memory::reflection::remove_facts_from_agverse_at_path(
             self.storage.clone(),
+            agverse_path.to_path_buf(),
             &reflected_facts,
         )?;
-        let mut db = self.storage.conn();
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare("SELECT id FROM recall_memory WHERE session_id = ?1")?;
-            let rows = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))?;
-            for id in rows.flatten() {
-                evicted_recall_ids.push(id);
+        // Scope `db` (`parking_lot::MutexGuard`) tightly around the transaction so it is
+        // ALWAYS released before `agverse_edit.finish()` (which acquires `self.storage.conn()`
+        // and would self-deadlock on the non-reentrant mutex!) and before filesystem/worktree cleanup.
+        let changed = {
+            let mut db = self.storage.conn();
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut stmt = tx.prepare("SELECT id FROM recall_memory WHERE session_id = ?1")?;
+                let rows = stmt.query_map(rusqlite::params![session_id], |row| row.get::<_, String>(0))?;
+                for id in rows.flatten() {
+                    evicted_recall_ids.push(id);
+                }
             }
-        }
-        tx.execute(
-            "INSERT INTO deleted_reflection_sessions(session_id, deleted_at) VALUES (?1, ?2) \
-             ON CONFLICT(session_id) DO UPDATE SET deleted_at = excluded.deleted_at",
-            rusqlite::params![session_id, Utc::now().to_rfc3339()],
-        )?;
-        tx.execute(
-            "DELETE FROM reflection_fact_sources WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM archival_memory WHERE id IN \
-             (SELECT f.archival_id FROM reflection_facts f \
-              WHERE NOT EXISTS (SELECT 1 FROM reflection_fact_sources s WHERE s.fact_key = f.fact_key))",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM reflection_facts WHERE NOT EXISTS \
-             (SELECT 1 FROM reflection_fact_sources s WHERE s.fact_key = reflection_facts.fact_key)",
-            [],
-        )?;
-        tx.execute(
-            "DELETE FROM reflection_state WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-
-        tx.execute(
-            "DELETE FROM recall_memory WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM conversation_summaries WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM agent_history WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM workflow_runs WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM cronjob_runs WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM session_artifacts WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM prompts WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM session_messages WHERE session_id = ?1",
-            rusqlite::params![session_id],
-        )?;
-        // Clean up A2A agent messaging rows that reference `agent_conversations`
-        // without `ON DELETE CASCADE`, so deleting a session backing an agent
-        // conversation never fails with `FOREIGN KEY constraint failed`.
-        tx.execute(
-            "DELETE FROM agent_message_tasks WHERE recipient_conversation_id IN \
-             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
-             OR message_id IN (SELECT id FROM agent_messages WHERE source_conversation_id IN \
-             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
-             OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1)) \
-             OR output_message_id IN (SELECT id FROM agent_messages WHERE source_conversation_id IN \
-             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
-             OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1))",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM agent_swarm_messages WHERE message_id IN \
-             (SELECT id FROM agent_messages WHERE source_conversation_id IN \
-              (SELECT id FROM agent_conversations WHERE session_id = ?1) \
-              OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1))",
-            rusqlite::params![session_id],
-        )?;
-        tx.execute(
-            "DELETE FROM agent_messages WHERE source_conversation_id IN \
-             (SELECT id FROM agent_conversations WHERE session_id = ?1) \
-             OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1)",
-            rusqlite::params![session_id],
-        )?;
-
-        let changed = tx.execute(
-            "DELETE FROM sessions WHERE id = ?1",
-            rusqlite::params![session_id],
-        )?;
-
-        if let Some(operation_id) = agverse_edit.id() {
             tx.execute(
-                "UPDATE reflection_file_operations SET state = 'committed' WHERE id = ?1",
-                [operation_id],
+                "INSERT INTO deleted_reflection_sessions(session_id, deleted_at) VALUES (?1, ?2) \
+                 ON CONFLICT(session_id) DO UPDATE SET deleted_at = excluded.deleted_at",
+                rusqlite::params![session_id, Utc::now().to_rfc3339()],
             )?;
-        }
+            tx.execute(
+                "DELETE FROM reflection_fact_sources WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM archival_memory WHERE id IN \
+                 (SELECT f.archival_id FROM reflection_facts f \
+                  WHERE NOT EXISTS (SELECT 1 FROM reflection_fact_sources s WHERE s.fact_key = f.fact_key))",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM reflection_facts WHERE NOT EXISTS \
+                 (SELECT 1 FROM reflection_fact_sources s WHERE s.fact_key = reflection_facts.fact_key)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM reflection_state WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
 
-        tx.commit()?;
+            tx.execute(
+                "DELETE FROM recall_memory WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM conversation_summaries WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM agent_history WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM workflow_runs WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM cronjob_runs WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM session_artifacts WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM prompts WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM session_messages WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )?;
+            // Clean up A2A agent messaging rows that reference `agent_conversations`
+            // without `ON DELETE CASCADE`, so deleting a session backing an agent
+            // conversation never fails with `FOREIGN KEY constraint failed`.
+            tx.execute(
+                "DELETE FROM agent_message_tasks WHERE recipient_conversation_id IN \
+                 (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+                 OR message_id IN (SELECT id FROM agent_messages WHERE source_conversation_id IN \
+                 (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+                 OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1)) \
+                 OR output_message_id IN (SELECT id FROM agent_messages WHERE source_conversation_id IN \
+                 (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+                 OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1))",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM agent_swarm_messages WHERE message_id IN \
+                 (SELECT id FROM agent_messages WHERE source_conversation_id IN \
+                  (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+                  OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1))",
+                rusqlite::params![session_id],
+            )?;
+            tx.execute(
+                "DELETE FROM agent_messages WHERE source_conversation_id IN \
+                 (SELECT id FROM agent_conversations WHERE session_id = ?1) \
+                 OR target_conversation_id IN (SELECT id FROM agent_conversations WHERE session_id = ?1)",
+                rusqlite::params![session_id],
+            )?;
+
+            let changed = tx.execute(
+                "DELETE FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id],
+            )?;
+
+            if let Some(operation_id) = agverse_edit.id() {
+                tx.execute(
+                    "UPDATE reflection_file_operations SET state = 'committed' WHERE id = ?1",
+                    [operation_id],
+                )?;
+            }
+
+            tx.commit()?;
+            changed
+        }; // `db` lock released here before `agverse_edit.finish()`!
         agverse_edit.finish();
         self.prefix_cache.lock().invalidate(session_id);
         self.hot_cache.lock().invalidate(session_id);
@@ -6480,5 +6500,61 @@ mod tests {
         // Deleting invalidates HotSessionCache.
         assert!(mgr.delete(&sid).unwrap());
         assert!(mgr.resume_messages_arc(&sid).unwrap().is_none());
+    }
+
+    #[test]
+    fn delete_session_with_agverse_owned_reflection_fact_does_not_deadlock() {
+        let (mgr, dir) = make_manager();
+        let sid = mgr
+            .save(None, &[Message::user("remember my rust preference")], "/tmp", "mock")
+            .unwrap();
+        let agverse_md = dir.path().join("agverse.md");
+        std::fs::write(
+            &agverse_md,
+            "- User prefers Rust for systems code\n- Keep unrelated fact\n",
+        )
+        .unwrap();
+
+        {
+            let db = mgr.storage.conn();
+            let now = Utc::now().to_rfc3339();
+            db.execute(
+                "INSERT INTO archival_memory (id, content, created_at) VALUES ('arch-1', 'User prefers Rust for systems code', ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO reflection_facts (fact_key, content, section, archival_id, agverse_owned, created_at) \
+                 VALUES ('fact-1', 'User prefers Rust for systems code', 'Preferences', 'arch-1', 1, ?1)",
+                rusqlite::params![now],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO reflection_fact_sources (fact_key, session_id, created_at) VALUES ('fact-1', ?1, ?2)",
+                rusqlite::params![sid, now],
+            )
+            .unwrap();
+        }
+
+        // Previously this deadlocked forever because `agverse_edit.finish()` attempted
+        // to lock `self.storage.conn()` while the outer transaction's `db` guard was still alive.
+        let (deleted, _) = mgr
+            .delete_returning_recall_ids_with_agverse_path(&sid, &agverse_md)
+            .unwrap();
+        assert!(deleted);
+        assert!(mgr.get_meta(&sid).unwrap().is_none());
+
+        let updated_md = std::fs::read_to_string(&agverse_md).unwrap();
+        assert!(!updated_md.contains("User prefers Rust for systems code"));
+        assert!(updated_md.contains("Keep unrelated fact"));
+
+        let pending_ops: i64 = mgr
+            .storage
+            .conn()
+            .query_row("SELECT COUNT(*) FROM reflection_file_operations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending_ops, 0, "journal row must be cleaned up by agverse_edit.finish()");
     }
 }

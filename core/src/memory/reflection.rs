@@ -81,11 +81,11 @@ impl Drop for AgverseFileOperation {
     }
 }
 
-pub(crate) fn remove_facts_from_agverse(
+pub(crate) fn remove_facts_from_agverse_at_path(
     storage: Storage,
+    path: PathBuf,
     facts: &[String],
 ) -> Result<AgverseFileOperation> {
-    let path = crate::paths::get_global_agverse_md_path();
     let original = match std::fs::read_to_string(&path) {
         Ok(content) => Some(content),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

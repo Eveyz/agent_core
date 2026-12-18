@@ -1769,6 +1769,10 @@ impl WorkflowAuthoringService {
         };
         for workflow_id in &workflow_ids {
             transaction.execute(
+                "DELETE FROM workflow_authoring_revisions WHERE workflow_id = ?1",
+                params![workflow_id],
+            )?;
+            transaction.execute(
                 "DELETE FROM workflow_authoring_drafts WHERE workflow_id = ?1",
                 params![workflow_id],
             )?;
