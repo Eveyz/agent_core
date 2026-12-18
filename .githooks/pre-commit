@@ -38,7 +38,10 @@ for path in sys.stdin.read().splitlines():
         continue
     for m in pat.finditer(data.decode("utf-8", "ignore")):
         v = m.group(1)
-        if len(v) >= 8 and not v.startswith("${") and v != "your-api-key-here":
+        # Threshold 20: real provider keys are 32+ chars; shorter strings in
+        # the tree are test fixtures (sk-test, sk-claude, ...). Short real
+        # keys are a known residual -- gitleaks in CI is the proper backstop.
+        if len(v) >= 20 and not v.startswith("${") and v != "your-api-key-here":
             bad.append(path)
             break
 for p in bad:
