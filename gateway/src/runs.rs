@@ -54,9 +54,10 @@ pub async fn start_run_on_agent(
         && let Some(storage) = state.registry_storage().await
     {
         let agent_id = record.id.clone();
-        if let Ok(Ok(def)) =
-            tokio::task::spawn_blocking(move || agent_core::agent_registry::get(&storage, &agent_id))
-                .await
+        if let Ok(Ok(def)) = tokio::task::spawn_blocking(move || {
+            agent_core::agent_registry::get(&storage, &agent_id)
+        })
+        .await
             && !def.model.trim().is_empty()
         {
             effective_model = Some(def.model);
@@ -132,13 +133,13 @@ async fn ensure_agent_idle(state: &AppState, record: &AgentRecord) -> Result<(),
     for run_id in &record.run_ids {
         let rm_arc = state.run_manager_for(run_id).await;
         let rm = rm_arc.lock().await;
-        if let Ok(st) = rm.run_state(run_id).await {
-            if st.is_alive() {
-                return Err(ApiError::Conflict(format!(
-                    "agent_busy: run {run_id} is still {}",
-                    map_status(&st)
-                )));
-            }
+        if let Ok(st) = rm.run_state(run_id).await
+            && st.is_alive()
+        {
+            return Err(ApiError::Conflict(format!(
+                "agent_busy: run {run_id} is still {}",
+                map_status(&st)
+            )));
         }
     }
     Ok(())
@@ -240,10 +241,10 @@ pub async fn list_runs(
         }
     }
 
-    if let Some(cursor) = q.cursor.as_deref() {
-        if let Some(pos) = items.iter().position(|r| r.id == cursor) {
-            items = items.split_off(pos + 1);
-        }
+    if let Some(cursor) = q.cursor.as_deref()
+        && let Some(pos) = items.iter().position(|r| r.id == cursor)
+    {
+        items = items.split_off(pos + 1);
     }
 
     let next_cursor = if items.len() > limit {

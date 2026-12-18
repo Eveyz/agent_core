@@ -65,12 +65,9 @@ pub async fn create_agent(
     let (model_name, explicit_model) = {
         let rm = state.run_manager.lock().await;
         if let Some(ref model) = body.model {
-            let resolved = rm
-                .config()
-                .resolve_model_name(&model.id)
-                .ok_or_else(|| {
-                    ApiError::BadRequest(format!("invalid model: '{}' not found in config", model.id))
-                })?;
+            let resolved = rm.config().resolve_model_name(&model.id).ok_or_else(|| {
+                ApiError::BadRequest(format!("invalid model: '{}' not found in config", model.id))
+            })?;
             (resolved.clone(), Some(resolved))
         } else if let Some(ref def) = registry_def
             && !def.model.trim().is_empty()
@@ -91,7 +88,12 @@ pub async fn create_agent(
     let name = body
         .name
         .clone()
-        .or_else(|| registry_def.as_ref().map(|d| d.name.clone()).filter(|n| !n.trim().is_empty()))
+        .or_else(|| {
+            registry_def
+                .as_ref()
+                .map(|d| d.name.clone())
+                .filter(|n| !n.trim().is_empty())
+        })
         .unwrap_or_else(|| truncate_name(&body.prompt.text));
 
     // Create durable session (agent id == session id).
@@ -170,12 +172,16 @@ pub async fn list_agents(
         }
     }
 
-    items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    items.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
-    if let Some(cursor) = q.cursor.as_deref() {
-        if let Some(pos) = items.iter().position(|a| a.id == cursor) {
-            items = items.split_off(pos + 1);
-        }
+    if let Some(cursor) = q.cursor.as_deref()
+        && let Some(pos) = items.iter().position(|a| a.id == cursor)
+    {
+        items = items.split_off(pos + 1);
     }
 
     let next_cursor = if items.len() > limit {
@@ -471,7 +477,8 @@ mod tests {
         assert!(
             list.items
                 .iter()
-                .any(|item: &AgentSummary| item.id == "reg-reviewer" && item.name == "Registry Reviewer"),
+                .any(|item: &AgentSummary| item.id == "reg-reviewer"
+                    && item.name == "Registry Reviewer"),
             "{list:?}"
         );
 
