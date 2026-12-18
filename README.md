@@ -268,7 +268,7 @@ Suggested workflow:
 
 ## License
 
-License **TBD** — a `LICENSE` file will ship with the public release. Until then, treat the code as source-available for evaluation only (all rights reserved by the authors).
+MIT — see [LICENSE](LICENSE).
 
 ```bash
 ageverse -V    # version + git commit on release builds
