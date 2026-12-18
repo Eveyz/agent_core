@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::agent_conversation_runtime;
-use crate::{AppState, FrontendSession, to_frontend_session};
+use crate::{to_frontend_session, AppState, FrontendSession};
 
 #[derive(serde::Serialize)]
 pub struct AgentConversationView {
@@ -98,10 +98,7 @@ fn build_agent_memory_store(
             if let Ok(model) =
                 agent_core::memory::embedding::EmbeddingModel::new(&mem.embedding_model)
             {
-                return agent_core::agent_registry::AgentMemoryStore::new(
-                    storage,
-                    Arc::new(model),
-                );
+                return agent_core::agent_registry::AgentMemoryStore::new(storage, Arc::new(model));
             }
         }
     }
@@ -317,11 +314,10 @@ pub async fn reorganize_agent_persona_memory(
     let mut client = agent_core::client::OpenAIClient::new(model);
     client.set_temperature(0.2);
     let path = agent_core::paths::agent_memory_md_path(&agent_id);
-    let (_, before_chars, after_chars) = agent_core::agent_registry::reorganize_agent_memory_at(
-        &path, &def.name, &client,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let (_, before_chars, after_chars) =
+        agent_core::agent_registry::reorganize_agent_memory_at(&path, &def.name, &client)
+            .await
+            .map_err(|e| e.to_string())?;
 
     let view = tokio::task::spawn_blocking(move || build_persona_memory_view(&agent_id))
         .await
@@ -372,8 +368,8 @@ fn build_persona_memory_view(
     let path = agent_core::paths::agent_memory_md_path(agent_id);
     let content = agent_core::agent_registry::read_agent_memory_at(&path)?;
     let has_backup = agent_core::agent_registry::backup_path_for(&path).exists();
-    let global_raw =
-        std::fs::read_to_string(agent_core::paths::get_global_agverse_md_path()).unwrap_or_default();
+    let global_raw = std::fs::read_to_string(agent_core::paths::get_global_agverse_md_path())
+        .unwrap_or_default();
     let global_preview = agent_core::memory::agverse_md::prepare_for_injection(
         &global_raw,
         &agent_core::memory::agverse_md::InjectOptions {
@@ -1389,11 +1385,7 @@ impl agent_core::RoomExecutor for AppDriveExecutor {
             let run_id_for_err = run_id.clone();
             if let Err(error) = driver.drive_run(room.clone(), run_id).await {
                 eprintln!("[channel] run failed: {error:#}");
-                let channel_id = room
-                    .store()
-                    .run(&run_id_for_err)
-                    .ok()
-                    .map(|r| r.channel_id);
+                let channel_id = room.store().run(&run_id_for_err).ok().map(|r| r.channel_id);
                 let _ = app.emit(
                     "channel-list-updated",
                     serde_json::json!({ "channel_id": channel_id }),

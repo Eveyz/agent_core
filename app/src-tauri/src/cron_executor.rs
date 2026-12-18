@@ -21,8 +21,8 @@ use agent_core::agent_registry::{
     CustomAgentContextMode, CustomAgentInvocation, CustomAgentRunner,
 };
 use agent_core::cron::{
-    CronExecutionOutcome, CronJob, CronPermissionProfile, CronTargetType, CronTaskExecutor,
-    cron_session_id,
+    cron_session_id, CronExecutionOutcome, CronJob, CronPermissionProfile, CronTargetType,
+    CronTaskExecutor,
 };
 use agent_core::permission::{ApprovalChoice, OsSandboxMode, PermissionConfig, PermissionMode};
 use agent_core::runtime::input::ClarificationAnswers;
@@ -34,7 +34,7 @@ use agent_core::{
     AgentMode, Brain, CancellationToken, CreateRunRequest, Message, ProjectManager, Role,
     RunCommand, RunEvent, RunManager, SessionManager, UserIntent, WorkspaceLeaseManager,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use chrono::Local;
 use parking_lot::{Mutex, RwLock};
@@ -196,8 +196,11 @@ impl DesktopCronExecutor {
         let base_brain = self.brain_snapshot.read().clone();
         let (agent_mode, perm_cfg) =
             Self::resolve_permission_profile(base_brain.permissions(), &job.permission_level);
-        let scoped_brain =
-            base_brain.clone_with_permission_override(job.model.as_deref(), agent_mode, perm_cfg)?;
+        let scoped_brain = base_brain.clone_with_permission_override(
+            job.model.as_deref(),
+            agent_mode,
+            perm_cfg,
+        )?;
 
         let chat_session_id = cron_session_id(&job.id);
         let (project_id, cwd) = resolve_project_and_cwd_for_cron(

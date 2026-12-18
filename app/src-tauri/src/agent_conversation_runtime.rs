@@ -131,32 +131,33 @@ impl AgentConversationRuntime {
             let mut flush_deadline: Option<tokio::time::Instant> = None;
             let mut saw_terminal = false;
 
-            let flush_pending = |pending: &mut Vec<agent_core::types::AgentEvent>,
-                                 coalesced_count: &mut usize,
-                                 coalesced_bytes: &mut usize,
-                                 flush_deadline: &mut Option<tokio::time::Instant>| {
-                if pending.is_empty() {
+            let flush_pending =
+                |pending: &mut Vec<agent_core::types::AgentEvent>,
+                 coalesced_count: &mut usize,
+                 coalesced_bytes: &mut usize,
+                 flush_deadline: &mut Option<tokio::time::Instant>| {
+                    if pending.is_empty() {
+                        *coalesced_count = 0;
+                        *coalesced_bytes = 0;
+                        *flush_deadline = None;
+                        return;
+                    }
+                    let batch: Vec<serde_json::Value> = pending
+                        .drain(..)
+                        .map(|ev| {
+                            serde_json::json!({
+                                "conversation_id": &conversation_id,
+                                "agent_id": &agent_id,
+                                "turn_id": &turn_id,
+                                "event": ev,
+                            })
+                        })
+                        .collect();
                     *coalesced_count = 0;
                     *coalesced_bytes = 0;
                     *flush_deadline = None;
-                    return;
-                }
-                let batch: Vec<serde_json::Value> = pending
-                    .drain(..)
-                    .map(|ev| {
-                        serde_json::json!({
-                            "conversation_id": &conversation_id,
-                            "agent_id": &agent_id,
-                            "turn_id": &turn_id,
-                            "event": ev,
-                        })
-                    })
-                    .collect();
-                *coalesced_count = 0;
-                *coalesced_bytes = 0;
-                *flush_deadline = None;
-                let _ = app_handle.emit("agent-conversation-event-batch", &batch);
-            };
+                    let _ = app_handle.emit("agent-conversation-event-batch", &batch);
+                };
 
             loop {
                 let next_event = if let Some(deadline) = flush_deadline {
@@ -233,12 +234,12 @@ impl AgentConversationRuntime {
                         );
                         let delta_bytes = match &event {
                             agent_core::types::AgentEvent::MessageUpdate { delta, .. }
-                            | agent_core::types::AgentEvent::SubagentMessageUpdate { delta, .. } => {
-                                match delta {
-                                    agent_core::types::MessageDelta::Text(s)
-                                    | agent_core::types::MessageDelta::Thinking(s) => s.len(),
-                                }
-                            }
+                            | agent_core::types::AgentEvent::SubagentMessageUpdate {
+                                delta, ..
+                            } => match delta {
+                                agent_core::types::MessageDelta::Text(s)
+                                | agent_core::types::MessageDelta::Thinking(s) => s.len(),
+                            },
                             agent_core::types::AgentEvent::ToolExecutionUpdate {
                                 partial_result,
                                 ..
@@ -271,11 +272,13 @@ impl AgentConversationRuntime {
                                     (
                                         agent_core::types::AgentEvent::MessageUpdate {
                                             message_id: prev_id,
-                                            delta: agent_core::types::MessageDelta::Thinking(prev_text),
+                                            delta:
+                                                agent_core::types::MessageDelta::Thinking(prev_text),
                                         },
                                         agent_core::types::AgentEvent::MessageUpdate {
                                             message_id: next_id,
-                                            delta: agent_core::types::MessageDelta::Thinking(next_text),
+                                            delta:
+                                                agent_core::types::MessageDelta::Thinking(next_text),
                                         },
                                     ) if prev_id == next_id => {
                                         prev_text.push_str(next_text);
@@ -300,12 +303,14 @@ impl AgentConversationRuntime {
                                         agent_core::types::AgentEvent::SubagentMessageUpdate {
                                             subagent_id: prev_sub,
                                             message_id: prev_id,
-                                            delta: agent_core::types::MessageDelta::Thinking(prev_text),
+                                            delta:
+                                                agent_core::types::MessageDelta::Thinking(prev_text),
                                         },
                                         agent_core::types::AgentEvent::SubagentMessageUpdate {
                                             subagent_id: next_sub,
                                             message_id: next_id,
-                                            delta: agent_core::types::MessageDelta::Thinking(next_text),
+                                            delta:
+                                                agent_core::types::MessageDelta::Thinking(next_text),
                                         },
                                     ) if prev_sub == next_sub && prev_id == next_id => {
                                         prev_text.push_str(next_text);
