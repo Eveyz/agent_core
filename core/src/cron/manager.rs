@@ -3,7 +3,7 @@
 //! Architecture highlights:
 //! - **Zero-polling Min-Heap**: Uses `BinaryHeap<Reverse<HeapEntry>>` + `tokio::sync::Notify`
 //!   + `tokio::time::sleep_until` (clamped at 60s chunks to detect laptop sleep/wake clock jumps).
-//!   Idle CPU = 0%, idle SQLite queries = 0.
+//!     Idle CPU = 0%, idle SQLite queries = 0.
 //! - **O(1) in-memory dashboard snapshots**: `RwLock<CronRuntimeIndex>` serves `list_jobs()`
 //!   and `dashboard_snapshot()` directly from precompiled in-memory state (100×–500× faster
 //!   than SQLite full-table reads).
@@ -182,8 +182,7 @@ impl CronEngine {
             }
             let jobs = CronjobStore::list(&conn).context("failed to load cronjobs")?;
             let latest_runs = CronjobStore::latest_runs_by_job(&conn).unwrap_or_default();
-            let (r24, s24) =
-                CronjobStore::count_runs_last_24h(&conn, Utc::now()).unwrap_or((0, 0));
+            let (r24, s24) = CronjobStore::count_runs_last_24h(&conn, Utc::now()).unwrap_or((0, 0));
             (jobs, latest_runs, r24, s24)
         };
 
@@ -321,7 +320,10 @@ impl CronEngine {
     }
 
     async fn scheduler_loop(self: Arc<Self>) {
-        tracing::info!(jobs = self.len(), "CronEngine event-driven Min-Heap loop started");
+        tracing::info!(
+            jobs = self.len(),
+            "CronEngine event-driven Min-Heap loop started"
+        );
         loop {
             if self.shutdown.is_cancelled() {
                 break;
@@ -379,9 +381,7 @@ impl CronEngine {
                 let epoch = cached.generation;
                 let last_status = cached.job.last_status.clone();
 
-                if enabled_now
-                    && let Some(nd) = next_due
-                {
+                if enabled_now && let Some(nd) = next_due {
                     st.push_heap(&job_id, nd, epoch);
                 }
 
@@ -787,7 +787,11 @@ impl CronEngine {
         }
     }
 
-    async fn trigger_run_internal(self: &Arc<Self>, job_id: &str, trigger_kind: &str) -> Result<()> {
+    async fn trigger_run_internal(
+        self: &Arc<Self>,
+        job_id: &str,
+        trigger_kind: &str,
+    ) -> Result<()> {
         let run_id = uuid::Uuid::new_v4().to_string();
         self.execute_with_id(job_id, &run_id, trigger_kind).await
     }
@@ -1117,7 +1121,13 @@ mod tests {
         assert!(!runs.is_empty());
         assert_eq!(runs[0].status, "completed");
         assert_eq!(runs[0].trigger_kind, "scheduled");
-        assert!(runs[0].output_preview.as_deref().unwrap().contains("1s Heartbeat"));
+        assert!(
+            runs[0]
+                .output_preview
+                .as_deref()
+                .unwrap()
+                .contains("1s Heartbeat")
+        );
 
         let snap = engine.dashboard_snapshot();
         assert!(snap.engine_running);
@@ -1226,7 +1236,10 @@ mod tests {
             .into_iter()
             .find(|j| j.id == job.id)
             .unwrap();
-        assert!(!updated.enabled, "one-shot job should auto-disable after firing");
+        assert!(
+            !updated.enabled,
+            "one-shot job should auto-disable after firing"
+        );
         engine.shutdown();
     }
 }

@@ -354,13 +354,11 @@ fn provision_cow_clone(
             workspace_dir.display()
         )
     })?;
-    let canonical_dst = std::fs::canonicalize(workspace_dir)?;
 
     let mut manifest = CowManifest::default();
     if let Err(err) = clone_tree_and_record(
         &canonical_src,
         project_path,
-        &canonical_dst,
         workspace_dir,
         workspace_dir,
         &mut manifest,
@@ -453,7 +451,6 @@ fn count_cloneable_tree(
 fn clone_tree_and_record(
     canonical_src_root: &Path,
     src_dir: &Path,
-    canonical_dst_root: &Path,
     dst_root: &Path,
     dst_dir: &Path,
     manifest: &mut CowManifest,
@@ -484,14 +481,7 @@ fn clone_tree_and_record(
                 continue;
             }
             std::fs::create_dir_all(&dst_path)?;
-            clone_tree_and_record(
-                canonical_src_root,
-                &src_path,
-                canonical_dst_root,
-                dst_root,
-                &dst_path,
-                manifest,
-            )?;
+            clone_tree_and_record(canonical_src_root, &src_path, dst_root, &dst_path, manifest)?;
         } else if meta.file_type().is_file() || meta.file_type().is_symlink() {
             cow_clone_file(&src_path, &dst_path)?;
             let dst_meta = std::fs::metadata(&dst_path)?;
@@ -545,13 +535,8 @@ pub fn cow_clone_file(src: &Path, dst: &Path) -> Result<()> {
         }
     }
 
-    std::fs::copy(src, dst).with_context(|| {
-        format!(
-            "failed to copy '{}' to '{}'",
-            src.display(),
-            dst.display()
-        )
-    })?;
+    std::fs::copy(src, dst)
+        .with_context(|| format!("failed to copy '{}' to '{}'", src.display(), dst.display()))?;
     Ok(())
 }
 
@@ -682,9 +667,11 @@ fn list_git_workspace_diffs(
         let rel_str = rel_path.to_string_lossy().replace('\\', "/");
         let size_bytes = match kind {
             DiffKind::Deleted => 0,
-            DiffKind::Added | DiffKind::Modified => std::fs::symlink_metadata(workspace.join(&rel_path))
-                .map(|m| m.len())
-                .unwrap_or(0),
+            DiffKind::Added | DiffKind::Modified => {
+                std::fs::symlink_metadata(workspace.join(&rel_path))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            }
         };
         let status = match kind {
             DiffKind::Added => WorkspaceDiffStatus::Added,
@@ -1255,8 +1242,12 @@ fn ensure_no_symlink_escape(root: &Path, canonical_root: &Path, path: &Path) -> 
 /// Recursively copy a directory while rejecting symlinks that escape the source
 /// or destination roots.
 pub fn copy_dir_all(from: &Path, to: &Path) -> Result<()> {
-    let canonical_from = std::fs::canonicalize(from)
-        .with_context(|| format!("failed to canonicalize source directory '{}'", from.display()))?;
+    let canonical_from = std::fs::canonicalize(from).with_context(|| {
+        format!(
+            "failed to canonicalize source directory '{}'",
+            from.display()
+        )
+    })?;
     ensure_no_symlink_escape(from, &canonical_from, from)?;
     if let Ok(meta) = std::fs::symlink_metadata(to)
         && meta.file_type().is_symlink()
@@ -1298,7 +1289,10 @@ fn copy_dir_all_inner(
             && target_meta.file_type().is_symlink()
         {
             let resolved = std::fs::canonicalize(&target).with_context(|| {
-                format!("destination symlink escapes workspace: '{}'", target.display())
+                format!(
+                    "destination symlink escapes workspace: '{}'",
+                    target.display()
+                )
             })?;
             if !resolved.starts_with(canonical_to_root) {
                 bail!(
@@ -1309,7 +1303,12 @@ fn copy_dir_all_inner(
         }
         if meta.file_type().is_dir() {
             std::fs::create_dir_all(&target)?;
-            copy_dir_all_inner(canonical_from_root, &source_path, canonical_to_root, &target)?;
+            copy_dir_all_inner(
+                canonical_from_root,
+                &source_path,
+                canonical_to_root,
+                &target,
+            )?;
         } else {
             std::fs::copy(&source_path, &target)?;
         }
@@ -1387,7 +1386,10 @@ mod tests {
             .iter()
             .map(|d| (d.relative_path.clone(), d.status))
             .collect();
-        assert_eq!(by_path.get("edit.txt"), Some(&WorkspaceDiffStatus::Modified));
+        assert_eq!(
+            by_path.get("edit.txt"),
+            Some(&WorkspaceDiffStatus::Modified)
+        );
         assert_eq!(
             by_path.get("committed_new.txt"),
             Some(&WorkspaceDiffStatus::Added)
@@ -1402,7 +1404,10 @@ mod tests {
         );
 
         // Main repo is untouched before Apply Back.
-        assert_eq!(std::fs::read_to_string(repo.join("edit.txt")).unwrap(), "v1\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("edit.txt")).unwrap(),
+            "v1\n"
+        );
         assert!(repo.join("remove.txt").exists());
         assert!(!repo.join("committed_new.txt").exists());
 
@@ -1415,7 +1420,10 @@ mod tests {
         )
         .expect("apply back");
         assert_eq!(report.applied_count, 4);
-        assert_eq!(std::fs::read_to_string(repo.join("edit.txt")).unwrap(), "v2\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("edit.txt")).unwrap(),
+            "v2\n"
+        );
         assert_eq!(
             std::fs::read_to_string(repo.join("committed_new.txt")).unwrap(),
             "new\n"
@@ -1437,7 +1445,12 @@ mod tests {
         );
         assert!(!meta_dir.exists());
         let branch_exists = std::process::Command::new("git")
-            .args(["show-ref", "--verify", "--quiet", "refs/heads/chat/12345678"])
+            .args([
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/chat/12345678",
+            ])
             .current_dir(&repo)
             .status()
             .unwrap()
@@ -1464,7 +1477,10 @@ mod tests {
         assert_eq!(prov.isolation_kind, IsolationKind::CowClone);
         assert!(prov.branch.is_none());
         assert!(ws_dir.join("README.md").is_file());
-        assert!(!ws_dir.join("node_modules").exists(), "ignored dirs skipped");
+        assert!(
+            !ws_dir.join("node_modules").exists(),
+            "ignored dirs skipped"
+        );
 
         // Clean clone reports zero changes.
         let clean = list_workspace_changes(prov.isolation_kind, &ws_dir, &meta_dir, None)
@@ -1553,13 +1569,7 @@ mod tests {
         let meta_dir = temp.path().join("meta");
         let ws_dir = meta_dir.join("workspace");
         let err = provision_isolated_workspace_with_limits(
-            &project,
-            &meta_dir,
-            &ws_dir,
-            "chat",
-            "toobig",
-            1,
-            1024,
+            &project, &meta_dir, &ws_dir, "chat", "toobig", 1, 1024,
         )
         .expect_err("must reject exceeding file cap");
         assert!(err.to_string().contains("exceeds isolated snapshot limit"));

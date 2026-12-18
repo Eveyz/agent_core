@@ -47,11 +47,16 @@ impl AuditLog {
         let initial_count = if pb.exists() {
             let file = File::open(&pb)
                 .with_context(|| format!("failed to open existing audit log: {:?}", pb))?;
-            BufReader::new(file)
-                .lines()
-                .filter_map(|l| l.ok())
-                .filter(|l| !l.trim().is_empty())
-                .count()
+            let mut count = 0;
+            for line in BufReader::new(file).lines() {
+                // Skip unreadable lines instead of truncating the count at the first error.
+                if let Ok(line) = line
+                    && !line.trim().is_empty()
+                {
+                    count += 1;
+                }
+            }
+            count
         } else {
             0
         };

@@ -962,7 +962,6 @@ impl RunManager {
             }
             let _ = event_log.flush();
         });
-        let _ = writer_handle;
 
         // Emit RunCreated through the writer, so it is always present in the
         // durable trace even when no frontend subscriber exists yet.

@@ -752,8 +752,7 @@ impl SessionManager {
                     cached_hasher = Some(prev_hasher.clone());
                 }
                 cached_prefix_rows.reserve(messages.len());
-                for i in 0..diff {
-                    let prev = &entry.rows[i];
+                for (i, prev) in entry.rows.iter().take(diff).enumerate() {
                     let weak_arc = messages[i].weak_arc().or_else(|| prev.weak_arc.clone());
                     cached_prefix_rows.push(CachedSessionRow {
                         prompt_id: prev.prompt_id.clone(),

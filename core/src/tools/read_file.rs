@@ -392,11 +392,7 @@ fn read_slice(
         }
         // If we broke mid-loop because a single line didn't fit `body` and we had
         // already incremented `line_num` for that unsent line, count it cleanly.
-        let base_lines = if hit_char_cap && last_emitted < line_num {
-            line_num
-        } else {
-            line_num
-        };
+        let base_lines = line_num;
         Some(base_lines + remaining_lines)
     } else {
         None

@@ -398,10 +398,10 @@ impl McpClientManager {
         let text = call_result
             .content
             .iter()
-            .filter_map(|c| match c {
-                ContentItem::Text { text } => Some(text.as_str()),
-                ContentItem::Image { mime_type, .. } => Some(mime_type.as_str()),
-                ContentItem::Resource { .. } => Some("[resource]"),
+            .map(|c| match c {
+                ContentItem::Text { text } => text.as_str(),
+                ContentItem::Image { mime_type, .. } => mime_type.as_str(),
+                ContentItem::Resource { .. } => "[resource]",
             })
             .collect::<Vec<_>>()
             .join("\n");

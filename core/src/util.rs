@@ -29,8 +29,8 @@ pub fn expand_tilde(path: &str) -> String {
         if path == "~" {
             return home;
         }
-        if path.starts_with("~/") {
-            return format!("{}/{}", home, &path[2..]);
+        if let Some(rest) = path.strip_prefix("~/") {
+            return format!("{}/{}", home, rest);
         }
     }
     path.to_string()

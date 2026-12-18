@@ -210,8 +210,6 @@ pub fn build_context_presets(context_tokens: usize) -> Vec<usize> {
         if context_tokens > 1_000_000 {
             presets.push(context_tokens);
         }
-    } else if context_tokens > 128_000 {
-        presets.push(context_tokens);
     } else if context_tokens > 0 {
         presets.push(context_tokens);
     }

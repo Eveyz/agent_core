@@ -118,7 +118,6 @@ pub struct SidebarSessionMeta {
 }
 
 /// Project Manager — organize sessions under local directories.
-
 pub struct ProjectManager {
     storage: super::memory::storage::Storage,
 }
@@ -501,7 +500,12 @@ mod tests {
         let sm = crate::session::SessionManager::new(proj_mgr.storage.clone());
 
         let main_id = sm
-            .save(None, &[crate::types::Message::user("main chat")], "/tmp/proj-sidebar", "gpt")
+            .save(
+                None,
+                &[crate::types::Message::user("main chat")],
+                "/tmp/proj-sidebar",
+                "gpt",
+            )
             .unwrap();
         {
             let db = proj_mgr.storage.conn();
@@ -543,8 +547,20 @@ mod tests {
         }
 
         let sidebar = proj_mgr.list_sessions_sidebar(&p.id).unwrap();
-        assert_eq!(sidebar.len(), 2, "sidebar must list main + cron sessions only");
-        assert!(sidebar.iter().any(|s| s.id == main_id && s.session_type == "main"));
-        assert!(sidebar.iter().any(|s| s.id == cron_id && s.session_type == "cron"));
+        assert_eq!(
+            sidebar.len(),
+            2,
+            "sidebar must list main + cron sessions only"
+        );
+        assert!(
+            sidebar
+                .iter()
+                .any(|s| s.id == main_id && s.session_type == "main")
+        );
+        assert!(
+            sidebar
+                .iter()
+                .any(|s| s.id == cron_id && s.session_type == "cron")
+        );
     }
 }

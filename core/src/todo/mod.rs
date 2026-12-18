@@ -1109,11 +1109,12 @@ impl SessionPlanStore {
             return None;
         }
         let latest = &parked[0];
+        let progress = format!("{}/{}", latest.completed, latest.total);
         Some(format!(
             "Parked plans: {} (say continue / /plan resume to resume). Latest: \"{}\" {}.",
             parked.len(),
             latest.title,
-            format!("{}/{}", latest.completed, latest.total)
+            progress
         ))
     }
 }

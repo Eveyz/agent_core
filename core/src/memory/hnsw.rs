@@ -46,6 +46,12 @@ pub struct HNSWIndex {
     rebuilding: AtomicBool,
 }
 
+impl Default for HNSWIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HNSWIndex {
     /// Build an HNSW index from a list of (id, embedding) pairs.
     /// Embeddings should already be normalized.

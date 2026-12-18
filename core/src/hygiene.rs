@@ -281,7 +281,7 @@ pub fn inject_stream_retry_hint(messages: &mut Vec<Message>, thinking: &str, tex
 /// KV cache hits). Call [`strip_historical_thinking`] / [`strip_all_thinking`]
 /// explicitly at compaction boundaries. Opaque `encrypted_content` / `signature`
 /// blobs and their signed `reasoning.text` are never truncated.
-pub fn sanitize(messages: &mut Vec<Message>) -> usize {
+pub fn sanitize(messages: &mut [Message]) -> usize {
     let mut modified = 0;
     for msg in messages.iter_mut() {
         if truncate_tool_result(msg) {

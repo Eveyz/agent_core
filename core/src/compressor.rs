@@ -756,7 +756,7 @@ impl Compressor {
     /// Delegates to the shared `hygiene::policy` so behaviour matches the
     /// hygiene layer (L2 == L3). See PLAN-0008.
     /// Returns the number of messages modified.
-    pub fn snip_compact(&self, messages: &mut Vec<Message>) -> usize {
+    pub fn snip_compact(&self, messages: &mut [Message]) -> usize {
         let mut modified = 0;
         let limit = snip_dedup_end(messages, self.gradient_keep_recent);
         for msg in messages.iter_mut().take(limit) {
@@ -781,7 +781,7 @@ impl Compressor {
     /// payloads into the map, and avoids fragile `#idx` references that would
     /// break when earlier turns are later dropped.
     /// Returns the number of messages deduplicated.
-    pub fn dedup_compact(&self, messages: &mut Vec<Message>) -> usize {
+    pub fn dedup_compact(&self, messages: &mut [Message]) -> usize {
         let mut deduped = 0;
         let mut latest_seen: HashMap<([u8; 32], usize), usize> = HashMap::new();
         let limit = snip_dedup_end(messages, self.gradient_keep_recent);
@@ -856,7 +856,7 @@ impl Compressor {
     ///
     /// Preserves 100% valid `Assistant(tool_calls) <-> Tool` topology and handles
     /// parallel multi-tool call batches cleanly.
-    pub fn age_mask_compact(&self, messages: &mut Vec<Message>) -> usize {
+    pub fn age_mask_compact(&self, messages: &mut [Message]) -> usize {
         let limit = snip_dedup_end(messages, self.gradient_keep_recent);
         if limit == 0 {
             return 0;
@@ -1317,7 +1317,7 @@ impl Compressor {
     /// Returns a CompressionResult with stats.
     pub fn run_stages_1_3(
         &mut self,
-        messages: &mut Vec<Message>,
+        messages: &mut [Message],
         token_counter: impl Fn(&[Message]) -> usize,
     ) -> CompressionResult {
         let tokens_before = token_counter(messages);
@@ -1354,7 +1354,7 @@ impl Compressor {
     /// Run the full pipeline (stages 1-3 + gradient). Stages 4-5 require LLM.
     pub fn run_pipeline(
         &mut self,
-        messages: &mut Vec<Message>,
+        messages: &mut [Message],
         token_counter: impl Fn(&[Message]) -> usize,
         max_tokens: usize,
     ) -> CompressionResult {
