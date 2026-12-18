@@ -998,6 +998,10 @@ mod tests {
         ));
         assert!(matches!(
             approval_from_choice_key("5"),
+            ApprovalChoice::AllowProject
+        ));
+        assert!(matches!(
+            approval_from_choice_key("6"),
             ApprovalChoice::AllowPersistent
         ));
     }
