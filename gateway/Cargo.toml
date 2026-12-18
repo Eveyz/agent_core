@@ -27,3 +27,9 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+
+# Ratchet: gateway is clippy/rustc-warning clean; deny warnings for this
+# package only (path dependencies like agent_core are unaffected). Other
+# crates join by adding the same table when they reach zero.
+[lints.rust]
+warnings = { level = "deny", priority = 10 }

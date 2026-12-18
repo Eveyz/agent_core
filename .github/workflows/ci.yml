@@ -27,10 +27,14 @@ jobs:
         run: cargo check -p agent_core -p agent-cli -p agverse-gateway
 
   clippy:
-    name: Clippy (ratchet, non-blocking)
-    # Ratchet plan: advisory until warnings reach zero, then drop
-    # continue-on-error per crate (agent_core first, then cli/gateway).
-    continue-on-error: true
+    name: Clippy (per-crate ratchet)
+    # Ratchet state: agverse-gateway is at zero warnings and locked via
+    # [lints.rust] warnings = "deny" in its Cargo.toml (package-scoped, so
+    # path dependencies are unaffected). agent_core (57) and agent-cli (7)
+    # carry design-level backlog (complex types, too-many-arguments,
+    # from_str naming) and stay advisory until each reaches zero, then it
+    # gets the same [lints] table. NOTE: a blanket `-D warnings` flag does
+    # NOT work per-crate -- it also denies warnings in path dependencies.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,8 +42,11 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: cargo clippy
-        run: cargo clippy -p agent_core -p agent-cli -p agverse-gateway --all-targets
+      - name: cargo clippy (agverse-gateway, locked by Cargo.toml lints)
+        run: cargo clippy -p agverse-gateway --all-targets
+      - name: cargo clippy (agent_core + agent-cli, advisory)
+        continue-on-error: true
+        run: cargo clippy -p agent_core -p agent-cli --all-targets
 
   rustfmt-ratchet:
     name: rustfmt (changed files only)
